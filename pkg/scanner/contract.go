@@ -15,6 +15,57 @@ import (
 
 type skipHistoryRecordingKey struct{}
 
+func isSlowAnalyzer(name string) bool {
+	switch name {
+	case "SecurityAnalyzer", "VulnerabilityAnalyzer", "ClusterSecurityAnalyzer", "AppUpgradeAnalyzer":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *ClusterScanner) cachedSlowIssues(name, namespace string, now time.Time) ([]*Issue, bool) {
+	if s == nil || !isSlowAnalyzer(name) {
+		return nil, false
+	}
+	s.slowCacheMu.RLock()
+	interval := s.slowAnalyzerInterval
+	entry, ok := s.slowCache[name+"\x00"+namespace]
+	s.slowCacheMu.RUnlock()
+	if !ok || interval <= 0 || now.Sub(entry.fetchedAt) >= interval {
+		return nil, false
+	}
+	out := make([]*Issue, 0, len(entry.issues))
+	for _, iss := range entry.issues {
+		if cloned := cloneIssue(iss); cloned != nil {
+			out = append(out, cloned)
+		}
+	}
+	return out, true
+}
+
+func (s *ClusterScanner) storeSlowIssues(name, namespace string, issues []*Issue, now time.Time) {
+	if s == nil || !isSlowAnalyzer(name) {
+		return
+	}
+	s.slowCacheMu.Lock()
+	if s.slowAnalyzerInterval <= 0 {
+		s.slowCacheMu.Unlock()
+		return
+	}
+	if s.slowCache == nil {
+		s.slowCache = make(map[string]slowAnalyzerCacheEntry)
+	}
+	cloned := make([]*Issue, 0, len(issues))
+	for _, iss := range issues {
+		if c := cloneIssue(iss); c != nil {
+			cloned = append(cloned, c)
+		}
+	}
+	s.slowCache[name+"\x00"+namespace] = slowAnalyzerCacheEntry{fetchedAt: now, issues: cloned}
+	s.slowCacheMu.Unlock()
+}
+
 type analyzerAdapter struct {
 	info AnalyzerInfo
 	run  func(context.Context, string) ([]*Issue, error)
@@ -158,7 +209,16 @@ func (s *ClusterScanner) ScanWithPlan(ctx context.Context, plan scanplan.Plan) (
 				return
 			}
 			begin := time.Now().UTC()
-			issues, err := analyzeSafely(analyzer, scanCtx, namespace)
+			var issues []*Issue
+			var err error
+			if cached, hit := s.cachedSlowIssues(info.Name, namespace, begin); hit {
+				issues = cached
+			} else {
+				issues, err = analyzeSafely(analyzer, scanCtx, namespace)
+				if err == nil && scanCtx.Err() == nil {
+					s.storeSlowIssues(info.Name, namespace, issues, begin)
+				}
+			}
 			if err == nil && scanCtx.Err() != nil {
 				err = scanCtx.Err()
 			}

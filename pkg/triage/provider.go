@@ -250,7 +250,7 @@ RULES:
   "severity": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
   "remediation_plan": "Step-by-step description of how to fix this issue",
   "action_type": "RestartPod" | "DeleteFailedPod" | "ScaleWorkload" | "RolloutRestart" | "CordonNode" | "GitOpsPR" | "Manual",
-  "proposed_command": "required safe kubectl or read-only git command; never use shell syntax, credentials, network fetches, or destructive namespace commands",
+  "proposed_command": "required safe allow-listed command: either a '#' comment for manual steps, a read-only git command (status/diff/log/show), or kubectl with ONLY these allow-listed verbs: get, describe, logs, top, events, delete pod <name>, rollout restart <kind>/<name>, cordon <node>, scale <kind>/<name> --replicas=<N>, or set image <kind>/<name> <container>=<image>. Never use patch, apply, edit, exec, drain, uncordon, shell syntax, or credentials.",
   "confidence_score": 0.95
 }
 The issue_id, proposed_command, and confidence_score fields are required and must not be null. Use only the supported action types and an allow-listed command.
@@ -490,7 +490,7 @@ func validateKubectlCommand(fields []string) error {
 	}
 	verb := fields[1]
 	switch verb {
-	case "get", "describe", "logs", "delete", "rollout", "cordon", "scale", "set":
+	case "get", "describe", "logs", "top", "events", "delete", "rollout", "cordon", "scale", "set":
 	default:
 		return fmt.Errorf("kubectl command verb is not allow-listed")
 	}

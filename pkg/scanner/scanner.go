@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -25,13 +26,21 @@ import (
 	"github.com/kubebee-com/sre/pkg/scanplan"
 )
 
+type slowAnalyzerCacheEntry struct {
+	fetchedAt time.Time
+	issues    []*Issue
+}
+
 type ClusterScanner struct {
-	client          kubernetes.Interface
-	cleaner         *PodCleaner
-	historyRecordMu sync.Mutex
-	history         HistoryStore
-	metrics         MetricsObserver
-	custom          *AnalyzerRegistry
+	client               kubernetes.Interface
+	cleaner              *PodCleaner
+	historyRecordMu      sync.Mutex
+	history              HistoryStore
+	metrics              MetricsObserver
+	custom               *AnalyzerRegistry
+	slowAnalyzerInterval time.Duration
+	slowCacheMu          sync.RWMutex
+	slowCache            map[string]slowAnalyzerCacheEntry
 }
 
 // MetricsObserver is intentionally small so scanner callers can provide a
@@ -44,11 +53,26 @@ type MetricsObserver interface {
 var ErrKubernetesClientUnavailable = errors.New("kubernetes client is unavailable")
 
 func NewClusterScanner(client kubernetes.Interface) *ClusterScanner {
-	return &ClusterScanner{
-		client:  client,
-		cleaner: NewPodCleaner(client),
-		custom:  NewAnalyzerRegistry(),
+	var slowInterval time.Duration
+	if raw := strings.TrimSpace(os.Getenv("SRE_SLOW_ANALYZER_INTERVAL")); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil && parsed > 0 {
+			slowInterval = parsed
+		}
 	}
+	return &ClusterScanner{
+		client:               client,
+		cleaner:              NewPodCleaner(client),
+		custom:               NewAnalyzerRegistry(),
+		slowAnalyzerInterval: slowInterval,
+		slowCache:            make(map[string]slowAnalyzerCacheEntry),
+	}
+}
+
+func (s *ClusterScanner) SetSlowAnalyzerInterval(interval time.Duration) {
+	s.slowCacheMu.Lock()
+	s.slowAnalyzerInterval = interval
+	s.slowCache = make(map[string]slowAnalyzerCacheEntry)
+	s.slowCacheMu.Unlock()
 }
 
 func NewClusterScannerWithHistory(client kubernetes.Interface, history HistoryStore) *ClusterScanner {

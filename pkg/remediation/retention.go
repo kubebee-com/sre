@@ -9,8 +9,10 @@ import (
 )
 
 const completedProposalTTL = 7 * 24 * time.Hour
+const auditRetentionTTL = 30 * 24 * time.Hour
 const maxInactiveProposals = 10000
 const maxInactiveProposalBytes = 128 << 20
+const maxAuditEntries = 10000
 
 // Only known terminal states are disposable. Unknown future states fail closed.
 func terminalProposal(status ProposalStatus) bool {
@@ -64,18 +66,40 @@ func retentionState(state proposalState, now time.Time) (proposalState, int, err
 		remaining--
 		bytes -= item.size
 	}
-	if len(drop) == 0 {
+	// Separate, longer security audit retention policy (30d / 10k cap) prevents
+	// unbounded PVC growth without shortening the 7d operational proposal window.
+	auditPruned := 0
+	keptAudit := state.Audit
+	if len(state.Audit) > 0 {
+		filtered := make([]AuditEvent, 0, len(state.Audit))
+		for _, ev := range state.Audit {
+			if !ev.At.IsZero() && !ev.At.After(now) && now.Sub(ev.At) >= auditRetentionTTL {
+				auditPruned++
+				continue
+			}
+			filtered = append(filtered, ev)
+		}
+		if len(filtered) > maxAuditEntries {
+			excess := len(filtered) - maxAuditEntries
+			auditPruned += excess
+			filtered = filtered[excess:]
+		}
+		keptAudit = filtered
+	}
+	if len(drop) == 0 && auditPruned == 0 {
 		return state, 0, nil
 	}
 	result := state
-	result.Proposals = make([]*Proposal, 0, len(state.Proposals)-len(drop))
-	for _, p := range state.Proposals {
-		if !drop[p.ID] {
-			result.Proposals = append(result.Proposals, p)
+	if len(drop) > 0 {
+		result.Proposals = make([]*Proposal, 0, len(state.Proposals)-len(drop))
+		for _, p := range state.Proposals {
+			if !drop[p.ID] {
+				result.Proposals = append(result.Proposals, p)
+			}
 		}
 	}
-	// Audit is intentionally unchanged. An audit-retention policy must be separate.
-	return result, len(drop), nil
+	result.Audit = keptAudit
+	return result, len(drop) + auditPruned, nil
 }
 
 func (s *FileProposalStore) pruneOldProposalsLocked() error {
