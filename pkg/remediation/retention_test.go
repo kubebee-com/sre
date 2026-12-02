@@ -95,3 +95,75 @@ func TestRetentionDoesNotDeleteIndependentAuditRecords(t *testing.T) {
 		t.Fatal("operational history TTL must not silently shorten security audit retention")
 	}
 }
+
+func TestRetentionTransitionsAndPrunesStaleExpiredPendingProposals(t *testing.T) {
+	now := time.Now().UTC()
+	recentExp := now.Add(-2 * time.Hour)
+	staleExp := now.Add(-25 * time.Hour)
+	ancientExp := now.Add(-9 * 24 * time.Hour)
+	state := newProposalState()
+	state.Proposals = []*Proposal{
+		{ID: "pending-no-expiry", Status: StatusPending, UpdatedAt: now.Add(-30 * 24 * time.Hour)},
+		{ID: "pending-recent-expiry", Status: StatusPending, UpdatedAt: now.Add(-3 * time.Hour), ExpiresAt: &recentExp},
+		{ID: "pending-stale-expiry", Status: StatusPending, UpdatedAt: now.Add(-26 * time.Hour), ExpiresAt: &staleExp},
+		{ID: "pending-ancient-expiry", Status: StatusPending, UpdatedAt: now.Add(-10 * 24 * time.Hour), ExpiresAt: &ancientExp},
+		{ID: "expired-refreshed-on-restart", Status: StatusExpired, UpdatedAt: now.Add(-time.Hour), ExpiresAt: &ancientExp},
+	}
+
+	result, changed, err := retentionState(state, now)
+	if err != nil {
+		t.Fatalf("retentionState() error = %v", err)
+	}
+	if changed == 0 {
+		t.Fatal("expected stale expired proposals to be transitioned/pruned")
+	}
+	// Input state must remain unmutated.
+	if state.Proposals[2].Status != StatusPending {
+		t.Fatalf("input proposal was mutated: got %s", state.Proposals[2].Status)
+	}
+
+	byID := map[string]*Proposal{}
+	for _, p := range result.Proposals {
+		byID[p.ID] = p
+	}
+	if byID["pending-no-expiry"] == nil || byID["pending-no-expiry"].Status != StatusPending {
+		t.Fatalf("pending-no-expiry should stay pending: %#v", byID["pending-no-expiry"])
+	}
+	if byID["pending-recent-expiry"] == nil || byID["pending-recent-expiry"].Status != StatusPending {
+		t.Fatalf("pending-recent-expiry (<24h grace) should stay pending: %#v", byID["pending-recent-expiry"])
+	}
+	if byID["pending-stale-expiry"] == nil || byID["pending-stale-expiry"].Status != StatusExpired {
+		t.Fatalf("pending-stale-expiry (>24h past ExpiresAt) should transition to EXPIRED: %#v", byID["pending-stale-expiry"])
+	}
+	if byID["pending-ancient-expiry"] != nil {
+		t.Fatalf("pending-ancient-expiry (>7d past ExpiresAt) should be pruned")
+	}
+	if byID["expired-refreshed-on-restart"] != nil {
+		t.Fatalf("expired-refreshed-on-restart (>7d past ExpiresAt despite recent UpdatedAt) should be pruned")
+	}
+	if len(result.Audit) != 2 {
+		t.Fatalf("expected 2 expire audit events for transitioned proposals, got %d", len(result.Audit))
+	}
+}
+
+func TestRetentionBoundsAuditByAgeAndMaxEntries(t *testing.T) {
+	now := time.Now().UTC()
+	state := newProposalState()
+	state.Audit = append(state.Audit, AuditEvent{ID: "ancient", ProposalID: "p0", At: now.Add(-31 * 24 * time.Hour)})
+	for i := 0; i < maxAuditEntries+5; i++ {
+		state.Audit = append(state.Audit, AuditEvent{ID: fmt.Sprintf("ev-%05d", i), ProposalID: "p1", At: now.Add(-time.Hour)})
+	}
+	result, removed, err := retentionState(state, now)
+	if err != nil {
+		t.Fatalf("retentionState() error = %v", err)
+	}
+	if len(result.Audit) != maxAuditEntries {
+		t.Fatalf("len(result.Audit) = %d, want %d", len(result.Audit), maxAuditEntries)
+	}
+	if removed != 6 {
+		t.Fatalf("removed = %d, want 6", removed)
+	}
+	if result.Audit[0].ID != "ev-00005" {
+		t.Fatalf("expected oldest retained audit to be ev-00005, got %s", result.Audit[0].ID)
+	}
+}

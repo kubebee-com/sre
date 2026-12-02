@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -367,5 +368,49 @@ func TestCloudProviderRunStructuredRejectsInvalidProviderWireMatrix(t *testing.T
 				t.Fatalf("rejected structured task made %d HTTP requests, want 0", requests.Load())
 			}
 		})
+	}
+}
+
+func TestProviderIPBlockingAllowsExplicitlyAllowlistedPrivateEndpointsOnly(t *testing.T) {
+	hosts := allowlistedPrivateHosts([]string{
+		"https://llmapi.omnisolo.co/backend-api/codex",
+		"not-a-valid-url",
+	})
+	if !hosts["llmapi.omnisolo.co"] {
+		t.Fatalf("expected llmapi.omnisolo.co in allowlisted hosts: %#v", hosts)
+	}
+	if hosts["api.openai.com"] {
+		t.Fatalf("unexpected non-allowlisted host in allowlisted hosts: %#v", hosts)
+	}
+
+	tests := []struct {
+		name         string
+		ip           string
+		allowPrivate bool
+		wantBlocked  bool
+	}{
+		{name: "public IP default", ip: "1.1.1.1", allowPrivate: false, wantBlocked: false},
+		{name: "loopback default", ip: "127.0.0.1", allowPrivate: false, wantBlocked: false},
+		{name: "private ClusterIP blocked by default", ip: "10.43.106.37", allowPrivate: false, wantBlocked: true},
+		{name: "private ClusterIP allowed when host allowlisted", ip: "10.43.106.37", allowPrivate: true, wantBlocked: false},
+		{name: "RFC1918 192.168 allowed when host allowlisted", ip: "192.168.1.5", allowPrivate: true, wantBlocked: false},
+		{name: "IMDS v4 always blocked even when allowlisted", ip: "169.254.169.254", allowPrivate: true, wantBlocked: true},
+		{name: "link-local v4 always blocked even when allowlisted", ip: "169.254.1.1", allowPrivate: true, wantBlocked: true},
+		{name: "IMDS AWS v6 always blocked even when allowlisted", ip: "fd00:ec2::254", allowPrivate: true, wantBlocked: true},
+		{name: "IMDS OCI v6 always blocked even when allowlisted", ip: "fd00:c1::a9fe:a9fe", allowPrivate: true, wantBlocked: true},
+		{name: "link-local v6 always blocked", ip: "fe80::1", allowPrivate: true, wantBlocked: true},
+		{name: "unspecified v4 always blocked", ip: "0.0.0.0", allowPrivate: true, wantBlocked: true},
+		{name: "multicast always blocked", ip: "224.0.0.1", allowPrivate: true, wantBlocked: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := net.ParseIP(tc.ip)
+			if got := isBlockedProviderIP(ip, tc.allowPrivate); got != tc.wantBlocked {
+				t.Fatalf("isBlockedProviderIP(%s, allowPrivate=%v) = %v, want %v", tc.ip, tc.allowPrivate, got, tc.wantBlocked)
+			}
+		})
+	}
+	if !isBlockedProviderIP(nil, true) {
+		t.Fatal("nil IP must always be blocked")
 	}
 }

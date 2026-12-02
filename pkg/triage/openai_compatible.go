@@ -146,7 +146,7 @@ func NewOpenAICompatibleProvider(profile ProviderProfile) (*OpenAICompatibleProv
 	}
 	if transport, ok := baseTransport.(*http.Transport); ok {
 		clone := transport.Clone()
-		clone.DialContext = safeProviderDialContext
+		clone.DialContext = providerDialContextForProfile(normalized)
 		if normalized.ProxyURL != "" {
 			proxy, parseErr := url.Parse(normalized.ProxyURL)
 			if parseErr != nil {

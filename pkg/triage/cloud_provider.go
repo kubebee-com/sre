@@ -66,7 +66,7 @@ func NewCloudProvider(profile ProviderProfile) (*CloudProvider, error) {
 	}
 	if transport, ok := baseTransport.(*http.Transport); ok {
 		clone := transport.Clone()
-		clone.DialContext = safeProviderDialContext
+		clone.DialContext = providerDialContextForProfile(normalized)
 		if normalized.ProxyURL != "" {
 			proxy, parseErr := url.Parse(normalized.ProxyURL)
 			if parseErr != nil {
@@ -372,18 +372,76 @@ func findCloudText(value interface{}) (string, bool) {
 	return "", false
 }
 
+var blockedCloudMetadataIPs = []net.IP{
+	net.ParseIP("169.254.169.254"),
+	net.ParseIP("fd00:ec2::254"),
+	net.ParseIP("fd00:c1::a9fe:a9fe"),
+}
+
+func isBlockedProviderIP(ip net.IP, allowPrivate bool) bool {
+	if ip == nil {
+		return true
+	}
+	for _, blocked := range blockedCloudMetadataIPs {
+		if blocked != nil && ip.Equal(blocked) {
+			return true
+		}
+	}
+	if ip.IsLoopback() {
+		return false
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if ip.IsPrivate() && !allowPrivate {
+		return true
+	}
+	return false
+}
+
+func allowlistedPrivateHosts(allowlist []string) map[string]bool {
+	if len(allowlist) == 0 {
+		return nil
+	}
+	hosts := make(map[string]bool, len(allowlist))
+	for _, raw := range allowlist {
+		parsed, err := parseProviderURL(raw)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), "."))
+		if host != "" {
+			hosts[host] = true
+		}
+	}
+	return hosts
+}
+
+func providerDialContextForProfile(profile ProviderProfile) func(ctx context.Context, network, address string) (net.Conn, error) {
+	allowPrivateHosts := allowlistedPrivateHosts(profile.EndpointAllowlist)
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		return safeProviderDialContextWithAllowlist(ctx, network, address, allowPrivateHosts)
+	}
+}
+
 func safeProviderDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return safeProviderDialContextWithAllowlist(ctx, network, address, nil)
+}
+
+func safeProviderDialContextWithAllowlist(ctx context.Context, network, address string, allowPrivateHosts map[string]bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, ErrProviderUnavailable
 	}
+	normalizedHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	allowPrivate := allowPrivateHosts[normalizedHost]
 	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, ErrProviderUnavailable
 	}
 	dialer := net.Dialer{Timeout: 10 * time.Second}
 	for _, candidate := range addresses {
-		if candidate.IP == nil || (!candidate.IP.IsLoopback() && (candidate.IP.IsPrivate() || candidate.IP.IsLinkLocalUnicast() || candidate.IP.IsUnspecified() || candidate.IP.IsMulticast())) {
+		if isBlockedProviderIP(candidate.IP, allowPrivate) {
 			continue
 		}
 		connection, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))

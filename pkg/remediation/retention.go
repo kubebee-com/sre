@@ -9,6 +9,7 @@ import (
 )
 
 const completedProposalTTL = 7 * 24 * time.Hour
+const staleExpiredPendingGrace = 24 * time.Hour
 const auditRetentionTTL = 30 * 24 * time.Hour
 const maxInactiveProposals = 10000
 const maxInactiveProposalBytes = 128 << 20
@@ -24,38 +25,82 @@ func terminalProposal(status ProposalStatus) bool {
 	}
 }
 
+func proposalRetentionTimestamp(p *Proposal) time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	ref := p.UpdatedAt
+	if p.Status == StatusExpired && p.ExpiresAt != nil && !p.ExpiresAt.IsZero() {
+		exp := p.ExpiresAt.UTC()
+		if ref.IsZero() || exp.Before(ref) {
+			ref = exp
+		}
+	}
+	return ref
+}
+
+func isStaleExpiredPending(p *Proposal, now time.Time) bool {
+	if p == nil || (p.Status != StatusPending && p.Status != StatusApproved) {
+		return false
+	}
+	if p.ExpiresAt == nil || p.ExpiresAt.IsZero() {
+		return false
+	}
+	exp := p.ExpiresAt.UTC()
+	return !exp.After(now) && now.Sub(exp) >= staleExpiredPendingGrace
+}
+
 // retentionState never mutates the input or its audit trail. Byte/count budgets
 // cover inactive proposal payloads, not active approvals or security audit data.
 func retentionState(state proposalState, now time.Time) (proposalState, int, error) {
 	type candidate struct {
 		proposal *Proposal
+		refTime  time.Time
 		size     int
 	}
 	inactive := make([]candidate, 0)
 	drop := make(map[string]bool)
+	transitioned := make(map[string]*Proposal)
+	newAudit := make([]AuditEvent, 0)
 	bytes := 0
 	for _, p := range state.Proposals {
-		if !terminalProposal(p.Status) || p.UpdatedAt.IsZero() || p.UpdatedAt.After(now) {
+		effective := p
+		if isStaleExpiredPending(p, now) {
+			cloned := cloneProposal(p)
+			prevStatus := cloned.Status
+			cloned.Status = StatusExpired
+			cloned.Revision++
+			cloned.UpdatedAt = cloned.ExpiresAt.UTC()
+			cloned.ExecutionError = safeExecutionError(ErrProposalExpired)
+			transitioned[cloned.ID] = cloned
+			newAudit = append(newAudit, normalizeAuditEvent(
+				AuditEvent{Type: AuditEventExpire, Actor: engineActor, Message: safeExecutionError(ErrProposalExpired), At: now},
+				cloned, prevStatus, StatusExpired,
+			))
+			effective = cloned
+		}
+		refTime := proposalRetentionTimestamp(effective)
+		if !terminalProposal(effective.Status) || refTime.IsZero() || refTime.After(now) {
 			continue
 		}
-		if now.Sub(p.UpdatedAt) >= completedProposalTTL {
-			drop[p.ID] = true
+		if now.Sub(refTime) >= completedProposalTTL {
+			drop[effective.ID] = true
 			continue
 		}
-		data, err := json.MarshalIndent(p, "    ", "  ")
+		data, err := json.MarshalIndent(effective, "    ", "  ")
 		if err != nil {
 			return state, 0, fmt.Errorf("measure inactive proposal: %w", err)
 		}
 		size := len(data) + 8
-		inactive = append(inactive, candidate{p, size})
+		inactive = append(inactive, candidate{effective, refTime, size})
 		bytes += size
 	}
 	sort.Slice(inactive, func(i, j int) bool {
-		a, b := inactive[i].proposal, inactive[j].proposal
-		if a.UpdatedAt.Equal(b.UpdatedAt) {
-			return a.ID < b.ID
+		a, b := inactive[i], inactive[j]
+		if a.refTime.Equal(b.refTime) {
+			return a.proposal.ID < b.proposal.ID
 		}
-		return a.UpdatedAt.Before(b.UpdatedAt)
+		return a.refTime.Before(b.refTime)
 	})
 	remaining := len(inactive)
 	for _, item := range inactive {
@@ -69,10 +114,16 @@ func retentionState(state proposalState, now time.Time) (proposalState, int, err
 	// Separate, longer security audit retention policy (30d / 10k cap) prevents
 	// unbounded PVC growth without shortening the 7d operational proposal window.
 	auditPruned := 0
-	keptAudit := state.Audit
-	if len(state.Audit) > 0 {
-		filtered := make([]AuditEvent, 0, len(state.Audit))
-		for _, ev := range state.Audit {
+	combinedAudit := state.Audit
+	if len(newAudit) > 0 {
+		combinedAudit = make([]AuditEvent, 0, len(state.Audit)+len(newAudit))
+		combinedAudit = append(combinedAudit, state.Audit...)
+		combinedAudit = append(combinedAudit, newAudit...)
+	}
+	keptAudit := combinedAudit
+	if len(combinedAudit) > 0 {
+		filtered := make([]AuditEvent, 0, len(combinedAudit))
+		for _, ev := range combinedAudit {
 			if !ev.At.IsZero() && !ev.At.After(now) && now.Sub(ev.At) >= auditRetentionTTL {
 				auditPruned++
 				continue
@@ -86,20 +137,25 @@ func retentionState(state proposalState, now time.Time) (proposalState, int, err
 		}
 		keptAudit = filtered
 	}
-	if len(drop) == 0 && auditPruned == 0 {
+	if len(drop) == 0 && len(transitioned) == 0 && auditPruned == 0 {
 		return state, 0, nil
 	}
 	result := state
-	if len(drop) > 0 {
+	if len(drop) > 0 || len(transitioned) > 0 {
 		result.Proposals = make([]*Proposal, 0, len(state.Proposals)-len(drop))
 		for _, p := range state.Proposals {
-			if !drop[p.ID] {
+			if drop[p.ID] {
+				continue
+			}
+			if updated, ok := transitioned[p.ID]; ok {
+				result.Proposals = append(result.Proposals, updated)
+			} else {
 				result.Proposals = append(result.Proposals, p)
 			}
 		}
 	}
 	result.Audit = keptAudit
-	return result, len(drop) + auditPruned, nil
+	return result, len(drop) + len(transitioned) + auditPruned, nil
 }
 
 func (s *FileProposalStore) pruneOldProposalsLocked() error {
