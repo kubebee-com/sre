@@ -137,6 +137,9 @@ func NewOpenAICompatibleProvider(profile ProviderProfile) (*OpenAICompatibleProv
 			client.Timeout = normalized.Timeout
 		}
 	}
+	if client.CheckRedirect == nil {
+		client.CheckRedirect = denyProviderRedirects
+	}
 	baseTransport := client.Transport
 	if normalized.Transport != nil {
 		baseTransport = normalized.Transport
@@ -557,6 +560,9 @@ func readBoundedProviderResponse(reader io.Reader, limit int) ([]byte, error) {
 }
 
 func classifyCompatibleTransportError(err error, provider, operation string, ctx context.Context) error {
+	if errors.Is(err, ErrEndpointNotAllowed) {
+		return providerError(ProviderErrorEndpoint, provider, operation, ErrEndpointNotAllowed)
+	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return providerError(ProviderErrorTimeout, provider, operation, context.DeadlineExceeded)
 	}

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/kubebee-com/sre/pkg/scanplan"
 )
 
 type historySweeper interface{ PruneRetention(time.Time) (int, error) }
@@ -149,5 +151,133 @@ func TestHistoryRetentionFailureLeavesMemoryAndDiskUnchanged(t *testing.T) {
 	}
 	if _, ok := s.entries["old"]; !ok {
 		t.Fatal("memory changed although persistence failed")
+	}
+}
+
+func TestFileHistoryStoreCleansOrphanedTempFilesOnStartup(t *testing.T) {
+	dir := t.TempDir()
+	orphan1 := filepath.Join(dir, ".scan-history-111.tmp")
+	orphan2 := filepath.Join(dir, ".scan-history-222.tmp")
+	unrelated := filepath.Join(dir, "keep.txt")
+	subDir := filepath.Join(dir, ".scan-history-dir.tmp")
+	linkPath := filepath.Join(dir, ".scan-history-link.tmp")
+
+	if err := os.WriteFile(orphan1, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphan2, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unrelated, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(unrelated, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := NewFileHistoryStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileHistoryStore() error = %v", err)
+	}
+	defer s.Close()
+
+	for _, removed := range []string{orphan1, orphan2} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected orphaned temp file %s to be removed, stat err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{unrelated, subDir, linkPath} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("expected non-orphan path %s to be preserved, lstat err=%v", kept, err)
+		}
+	}
+}
+
+func TestHistoryRetentionPrunesStaleAndBloatedCoverageWhileKeepingNewestSuccessful(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+
+	// Seed disk with 100 legacy unique-error coverage keys plus 1 newer clean run.
+	legacyCoverage := make(map[string]HistoryCoverage, 102)
+	scope := scanplan.Default().EffectiveScope()
+	for i := 0; i < 100; i++ {
+		at := now.Add(-time.Duration(i+100) * time.Hour)
+		key := fmt.Sprintf("legacy-err-%03d", i)
+		legacyCoverage[key] = HistoryCoverage{
+			Scope:      scope,
+			StartedAt:  at,
+			FinishedAt: at.Add(time.Second),
+			Analyzers: []AnalyzerRun{{
+				Info:  AnalyzerInfo{Name: "PodAnalyzer", Resource: "Pod"},
+				Error: fmt.Sprintf("transient error %d", i),
+			}},
+		}
+	}
+	cleanAt := now.Add(-10 * time.Minute)
+	legacyCoverage["clean-default"] = HistoryCoverage{
+		Scope:      scope,
+		StartedAt:  cleanAt,
+		FinishedAt: cleanAt.Add(time.Second),
+		Analyzers:  []AnalyzerRun{{Info: AnalyzerInfo{Name: "PodAnalyzer", Resource: "Pod"}}},
+	}
+	raw, err := json.Marshal(historyState{
+		SchemaVersion: historySchemaVersion,
+		Entries:       map[string]HistoryEntry{},
+		Coverage:      legacyCoverage,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scan-history.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := NewFileHistoryStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileHistoryStore() error = %v", err)
+	}
+	defer s.Close()
+
+	if got := len(s.Coverage()); got != 1 {
+		t.Fatalf("expected startup retention to collapse 100 superseded error coverage entries to 1, got %d", got)
+	}
+
+	// Recording repeated failed scans with distinct transient error messages must
+	// not grow coverage unboundedly and must not erase the newest successful run.
+	for i := 0; i < 10; i++ {
+		at := cleanAt.Add(time.Duration(i+1) * time.Minute)
+		failed := &ScanReport{
+			Scope:      scope,
+			StartedAt:  at,
+			FinishedAt: at.Add(time.Second),
+			Analyzers: []AnalyzerRun{{
+				Info:  AnalyzerInfo{Name: "PodAnalyzer", Resource: "Pod"},
+				Error: fmt.Sprintf("unique error #%d", i),
+			}},
+		}
+		if err := s.RecordReport(failed); err != nil {
+			t.Fatalf("RecordReport(failed %d) error = %v", i, err)
+		}
+	}
+	if got := len(s.Coverage()); got != 2 {
+		t.Fatalf("expected 1 successful + 1 latest failed coverage entry, got %d", got)
+	}
+
+	// Older out-of-order report predating cleanAt must still be rejected.
+	staleReport := &ScanReport{
+		Scope:      scope,
+		StartedAt:  cleanAt.Add(-time.Hour),
+		FinishedAt: cleanAt.Add(-time.Hour + time.Second),
+		Issues:     []*Issue{coverageIssue("a", "one")},
+		Analyzers:  []AnalyzerRun{{Info: AnalyzerInfo{Name: "PodAnalyzer", Resource: "Pod"}}},
+	}
+	if err := s.RecordReport(staleReport); err != nil {
+		t.Fatalf("RecordReport(stale) error = %v", err)
+	}
+	if len(activeHistory(t, s)) != 0 {
+		t.Fatal("pruning coverage allowed stale older report to resurrect finding")
 	}
 }

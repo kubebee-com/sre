@@ -155,7 +155,13 @@ func retentionState(state proposalState, now time.Time) (proposalState, int, err
 		}
 	}
 	result.Audit = keptAudit
-	return result, len(drop) + len(transitioned) + auditPruned, nil
+	transitionedOnly := 0
+	for id := range transitioned {
+		if !drop[id] {
+			transitionedOnly++
+		}
+	}
+	return result, len(drop) + transitionedOnly + auditPruned, nil
 }
 
 func (s *FileProposalStore) pruneOldProposalsLocked() error {

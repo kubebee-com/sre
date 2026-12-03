@@ -268,3 +268,43 @@ func TestHarnessProviderUsesConfiguredRedactionPolicy(t *testing.T) {
 		t.Fatalf("harness provider leaked configured secret: %q", reply)
 	}
 }
+
+func TestParseDiagnosisJSONAllowsSafeReadOnlyKubectlDiagnosticFlagsAndBlocksMutatingSelectors(t *testing.T) {
+	allowed := []string{
+		"kubectl get pods -n quantvibe -l app=bark-server",
+		"kubectl get pods -n quantvibe --selector=app.kubernetes.io/name=quantvibe,tier=api -o wide",
+		"kubectl get svc,endpoints,endpointslices -n sre sre-agent",
+		"kubectl logs -n quantvibe quantvibe-core-1 -c quant-api --previous --tail=100 --since=15m",
+		"kubectl logs -n quantvibe quantvibe-core-1 -p --all-containers",
+		"kubectl get events -n quantvibe --sort-by=.lastTimestamp --field-selector=involvedObject.name=quantvibe-core,type=Warning",
+		"kubectl get pods -A --show-labels",
+		"kubectl top pods -n quantvibe --containers",
+	}
+	for _, cmd := range allowed {
+		t.Run("allow/"+cmd, func(t *testing.T) {
+			raw := `{"issue_id":"issue-diag","summary":"summary","root_cause":"root","severity":"HIGH","remediation_plan":"plan","action_type":"Manual","proposed_command":` + quoteJSON(cmd) + `,"confidence_score":0.85}`
+			if _, err := ParseDiagnosisJSON(raw, "issue-diag", "test-provider"); err != nil {
+				t.Fatalf("ParseDiagnosisJSON() rejected safe read-only command %q: %v", cmd, err)
+			}
+		})
+	}
+
+	blocked := []string{
+		"kubectl delete pod -l app=foo -n default",
+		"kubectl delete pods --selector=app=foo -n default",
+		"kubectl delete pod payments -A",
+		"kubectl delete pod payments --all-namespaces",
+		"kubectl scale deployment -l app=foo --replicas=2",
+		"kubectl get pods -n default -o jsonpath='{.items[*].metadata.name}'",
+		"kubectl logs -n default pod-1 -c ../etc/passwd",
+		"kubectl get pods --kubeconfig=/etc/kubernetes/admin.conf",
+	}
+	for _, cmd := range blocked {
+		t.Run("block/"+cmd, func(t *testing.T) {
+			raw := `{"issue_id":"issue-diag","summary":"summary","root_cause":"root","severity":"HIGH","remediation_plan":"plan","action_type":"Manual","proposed_command":` + quoteJSON(cmd) + `,"confidence_score":0.85}`
+			if _, err := ParseDiagnosisJSON(raw, "issue-diag", "test-provider"); err == nil {
+				t.Fatalf("ParseDiagnosisJSON() accepted unsafe/disallowed command %q", cmd)
+			}
+		})
+	}
+}

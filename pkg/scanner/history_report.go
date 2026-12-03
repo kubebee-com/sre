@@ -48,6 +48,7 @@ func (s *FileHistoryStore) RecordReport(report *ScanReport) error {
 	if _, _, err := pruneHistory(entries, time.Now().UTC()); err != nil {
 		return err
 	}
+	pruneCoverage(coverage, time.Now().UTC())
 	if err := s.writeLocked(entries, coverage); err != nil {
 		return err
 	}
@@ -110,13 +111,23 @@ func reconcileReport(entries map[string]HistoryEntry, coverage map[string]Histor
 		return false
 	}
 	scopeJSON, _ := json.Marshal(report.Scope)
-	// Runs are part of the key: a failed execution must not erase a successful
-	// observation needed to reject an older completion.
+	// Run success/failure status is part of the key so a failed execution never
+	// erases a successful observation needed to reject older completions, while
+	// distinct transient error messages overwrite each other instead of growing
+	// coverage unboundedly.
 	runs := append([]AnalyzerRun(nil), report.Analyzers...)
 	sort.Slice(runs, func(i, j int) bool { return runs[i].Info.Name < runs[j].Info.Name })
-	key := string(scopeJSON) + "|" + report.Error
+	reportStatus := "ok"
+	if report.Error != "" {
+		reportStatus = "err"
+	}
+	key := string(scopeJSON) + "|" + reportStatus
 	for _, run := range runs {
-		key += "|" + run.Info.Name + ":" + run.Error
+		runStatus := "ok"
+		if run.Error != "" {
+			runStatus = "err"
+		}
+		key += "|" + run.Info.Name + ":" + runStatus
 	}
 	if previous, ok := coverage[key]; ok && !report.StartedAt.After(previous.StartedAt) {
 		return false

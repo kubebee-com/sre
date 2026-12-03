@@ -57,6 +57,9 @@ func NewCloudProvider(profile ProviderProfile) (*CloudProvider, error) {
 			client.Timeout = normalized.Timeout
 		}
 	}
+	if client.CheckRedirect == nil {
+		client.CheckRedirect = denyProviderRedirects
+	}
 	baseTransport := client.Transport
 	if normalized.Transport != nil {
 		baseTransport = normalized.Transport
@@ -370,6 +373,10 @@ func findCloudText(value interface{}) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func denyProviderRedirects(*http.Request, []*http.Request) error {
+	return ErrEndpointNotAllowed
 }
 
 var blockedCloudMetadataIPs = []net.IP{

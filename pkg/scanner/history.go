@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -103,6 +104,7 @@ func NewFileHistoryStore(directory string) (*FileHistoryStore, error) {
 	if err := os.Chmod(directory, 0o700); err != nil {
 		return nil, fmt.Errorf("restrict history directory: %w", err)
 	}
+	cleanupStaleTempFiles(directory, ".scan-history-", ".tmp")
 	store := &FileHistoryStore{path: filepath.Join(directory, "scan-history.json"), entries: make(map[string]HistoryEntry)}
 	if err := store.load(); err != nil {
 		return nil, err
@@ -212,6 +214,25 @@ func (s *FileHistoryStore) writeLocked(entries map[string]HistoryEntry, coverage
 		return fmt.Errorf("sync history directory: %w", err)
 	}
 	return nil
+}
+
+// cleanupStaleTempFiles removes orphaned atomic-write temp files left behind
+// when a previous process was killed mid-write (OOMKill/SIGKILL/node crash).
+func cleanupStaleTempFiles(dir, prefix, suffix string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }
 
 func recordHistory(entries map[string]HistoryEntry, issues []*Issue) error {

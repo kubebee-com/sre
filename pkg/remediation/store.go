@@ -230,6 +230,7 @@ func NewFileProposalStore(dir string) (*FileProposalStore, error) {
 			_ = lockFile.Close()
 		}
 	}()
+	cleanupStaleProposalTempFiles(dir)
 	store := &FileProposalStore{dir: dir, path: filepath.Join(dir, proposalStateFile), state: newProposalState(), lockFile: lockFile}
 	encoded, err := os.ReadFile(store.path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -399,6 +400,25 @@ func (s *FileProposalStore) writeStateLocked(state proposalState) error {
 		return fmt.Errorf("restrict proposal store: %w", err)
 	}
 	return nil
+}
+
+// cleanupStaleProposalTempFiles removes orphaned atomic-write temp files left
+// behind by prior crashed processes once the directory lock is held.
+func cleanupStaleProposalTempFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".proposals-") || !strings.HasSuffix(name, ".tmp") {
+			continue
+		}
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }
 
 func transitionState(state *proposalState, id string, from, to ProposalStatus, mutate func(*Proposal) error, event AuditEvent) (*Proposal, error) {

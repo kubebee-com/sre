@@ -250,7 +250,7 @@ RULES:
   "severity": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
   "remediation_plan": "Step-by-step description of how to fix this issue",
   "action_type": "RestartPod" | "DeleteFailedPod" | "ScaleWorkload" | "RolloutRestart" | "CordonNode" | "GitOpsPR" | "Manual",
-  "proposed_command": "required safe allow-listed command: either a '#' comment for manual steps, a read-only git command (status/diff/log/show), or kubectl with ONLY these allow-listed verbs: get, describe, logs, top, events, delete pod <name>, rollout restart <kind>/<name>, cordon <node>, scale <kind>/<name> --replicas=<N>, or set image <kind>/<name> <container>=<image>. Never use patch, apply, edit, exec, drain, uncordon, shell syntax, or credentials.",
+  "proposed_command": "required single safe allow-listed command with NO quotes, pipes, chaining, or jsonpath/go-template expressions: either a '#' comment for manual steps, a read-only git command (status/diff/log/show), or kubectl with ONLY these allow-listed verbs: get, describe, logs, top, events, delete pod <name>, rollout restart <kind>/<name>, cordon <node>, scale <kind>/<name> --replicas=<N>, or set image <kind>/<name> <container>=<image>. Allowed kubectl flags: -n/--namespace, -o/--output (wide/yaml/json), --show-labels, --tail; for read-only verbs also -l/--selector, -A/--all-namespaces, -c/--container, -p/--previous, --all-containers, --since, --containers, --sort-by, --field-selector. Never use patch, apply, edit, exec, drain, uncordon, shell syntax, quotes, or credentials.",
   "confidence_score": 0.95
 }
 The issue_id, proposed_command, and confidence_score fields are required and must not be null. Use only the supported action types and an allow-listed command.
@@ -496,7 +496,7 @@ func validateKubectlCommand(fields []string) error {
 	}
 	for index := 2; index < len(fields); index++ {
 		argument := fields[index]
-		if requiresKubectlValue(argument) {
+		if requiresKubectlValue(verb, argument) {
 			if index+1 >= len(fields) || strings.HasPrefix(fields[index+1], "-") {
 				return fmt.Errorf("kubectl argument is missing a value")
 			}
@@ -505,7 +505,7 @@ func validateKubectlCommand(fields []string) error {
 			}
 			index++
 		}
-		if err := validateKubectlArgument(argument); err != nil {
+		if err := validateKubectlArgument(verb, argument); err != nil {
 			return err
 		}
 	}
@@ -538,7 +538,16 @@ func validateKubectlCommand(fields []string) error {
 	return nil
 }
 
-func validateKubectlArgument(argument string) error {
+func isReadOnlyKubectlVerb(verb string) bool {
+	switch verb {
+	case "get", "describe", "logs", "top", "events":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateKubectlArgument(verb, argument string) error {
 	if strings.HasPrefix(argument, "-") {
 		name, value, hasValue := strings.Cut(argument, "=")
 		switch name {
@@ -546,7 +555,49 @@ func validateKubectlArgument(argument string) error {
 			if hasValue && !safeCommandToken(value) {
 				return fmt.Errorf("kubectl argument is unsafe")
 			}
-		case "--show-labels", "--all-namespaces", "--force":
+		case "-l", "--selector":
+			if !isReadOnlyKubectlVerb(verb) {
+				return fmt.Errorf("kubectl argument is not allow-listed")
+			}
+			if hasValue && !safeCommandToken(value) {
+				return fmt.Errorf("kubectl argument is unsafe")
+			}
+		case "-c", "--container", "--since":
+			if verb != "logs" {
+				return fmt.Errorf("kubectl argument is not allow-listed")
+			}
+			if hasValue && !safeCommandToken(value) {
+				return fmt.Errorf("kubectl argument is unsafe")
+			}
+		case "-p", "--previous", "--all-containers":
+			if verb != "logs" {
+				return fmt.Errorf("kubectl argument is not allow-listed")
+			}
+			if hasValue {
+				return fmt.Errorf("kubectl argument is malformed")
+			}
+		case "--containers":
+			if verb != "top" {
+				return fmt.Errorf("kubectl argument is not allow-listed")
+			}
+			if hasValue {
+				return fmt.Errorf("kubectl argument is malformed")
+			}
+		case "--sort-by", "--field-selector":
+			if verb != "get" && verb != "events" {
+				return fmt.Errorf("kubectl argument is not allow-listed")
+			}
+			if hasValue && !safeCommandToken(value) {
+				return fmt.Errorf("kubectl argument is unsafe")
+			}
+		case "-A", "--all-namespaces":
+			if verb != "get" && verb != "describe" && verb != "top" && verb != "events" {
+				return fmt.Errorf("kubectl argument is not allow-listed")
+			}
+			if hasValue {
+				return fmt.Errorf("kubectl argument is malformed")
+			}
+		case "--show-labels", "--force":
 			if hasValue {
 				return fmt.Errorf("kubectl argument is malformed")
 			}
@@ -569,13 +620,19 @@ func validateKubectlArgument(argument string) error {
 	return nil
 }
 
-func requiresKubectlValue(argument string) bool {
+func requiresKubectlValue(verb, argument string) bool {
 	if strings.Contains(argument, "=") {
 		return false
 	}
 	switch argument {
 	case "-n", "--namespace", "-o", "--output", "--tail":
 		return true
+	case "-l", "--selector":
+		return isReadOnlyKubectlVerb(verb)
+	case "-c", "--container", "--since":
+		return verb == "logs"
+	case "--sort-by", "--field-selector":
+		return verb == "get" || verb == "events"
 	default:
 		return false
 	}
@@ -609,7 +666,7 @@ func safeCommandToken(value string) bool {
 		return false
 	}
 	for _, character := range value {
-		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9') || strings.ContainsRune("._/-=:", character) {
+		if (character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9') || strings.ContainsRune("._/-=:,", character) {
 			continue
 		}
 		return false

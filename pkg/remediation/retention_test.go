@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -114,8 +116,8 @@ func TestRetentionTransitionsAndPrunesStaleExpiredPendingProposals(t *testing.T)
 	if err != nil {
 		t.Fatalf("retentionState() error = %v", err)
 	}
-	if changed == 0 {
-		t.Fatal("expected stale expired proposals to be transitioned/pruned")
+	if changed != 3 {
+		t.Fatalf("changed = %d, want 3 (1 transitioned + 2 dropped without double-counting)", changed)
 	}
 	// Input state must remain unmutated.
 	if state.Proposals[2].Status != StatusPending {
@@ -165,5 +167,47 @@ func TestRetentionBoundsAuditByAgeAndMaxEntries(t *testing.T) {
 	}
 	if result.Audit[0].ID != "ev-00005" {
 		t.Fatalf("expected oldest retained audit to be ev-00005, got %s", result.Audit[0].ID)
+	}
+}
+
+func TestFileProposalStoreCleansOrphanedTempFilesOnStartup(t *testing.T) {
+	dir := t.TempDir()
+	orphan1 := filepath.Join(dir, ".proposals-111.tmp")
+	orphan2 := filepath.Join(dir, ".proposals-222.tmp")
+	unrelated := filepath.Join(dir, "keep.txt")
+	subDir := filepath.Join(dir, ".proposals-dir.tmp")
+	linkPath := filepath.Join(dir, ".proposals-link.tmp")
+
+	if err := os.WriteFile(orphan1, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(orphan2, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unrelated, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(unrelated, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := NewFileProposalStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileProposalStore() error = %v", err)
+	}
+	defer s.Close()
+
+	for _, removed := range []string{orphan1, orphan2} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected orphaned temp file %s to be removed, stat err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{unrelated, subDir, linkPath} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("expected non-orphan path %s to be preserved, lstat err=%v", kept, err)
+		}
 	}
 }

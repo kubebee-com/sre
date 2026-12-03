@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/kubebee-com/sre/pkg/scanner"
 )
 
 func TestCloudProviderUsesProviderWireShapeAndRedacts(t *testing.T) {
@@ -412,5 +414,52 @@ func TestProviderIPBlockingAllowsExplicitlyAllowlistedPrivateEndpointsOnly(t *te
 	}
 	if !isBlockedProviderIP(nil, true) {
 		t.Fatal("nil IP must always be blocked")
+	}
+}
+
+func TestProvidersDenyHTTPRedirects(t *testing.T) {
+	secretHit := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/secret" {
+			secretHit = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"leaked"}}]}`)
+			return
+		}
+		http.Redirect(w, r, "/secret", http.StatusFound)
+	}))
+	defer server.Close()
+
+	issue := &scanner.Issue{ID: "redirect-issue", Kind: "Pod", Name: "web"}
+
+	compat, err := NewOpenAICompatibleProvider(ProviderProfile{
+		Provider:          "openai",
+		Model:             "gpt-test",
+		Endpoint:          server.URL,
+		APIKey:            "test-key",
+		EndpointAllowlist: []string{server.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatibleProvider() error = %v", err)
+	}
+	if _, err := compat.Explain(context.Background(), "explain", issue); !errors.Is(err, ErrEndpointNotAllowed) {
+		t.Fatalf("OpenAICompatibleProvider redirect error = %v, want ErrEndpointNotAllowed", err)
+	}
+
+	cloud, err := NewCloudProvider(ProviderProfile{
+		Provider:          "cohere",
+		Model:             "command-r",
+		Endpoint:          server.URL,
+		APIKey:            "test-key",
+		EndpointAllowlist: []string{server.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewCloudProvider() error = %v", err)
+	}
+	if _, err := cloud.Explain(context.Background(), "explain", issue); !errors.Is(err, ErrEndpointNotAllowed) {
+		t.Fatalf("CloudProvider redirect error = %v, want ErrEndpointNotAllowed", err)
+	}
+	if secretHit {
+		t.Fatal("provider followed HTTP redirect to /secret")
 	}
 }
