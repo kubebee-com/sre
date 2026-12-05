@@ -22,6 +22,11 @@ func TestSanitizeStructuredTextRedactsNestedJSONAndYAML(t *testing.T) {
 			input: "- name: DB_PASSWORD\n  value: yaml-password\n- name: REGION\n  value: us-east-1\n",
 			want:  []string{"yaml-password", "name: REGION", "value: us-east-1"},
 		},
+		{
+			name:  "yaml flow mapping",
+			input: "{api_key: flow-secret, safe: keep}",
+			want:  []string{"flow-secret", "safe: keep", "[REDACTED]"},
+		},
 	}
 
 	for _, tc := range tests {
@@ -71,5 +76,61 @@ func TestStructuredTextSanitizesAllEmbeddedDocumentsAndSurroundingText(t *testin
 	}
 	if !strings.Contains(got, "keep this instruction") {
 		t.Fatal("safe instructions lost")
+	}
+}
+
+func TestSanitizeStructuredTextPreservesBracketPrefixedProse(t *testing.T) {
+	redactor := NewRedactor("literal-rev2-secret")
+	cases := []struct {
+		name      string
+		input     string
+		wantExact string
+		forbidden []string
+	}{
+		{
+			name:      "rev2 bracket prefix preserved",
+			input:     "[Rev 2] Set FIXTURE_HEALTHY=true and scale deployment/fixture-app to 2 replicas",
+			wantExact: "[Rev 2] Set FIXTURE_HEALTHY=true and scale deployment/fixture-app to 2 replicas",
+		},
+		{
+			name:      "bracket prefix redacts inline secret without yaml mangling",
+			input:     "[CRITICAL] pod restart failed with password=literal-rev2-secret on worker-1",
+			wantExact: "[CRITICAL] pod restart failed with password=[REDACTED] on worker-1",
+			forbidden: []string{"literal-rev2-secret", "- CRITICAL"},
+		},
+		{
+			name:      "redacted literal stays prose",
+			input:     "[REDACTED]",
+			wantExact: "[REDACTED]",
+		},
+		{
+			name:      "multiline bracket prose preserved",
+			input:     "[Rev 2] Action: scale deployment/fixture-app\nReason: missing FIXTURE_HEALTHY",
+			wantExact: "[Rev 2] Action: scale deployment/fixture-app\nReason: missing FIXTURE_HEALTHY",
+		},
+		{
+			name:      "prose bullet list preserved",
+			input:     "- [BackOff] kubelet: Back-off restarting failed container",
+			wantExact: "- [BackOff] kubelet: Back-off restarting failed container",
+		},
+		{
+			name:      "brace-prefixed prose preserved",
+			input:     "{namespace} failed readiness check with token=literal-rev2-secret",
+			wantExact: "{namespace} failed readiness check with token=[REDACTED]",
+			forbidden: []string{"literal-rev2-secret"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactor.SanitizeStructuredText(tc.input)
+			if got != tc.wantExact {
+				t.Fatalf("SanitizeStructuredText(%q) = %q, want %q", tc.input, got, tc.wantExact)
+			}
+			for _, bad := range tc.forbidden {
+				if strings.Contains(got, bad) {
+					t.Fatalf("SanitizeStructuredText(%q) unexpectedly contained %q: %q", tc.input, bad, got)
+				}
+			}
+		})
 	}
 }

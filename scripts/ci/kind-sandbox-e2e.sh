@@ -1206,6 +1206,15 @@ ignore_code=$(curl -s -o "$WORK_DIR/ignore-resp.json" -w '%{http_code}' \
 	exit 1
 }
 
+# Wait briefly for any sibling fixture-noise solver job already in-flight before Ignore to settle.
+for _ in $(seq 1 20); do
+	active_noise=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json 2>/dev/null | jq '[.items[] | select(((.metadata.labels["sre.kubebee.com/issue-id"] // "") | contains("fixture-noise")) and ((.status.active // 0) > 0))] | length' || echo 0)
+	if [[ "$active_noise" == "0" ]]; then
+		break
+	fi
+	sleep 1
+done
+
 bark_before=$(curl -s "$BARK_URL/_notifications" | jq --arg id "$noise_id" '[.[] | select(((.body | tostring) | contains($id)) or ((.body | tostring) | contains("fixture-noise")))] | length')
 jobs_before=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json | jq '[.items[] | select((.metadata.labels["sre.kubebee.com/issue-id"] // "") | contains("fixture-noise"))] | length')
 printf '%s\n' '{"schema_version":"scan/v1","include_namespaces":["'"$FIXTURE_NS"'"],"max_concurrency":2,"timeout":"60s"}' >"$WORK_DIR/scan-after-ignore.json"

@@ -175,6 +175,22 @@ func TestParseDiagnosisJSONSanitizesReturnedIssueID(t *testing.T) {
 	}
 }
 
+func TestDiagnosisSanitizedPreservesBracketPrefixedSummary(t *testing.T) {
+	diag := &Diagnosis{
+		IssueID:         "iss-rev2",
+		Summary:         "[Rev 2] Set FIXTURE_HEALTHY=true and scale fixture-app to 2 replicas",
+		RootCause:       "[BackOff] container exits when FIXTURE_HEALTHY unset",
+		RemediationPlan: "Set FIXTURE_HEALTHY=true and scale deployment/fixture-app to 2 replicas",
+	}
+	sanitized := diag.SanitizedWithRedactor(nil)
+	if sanitized.Summary != diag.Summary {
+		t.Fatalf("Summary corrupted by sanitization: got %q, want %q", sanitized.Summary, diag.Summary)
+	}
+	if sanitized.RootCause != diag.RootCause {
+		t.Fatalf("RootCause corrupted by sanitization: got %q, want %q", sanitized.RootCause, diag.RootCause)
+	}
+}
+
 func quoteJSON(value string) string {
 	return "\"" + strings.ReplaceAll(strings.ReplaceAll(value, "\\", "\\\\"), "\"", "\\\"") + "\""
 }

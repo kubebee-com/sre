@@ -2,6 +2,7 @@ package sanitizer
 
 import (
 	"encoding/json"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -415,20 +416,55 @@ func (r *Redactor) SanitizeStructuredTextWithReport(input string) (string, Redac
 		return marshalSanitizedJSON(r, value)
 	}
 
-	if looksLikeStructuredText(trimmed) {
-		if err := yaml.Unmarshal([]byte(input), &value); err == nil {
-			if sanitized, report := r.sanitizeValue(value); sanitized != nil {
-				if encoded, err := yaml.Marshal(sanitized); err == nil {
-					return string(encoded), report
-				}
-			}
-		}
+	if sanitized, report, ok := r.sanitizeStructuredYAML(input, trimmed); ok {
+		return sanitized, report
 	}
 
 	if sanitized, report, ok := sanitizeEmbeddedJSON(input, r); ok {
 		return sanitized, report
 	}
 	return r.SanitizeTextWithReport(input)
+}
+
+func (r *Redactor) sanitizeStructuredYAML(input, trimmed string) (string, RedactionReport, bool) {
+	if !looksLikeStructuredYAML(trimmed) {
+		return "", RedactionReport{}, false
+	}
+	dec := yaml.NewDecoder(strings.NewReader(input))
+	var value interface{}
+	if err := dec.Decode(&value); err != nil {
+		return "", RedactionReport{}, false
+	}
+	var extra interface{}
+	if err := dec.Decode(&extra); err != io.EOF {
+		return "", RedactionReport{}, false
+	}
+	if !containsStructuredMapping(value) {
+		return "", RedactionReport{}, false
+	}
+	sanitized, report := r.sanitizeValue(value)
+	if sanitized == nil {
+		return "", RedactionReport{}, false
+	}
+	encoded, err := yaml.Marshal(sanitized)
+	if err != nil {
+		return "", RedactionReport{}, false
+	}
+	return string(encoded), report, true
+}
+
+func containsStructuredMapping(value interface{}) bool {
+	switch typed := value.(type) {
+	case map[string]interface{}, map[interface{}]interface{}:
+		return true
+	case []interface{}:
+		for _, item := range typed {
+			if containsStructuredMapping(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func marshalSanitizedJSON(r *Redactor, value interface{}) (string, RedactionReport) {
@@ -445,17 +481,23 @@ func mustJSON(value interface{}) []byte {
 	return encoded
 }
 
-func looksLikeStructuredText(input string) bool {
-	if input == "" {
+func looksLikeStructuredYAML(input string) bool {
+	if input == "" || strings.HasPrefix(input, "[") {
 		return false
 	}
-	if strings.HasPrefix(input, "{") || strings.HasPrefix(input, "[") || strings.HasPrefix(input, "- ") || input == "-" {
+	if strings.HasPrefix(input, "---\n") || strings.HasPrefix(input, "---\r\n") {
+		return true
+	}
+	if strings.HasPrefix(input, "{") && strings.HasSuffix(input, "}") {
 		return true
 	}
 	if !strings.Contains(input, "\n") {
 		return false
 	}
 	firstLine := strings.TrimSpace(strings.SplitN(input, "\n", 2)[0])
+	if strings.HasPrefix(firstLine, "- ") {
+		return true
+	}
 	return strings.Contains(firstLine, ":") && !strings.HasPrefix(firstLine, "http:") && !strings.HasPrefix(firstLine, "https:")
 }
 
