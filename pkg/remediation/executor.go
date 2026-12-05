@@ -688,6 +688,11 @@ func (x *Executor) verifyAgentTargetOnce(ctx context.Context, p *Proposal) (Veri
 	case "daemonset":
 		return x.verifyLiveDaemonSet(ctx, p.Namespace, p.Name)
 	case "replicaset":
+		// When a Deployment rollout replaces a ReplicaSet, the old ReplicaSet scales
+		// to 0/0 while the new ReplicaSet rolls out; verify the owning controller first.
+		if res, handled, done := x.verifyControllerKey(ctx, p.ControllerKey); handled {
+			return res, done
+		}
 		return x.verifyLiveReplicaSet(ctx, p.Namespace, p.Name)
 	case "service":
 		return x.verifyLiveService(ctx, p.Namespace, p.Name)

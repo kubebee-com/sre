@@ -207,38 +207,46 @@ kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$FIXTURE_NS" create secret generic c
 cat >"$WORK_DIR/bark_mock.py" <<'PYEOF'
 import http.server
 import json
+import sys
 import threading
 
 lock = threading.Lock()
 notifications = []
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def send_json(self, code, payload_bytes):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload_bytes)))
+        self.end_headers()
+        self.wfile.write(payload_bytes)
+
     def do_GET(self):
         if self.path == "/healthz":
             self.send_response(200)
+            self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
             return
         if self.path == "/_notifications":
             with lock:
                 payload = json.dumps(notifications).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(payload)
+            self.send_json(200, payload)
             return
         self.send_response(404)
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_DELETE(self):
         if self.path == "/_notifications":
             with lock:
                 notifications.clear()
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"{}")
+            self.send_json(200, b"{}")
             return
         self.send_response(404)
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_POST(self):
@@ -251,13 +259,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         entry = {"path": self.path, "body": body}
         with lock:
             notifications.append(entry)
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(b'{"code":200,"message":"success"}')
+        sys.stderr.write(f"[bark-mock] POST {self.path} count={len(notifications)}\n")
+        sys.stderr.flush()
+        self.send_json(200, b'{"code":200,"message":"success"}')
 
-    def log_message(self, *args):
-        pass
+    def log_message(self, format, *args):
+        sys.stderr.write(f"[bark-mock] {format % args}\n")
+        sys.stderr.flush()
 
 http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 PYEOF
@@ -661,10 +669,12 @@ kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre rollout status deployment/bark-mo
 kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre rollout status deployment/codex-mock --timeout=240s >"$WORK_DIR/rollout-codex.txt"
 
 # Scope a Kind-test-only NetworkPolicy permitting guardrail-proxy inside sandbox
-# pods to reach the in-cluster codex-mock Service on :8080 (kindnetd enforces
-# NetworkPolicy in k8s v1.35 while deploy/k8s/agent-sandbox-rbac.yaml keeps :8080
-# blocked in production; bark-mock and all other internal targets remain blocked).
+# pods to reach the in-cluster codex-mock Service on :8080, plus a separate
+# sre-agent-only policy permitting the control plane to push to bark-mock :8080
+# (kindnetd enforces NetworkPolicy in k8s v1.35 while production deploy/k8s
+# manifests stay locked down and sandbox pods remain blocked from bark-mock).
 codex_mock_cluster_ip=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get service codex-mock -o jsonpath='{.spec.clusterIP}')
+bark_mock_cluster_ip=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get service bark-mock -o jsonpath='{.spec.clusterIP}')
 cat <<YAML | kubectl --kubeconfig "$KUBECONFIG_FILE" apply -f - >"$WORK_DIR/apply-mock-netpol.txt"
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -684,6 +694,28 @@ spec:
               app: codex-mock
         - ipBlock:
             cidr: ${codex_mock_cluster_ip}/32
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sre-agent-kind-bark-mock-egress
+  namespace: sre
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sre-agent
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: bark-mock
+        - ipBlock:
+            cidr: ${bark_mock_cluster_ip}/32
       ports:
         - protocol: TCP
           port: 8080

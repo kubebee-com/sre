@@ -181,6 +181,71 @@ func TestExecutor_VerifyAgentRemediationChecksLiveKubernetesState(t *testing.T) 
 		}
 	})
 
+	t.Run("superseded ReplicaSet verifies parent ControllerKey Deployment", func(t *testing.T) {
+		unreadyClient := fake.NewSimpleClientset(
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "fixture-app-845dcc6f9d", Namespace: "sre-fixtures"},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: int32Ptr(0)},
+				Status:     appsv1.ReplicaSetStatus{Replicas: 0, ReadyReplicas: 0},
+			},
+			&appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "fixture-app", Namespace: "sre-fixtures", Generation: 2},
+				Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 2,
+					Replicas:           2,
+					UpdatedReplicas:    1,
+					ReadyReplicas:      1,
+					AvailableReplicas:  1,
+				},
+			},
+		)
+		exec := NewExecutor(unreadyClient)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+		prop := &Proposal{
+			ID:            "prop-rs-replaced",
+			Namespace:     "sre-fixtures",
+			Kind:          "ReplicaSet",
+			Name:          "fixture-app-845dcc6f9d",
+			ControllerKey: "sre-fixtures/Deployment/fixture-app",
+			Diagnosis:     &triage.Diagnosis{ActionType: triage.ActionAgentRemediation},
+		}
+		ver, err := exec.Verify(ctx, prop)
+		if err != nil {
+			t.Fatalf("Verify error = %v", err)
+		}
+		if ver.Status != VerificationStatusFailed {
+			t.Fatalf("got status=%s (%s), want FAILED while parent Deployment has 1/2 ready", ver.Status, ver.Message)
+		}
+
+		readyClient := fake.NewSimpleClientset(
+			&appsv1.ReplicaSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "fixture-app-845dcc6f9d", Namespace: "sre-fixtures"},
+				Spec:       appsv1.ReplicaSetSpec{Replicas: int32Ptr(0)},
+				Status:     appsv1.ReplicaSetStatus{Replicas: 0, ReadyReplicas: 0},
+			},
+			&appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "fixture-app", Namespace: "sre-fixtures", Generation: 2},
+				Spec:       appsv1.DeploymentSpec{Replicas: int32Ptr(2)},
+				Status: appsv1.DeploymentStatus{
+					ObservedGeneration: 2,
+					Replicas:           2,
+					UpdatedReplicas:    2,
+					ReadyReplicas:      2,
+					AvailableReplicas:  2,
+				},
+			},
+		)
+		verOK, err := NewExecutor(readyClient).Verify(context.Background(), prop)
+		if err != nil {
+			t.Fatalf("Verify(ready) error = %v", err)
+		}
+		if verOK.Status != VerificationStatusVerified {
+			t.Fatalf("got status=%s (%s), want VERIFIED once parent Deployment reaches 2/2 ready", verOK.Status, verOK.Message)
+		}
+	})
+
 	t.Run("service verifies EndpointSlices", func(t *testing.T) {
 		readyTrue := true
 		client := fake.NewSimpleClientset(
