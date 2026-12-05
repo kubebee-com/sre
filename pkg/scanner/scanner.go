@@ -214,7 +214,7 @@ func (s *ClusterScanner) scanPods(ctx context.Context, namespace string) ([]*Iss
 		if len(findings) == 0 {
 			continue
 		}
-		logs, logErr := s.fetchPodLogsSnippetWithError(ctx, pod.Namespace, pod.Name)
+		logs, logErr := s.fetchContainerLogsSnippetWithError(ctx, pod.Namespace, pod.Name, selectPodLogContainer(&pod))
 		if logErr != nil && !isIgnorableContainerLogError(logErr) {
 			enrichmentErrors = append(enrichmentErrors, fmt.Errorf("read logs for Pod %s/%s: %w", pod.Namespace, pod.Name, logErr))
 		}
@@ -1302,12 +1302,67 @@ func (s *ClusterScanner) servicePortMismatchWithError(ctx context.Context, servi
 	return "", nil
 }
 
+func selectPodLogContainer(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
+	}
+	statuses := make([]corev1.ContainerStatus, 0, len(pod.Status.ContainerStatuses)+len(pod.Status.InitContainerStatuses)+len(pod.Status.EphemeralContainerStatuses))
+	statuses = append(statuses, pod.Status.ContainerStatuses...)
+	statuses = append(statuses, pod.Status.InitContainerStatuses...)
+	statuses = append(statuses, pod.Status.EphemeralContainerStatuses...)
+
+	// 1. Prefer containers with active crash or non-zero termination states.
+	for _, cs := range statuses {
+		if cs.Name == "" {
+			continue
+		}
+		if (cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff") ||
+			(cs.State.Terminated != nil && (cs.State.Terminated.ExitCode != 0 || cs.State.Terminated.Reason == "OOMKilled")) ||
+			(cs.LastTerminationState.Terminated != nil && (cs.LastTerminationState.Terminated.ExitCode != 0 || cs.LastTerminationState.Terminated.Reason == "OOMKilled")) {
+			return cs.Name
+		}
+	}
+	// 2. Otherwise prefer any waiting, non-ready, or restarted container (skipping cleanly completed init containers).
+	for _, cs := range statuses {
+		if cs.Name == "" {
+			continue
+		}
+		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode == 0 && cs.State.Terminated.Reason != "OOMKilled" {
+			continue
+		}
+		if cs.State.Waiting != nil || !cs.Ready || cs.RestartCount > 0 {
+			return cs.Name
+		}
+	}
+	// 3. Fall back to the first declared container so multi-container pods always send ?container=.
+	for _, c := range pod.Spec.Containers {
+		if c.Name != "" {
+			return c.Name
+		}
+	}
+	for _, cs := range statuses {
+		if cs.Name != "" {
+			return cs.Name
+		}
+	}
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name != "" {
+			return c.Name
+		}
+	}
+	return ""
+}
+
 func (s *ClusterScanner) fetchPodLogsSnippet(ctx context.Context, namespace, name string) string {
 	logs, _ := s.fetchPodLogsSnippetWithError(ctx, namespace, name)
 	return logs
 }
 
 func (s *ClusterScanner) fetchPodLogsSnippetWithError(ctx context.Context, namespace, name string) (string, error) {
+	return s.fetchContainerLogsSnippetWithError(ctx, namespace, name, "")
+}
+
+func (s *ClusterScanner) fetchContainerLogsSnippetWithError(ctx context.Context, namespace, name, container string) (string, error) {
 	const maxPodLogBytes = 32 * 1024
 	tailLines := int64(30)
 	if s == nil || s.client == nil {
@@ -1316,6 +1371,7 @@ func (s *ClusterScanner) fetchPodLogsSnippetWithError(ctx context.Context, names
 	var retrievalErrors []error
 	for _, previous := range []bool{true, false} {
 		stream, err := s.client.CoreV1().Pods(namespace).GetLogs(name, &corev1.PodLogOptions{
+			Container: container,
 			TailLines: &tailLines,
 			Previous:  previous,
 		}).Stream(ctx)

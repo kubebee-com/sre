@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -192,6 +193,113 @@ func TestScanPodsIgnoresWaitingAndMissingPreviousContainerLogErrors(t *testing.T
 	}
 	if len(report.Issues) != 1 || report.Issues[0].Category != CategoryImagePull {
 		t.Fatalf("expected ImagePull issue, got %#v", report.Issues)
+	}
+}
+
+func TestScanPodsSelectsFailingContainerForMultiContainerPodLogs(t *testing.T) {
+	crashingMulti := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "quantvibe-agy-685d8c6ccc-46grb", Namespace: "quantvibe", UID: "uid-multi-crash"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "vpn-gateway-proxy"},
+				{Name: "quant-agy"},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{
+					Name:  "vpn-gateway-proxy",
+					Ready: true,
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()}},
+				},
+				{
+					Name:         "quant-agy",
+					Ready:        false,
+					RestartCount: 4,
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "CrashLoopBackOff",
+						Message: "back-off restarting failed container",
+					}},
+				},
+			},
+		},
+	}
+	evictedMulti := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-evicted", Namespace: "quantvibe", UID: "uid-multi-evicted"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "worker"},
+				{Name: "sidecar"},
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase:   corev1.PodFailed,
+			Reason:  "Evicted",
+			Message: "The node was low on resource: memory.",
+		},
+	}
+
+	base, _ := url.Parse("http://logs.invalid")
+	k8sClient := fake.NewSimpleClientset(crashingMulti, evictedMulti)
+	seenContainers := map[string][]string{}
+	client := optionAwareLogClient{
+		Interface: k8sClient,
+		base:      base,
+		httpClient: &http.Client{Transport: coverageRoundTripper(func(r *http.Request) (*http.Response, error) {
+			container := r.URL.Query().Get("container")
+			if container == "" {
+				status := apierrors.NewBadRequest("a container name must be specified for pod").Status()
+				return nil, &apierrors.StatusError{ErrStatus: status}
+			}
+			podPath := r.URL.Path
+			seenContainers[podPath] = append(seenContainers[podPath], container)
+			if strings.Contains(podPath, "quantvibe-agy") && r.URL.Query().Get("previous") == "true" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("fatal: crash from quant-agy\n")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})},
+	}
+
+	sc := NewClusterScanner(client)
+	report, err := sc.ScanWithPlan(context.Background(), scanPlanForAnalyzer("PodAnalyzer"))
+	if err != nil {
+		t.Fatalf("ScanWithPlan() error = %v", err)
+	}
+	if len(report.Analyzers) != 1 || report.Analyzers[0].Error != "" {
+		t.Fatalf("PodAnalyzer reported error on multi-container pod: %#v", report.Analyzers)
+	}
+
+	var crashIssue *Issue
+	for _, iss := range report.Issues {
+		if iss.Name == "quantvibe-agy-685d8c6ccc-46grb" {
+			crashIssue = iss
+			break
+		}
+	}
+	if crashIssue == nil {
+		t.Fatalf("expected CrashLoopBackOff issue for quantvibe-agy pod, got %#v", report.Issues)
+	}
+	if !strings.Contains(crashIssue.LogsSnippet, "fatal: crash from quant-agy") {
+		t.Fatalf("expected failing container logs snippet, got %q", crashIssue.LogsSnippet)
+	}
+	for path, containers := range seenContainers {
+		for _, c := range containers {
+			if strings.Contains(path, "quantvibe-agy") && c != "quant-agy" {
+				t.Fatalf("expected quant-agy container log request, got %q", c)
+			}
+			if strings.Contains(path, "worker-evicted") && c != "worker" {
+				t.Fatalf("expected fallback first container 'worker', got %q", c)
+			}
+		}
 	}
 }
 
