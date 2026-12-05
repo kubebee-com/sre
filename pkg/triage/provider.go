@@ -488,50 +488,95 @@ func validateKubectlCommand(fields []string) error {
 	if len(fields) < 2 {
 		return fmt.Errorf("kubectl command is incomplete")
 	}
-	verb := fields[1]
+
+	index := 1
+	var leadingFlags []string
+	for index < len(fields) && strings.HasPrefix(fields[index], "-") {
+		flag := fields[index]
+		name, value, hasValue := strings.Cut(flag, "=")
+		switch name {
+		case "-n", "--namespace":
+			leadingFlags = append(leadingFlags, flag)
+			if !hasValue {
+				if index+1 >= len(fields) || strings.HasPrefix(fields[index+1], "-") {
+					return fmt.Errorf("kubectl argument is missing a value")
+				}
+				if !safeCommandToken(fields[index+1]) {
+					return fmt.Errorf("kubectl argument value is unsafe")
+				}
+				index++
+			} else if !safeCommandToken(value) {
+				return fmt.Errorf("kubectl argument is unsafe")
+			}
+		case "-A", "--all-namespaces":
+			if hasValue {
+				return fmt.Errorf("kubectl argument is malformed")
+			}
+			leadingFlags = append(leadingFlags, flag)
+		default:
+			return fmt.Errorf("kubectl command verb is not allow-listed")
+		}
+		index++
+	}
+	if index >= len(fields) {
+		return fmt.Errorf("kubectl command is incomplete")
+	}
+
+	verb := fields[index]
 	switch verb {
 	case "get", "describe", "logs", "top", "events", "delete", "rollout", "cordon", "scale", "set":
 	default:
 		return fmt.Errorf("kubectl command verb is not allow-listed")
 	}
-	for index := 2; index < len(fields); index++ {
-		argument := fields[index]
+	for _, flag := range leadingFlags {
+		if err := validateKubectlArgument(verb, flag); err != nil {
+			return err
+		}
+	}
+
+	rest := fields[index+1:]
+	var positionals []string
+	for argIdx := 0; argIdx < len(rest); argIdx++ {
+		argument := rest[argIdx]
 		if requiresKubectlValue(verb, argument) {
-			if index+1 >= len(fields) || strings.HasPrefix(fields[index+1], "-") {
+			if argIdx+1 >= len(rest) || strings.HasPrefix(rest[argIdx+1], "-") {
 				return fmt.Errorf("kubectl argument is missing a value")
 			}
-			if !safeCommandToken(fields[index+1]) {
+			if !safeCommandToken(rest[argIdx+1]) {
 				return fmt.Errorf("kubectl argument value is unsafe")
 			}
-			index++
+			argIdx++
 		}
 		if err := validateKubectlArgument(verb, argument); err != nil {
 			return err
+		}
+		if !strings.HasPrefix(argument, "-") {
+			positionals = append(positionals, argument)
 		}
 	}
 
 	switch verb {
 	case "delete":
-		if len(fields) < 4 || (fields[2] != "pod" && fields[2] != "pods") {
+		if len(positionals) < 2 || (positionals[0] != "pod" && positionals[0] != "pods") {
 			return fmt.Errorf("kubectl delete is limited to named pods")
 		}
 	case "rollout":
-		if len(fields) < 4 || fields[2] != "restart" || !strings.Contains(fields[3], "/") {
+		if len(positionals) < 2 || positionals[0] != "restart" || !strings.Contains(positionals[1], "/") {
 			return fmt.Errorf("kubectl rollout command is incomplete")
 		}
 	case "cordon":
-		if len(fields) != 3 || strings.HasPrefix(fields[2], "-") {
+		if len(positionals) != 1 {
 			return fmt.Errorf("kubectl cordon command is incomplete")
 		}
 	case "scale":
-		if len(fields) < 4 || strings.HasPrefix(fields[2], "-") {
+		if len(positionals) < 1 {
 			return fmt.Errorf("kubectl scale command is incomplete")
 		}
-		if !hasSafeReplicaFlag(fields[3:]) {
+		if !hasSafeReplicaFlag(rest) {
 			return fmt.Errorf("kubectl scale requires a bounded replica count")
 		}
 	case "set":
-		if len(fields) < 4 || fields[2] != "image" || !strings.Contains(fields[3], "/") {
+		if len(positionals) < 2 || positionals[0] != "image" || !strings.Contains(positionals[1], "/") {
 			return fmt.Errorf("kubectl set image command is incomplete")
 		}
 	}
