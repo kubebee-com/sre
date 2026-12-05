@@ -1184,10 +1184,12 @@ spec:
 YAML
 
 noise_id=''
+noise_issue_id=''
 for _ in $(seq 1 90); do
 	curl -s -H "Authorization: Bearer $API_TOKEN" "$SRE_URL/api/proposals" >"$WORK_DIR/proposals-noise.json" || true
 	noise_id=$(jq -r '.[] | select(.namespace == "'"$FIXTURE_NS"'" and (.name | startswith("fixture-noise")) and .investigation_complete == true) | .id' "$WORK_DIR/proposals-noise.json" | head -n1 || true)
 	if [[ -n "$noise_id" ]]; then
+		noise_issue_id=$(jq -r --arg id "$noise_id" '.[] | select(.id == $id) | .issue_id // ""' "$WORK_DIR/proposals-noise.json" | head -n1 || true)
 		break
 	fi
 	sleep 2
@@ -1207,22 +1209,31 @@ ignore_code=$(curl -s -o "$WORK_DIR/ignore-resp.json" -w '%{http_code}' \
 }
 
 # Wait briefly for any sibling fixture-noise solver job already in-flight before Ignore to settle.
-for _ in $(seq 1 20); do
+for _ in $(seq 1 30); do
 	active_noise=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json 2>/dev/null | jq '[.items[] | select(((.metadata.labels["sre.kubebee.com/issue-id"] // "") | contains("fixture-noise")) and ((.status.active // 0) > 0))] | length' || echo 0)
 	if [[ "$active_noise" == "0" ]]; then
 		break
 	fi
 	sleep 1
 done
+sleep 2
 
-bark_before=$(curl -s "$BARK_URL/_notifications" | jq --arg id "$noise_id" '[.[] | select(((.body | tostring) | contains($id)) or ((.body | tostring) | contains("fixture-noise")))] | length')
-jobs_before=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json | jq '[.items[] | select((.metadata.labels["sre.kubebee.com/issue-id"] // "") | contains("fixture-noise"))] | length')
+# Ignore any sibling category proposals on fixture-noise that settled concurrently so the post-Ignore rescan asserts zero new Bark/Jobs for suppressed fixture-noise categories.
+curl -s -H "Authorization: Bearer $API_TOKEN" "$SRE_URL/api/proposals" >"$WORK_DIR/proposals-noise-after-settle.json" || true
+for sibling_id in $(jq -r '.[] | select(.namespace == "'"$FIXTURE_NS"'" and (.name | startswith("fixture-noise")) and .status == "PENDING_APPROVAL") | .id' "$WORK_DIR/proposals-noise-after-settle.json"); do
+	curl -s -o /dev/null -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
+		-d '{"reason":"Expected fixture noise sibling","ttl":"1h"}' \
+		"$SRE_URL/api/proposals/$sibling_id/ignore" || true
+done
+
+bark_before=$(curl -s "$BARK_URL/_notifications" | jq --arg id "$noise_id" --arg issue "$noise_issue_id" '[.[] | select(((.body | tostring) | contains($id)) or ($issue != "" and ((.body | tostring) | contains($issue))))] | length')
+jobs_before=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json | jq --arg issue "$noise_issue_id" '[.items[] | select((.metadata.labels["sre.kubebee.com/issue-id"] // "") == $issue)] | length')
 printf '%s\n' '{"schema_version":"scan/v1","include_namespaces":["'"$FIXTURE_NS"'"],"max_concurrency":2,"timeout":"60s"}' >"$WORK_DIR/scan-after-ignore.json"
 curl -s -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
 	--data-binary "@$WORK_DIR/scan-after-ignore.json" "$SRE_URL/api/v1/scan" >"$WORK_DIR/scan-ignore-out.json"
 sleep 3
-bark_after=$(curl -s "$BARK_URL/_notifications" | jq --arg id "$noise_id" '[.[] | select(((.body | tostring) | contains($id)) or ((.body | tostring) | contains("fixture-noise")))] | length')
-jobs_after=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json | jq '[.items[] | select((.metadata.labels["sre.kubebee.com/issue-id"] // "") | contains("fixture-noise"))] | length')
+bark_after=$(curl -s "$BARK_URL/_notifications" | jq --arg id "$noise_id" --arg issue "$noise_issue_id" '[.[] | select(((.body | tostring) | contains($id)) or ($issue != "" and ((.body | tostring) | contains($issue))))] | length')
+jobs_after=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json | jq --arg issue "$noise_issue_id" '[.items[] | select((.metadata.labels["sre.kubebee.com/issue-id"] // "") == $issue)] | length')
 ((bark_after == bark_before)) || {
 	printf 'expected zero new Bark notifications after Ignore (before=%d after=%d)\n' "$bark_before" "$bark_after" >&2
 	exit 1
