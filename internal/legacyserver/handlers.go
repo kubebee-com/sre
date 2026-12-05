@@ -274,6 +274,8 @@ func (s *Server) statusSettings() StatusSettings {
 	if s.bark != nil {
 		settings.BarkConfigured = s.bark.HasBarkConfig()
 		settings.BarkURLDisplay = s.bark.MaskedURL()
+		settings.BarkServerURLDisplay = s.bark.PreconfiguredServerURL()
+		settings.BarkProxyURLDisplay = s.bark.MaskedProxyURL()
 		settings.BarkTargets = s.bark.MaskedTargets()
 		group, sound, encrypted, allowedHTTPS, allowedInternal := s.bark.Settings()
 		settings.BarkGroup = group
@@ -1427,6 +1429,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"webhook_configured":          settings.WebhookConfigured,
 			"bark_configured":             settings.BarkConfigured,
 			"bark_url_display":            settings.BarkURLDisplay,
+			"bark_server_url_display":     settings.BarkServerURLDisplay,
+			"bark_proxy_url_display":      settings.BarkProxyURLDisplay,
 			"bark_targets":                settings.BarkTargets,
 			"bark_group":                  settings.BarkGroup,
 			"bark_sound":                  settings.BarkSound,
@@ -1453,6 +1457,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			ClearBarkEncryption      bool      `json:"clear_bark_encryption"`
 			BarkAllowedHTTPSHosts    *[]string `json:"bark_allowed_https_hosts"`
 			BarkAllowedInternalHosts *[]string `json:"bark_allowed_internal_hosts"`
+			BarkProxyURL             *string   `json:"bark_proxy_url"`
+			ClearBarkProxyURL        bool      `json:"clear_bark_proxy_url"`
 		}
 		if !decodeJSON(w, r, &req) {
 			return
@@ -1467,7 +1473,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			req.BarkDeviceKeys != nil || req.ClearBarkDeviceKeys ||
 			req.BarkGroup != nil || req.BarkSound != nil ||
 			req.BarkEncryptionKey != nil || req.BarkEncryptionIV != nil || req.ClearBarkEncryption ||
-			req.BarkAllowedHTTPSHosts != nil || req.BarkAllowedInternalHosts != nil
+			req.BarkAllowedHTTPSHosts != nil || req.BarkAllowedInternalHosts != nil ||
+			req.BarkProxyURL != nil || req.ClearBarkProxyURL
 		if s.bark != nil && hasBarkUpdate {
 			if err := s.bark.UpdateConfig(notifier.BarkConfigPatch{
 				URL:                  req.BarkURL,
@@ -1481,6 +1488,8 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				ClearEncryption:      req.ClearBarkEncryption,
 				AllowedHTTPSHosts:    req.BarkAllowedHTTPSHosts,
 				AllowedInternalHosts: req.BarkAllowedInternalHosts,
+				ProxyURL:             req.BarkProxyURL,
+				ClearProxyURL:        req.ClearBarkProxyURL,
 			}); err != nil {
 				s.writeError(w, http.StatusBadRequest, s.redactor.SanitizeText(err.Error()))
 				return
@@ -1488,12 +1497,14 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		settings := s.statusSettings()
 		s.writeJSON(w, http.StatusOK, map[string]interface{}{
-			"status":           "success",
-			"message":          "Configuration updated",
-			"bark_configured":  settings.BarkConfigured,
-			"bark_url_display": settings.BarkURLDisplay,
-			"bark_targets":     settings.BarkTargets,
-			"bark_encrypted":   settings.BarkEncrypted,
+			"status":                  "success",
+			"message":                 "Configuration updated",
+			"bark_configured":         settings.BarkConfigured,
+			"bark_url_display":        settings.BarkURLDisplay,
+			"bark_server_url_display": settings.BarkServerURLDisplay,
+			"bark_proxy_url_display":  settings.BarkProxyURLDisplay,
+			"bark_targets":            settings.BarkTargets,
+			"bark_encrypted":          settings.BarkEncrypted,
 		})
 
 	default:

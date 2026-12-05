@@ -682,7 +682,7 @@ func TestLoadConfigBarkAndAgentSolverDefaultsEnvFlagsAndRedaction(t *testing.T) 
 	if defaults.BarkGroup != DefaultBarkGroup || defaults.BarkSound != DefaultBarkSound {
 		t.Fatalf("unexpected Bark defaults: group=%q sound=%q", defaults.BarkGroup, defaults.BarkSound)
 	}
-	if !reflect.DeepEqual(defaults.BarkAllowedHTTPSHosts, []string{"api.day.app", "bark.phslc.com"}) {
+	if !reflect.DeepEqual(defaults.BarkAllowedHTTPSHosts, []string{"api.day.app", "bark.phslc.com", "bark-lan.phslc.com"}) {
 		t.Fatalf("BarkAllowedHTTPSHosts default = %#v", defaults.BarkAllowedHTTPSHosts)
 	}
 	if !reflect.DeepEqual(defaults.BarkAllowedInternalHosts, []string{"bark-server", "quant-bark-server", "bark-server.quantvibe", "bark-server.quantvibe.svc.cluster.local"}) {
@@ -693,6 +693,7 @@ func TestLoadConfigBarkAndAgentSolverDefaultsEnvFlagsAndRedaction(t *testing.T) 
 	t.Setenv("BARK_DEVICE_KEYS", "fallback-key")
 	t.Setenv("SRE_BARK_URL", "https://bark.phslc.com/secret-device-key-123456")
 	t.Setenv("SRE_BARK_DEVICE_KEYS", "key-alpha-1111, key-beta-2222")
+	t.Setenv("SRE_BARK_PROXY_URL", "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888")
 	t.Setenv("SRE_BARK_GROUP", "Prod SRE")
 	t.Setenv("SRE_BARK_SOUND", "alarm")
 	t.Setenv("SRE_BARK_ENCRYPTION_KEY", "1234567890abcdef")
@@ -717,6 +718,7 @@ func TestLoadConfigBarkAndAgentSolverDefaultsEnvFlagsAndRedaction(t *testing.T) 
 	cfg := LoadConfigArgs([]string{"--bark-group=Flag Group", "--agent-solver-auto-min-occurrences=6"})
 	if cfg.BarkURL != "https://bark.phslc.com/secret-device-key-123456" ||
 		!reflect.DeepEqual(cfg.BarkDeviceKeys, []string{"key-alpha-1111", "key-beta-2222"}) ||
+		cfg.BarkProxyURL != "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888" ||
 		cfg.BarkGroup != "Flag Group" ||
 		cfg.BarkSound != "alarm" ||
 		cfg.BarkEncryptionKey != "1234567890abcdef" ||

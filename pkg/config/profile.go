@@ -728,6 +728,7 @@ func ResolveConfig(options ResolveOptions) (*Config, UserConfig, error) {
 	stringValue(&cfg.WebhookURL, "webhook-url", "", flags, environment, "WEBHOOK_URL")
 	stringValue(&cfg.BarkURL, "bark-url", "", flags, environment, "SRE_BARK_URL", "BARK_URL")
 	cfg.BarkDeviceKeys = listValues(nil, flags, environment, "bark-device-keys", "SRE_BARK_DEVICE_KEYS", "BARK_DEVICE_KEYS")
+	stringValue(&cfg.BarkProxyURL, "bark-proxy-url", "", flags, environment, "SRE_BARK_PROXY_URL")
 	stringValue(&cfg.BarkGroup, "bark-group", DefaultBarkGroup, flags, environment, "SRE_BARK_GROUP")
 	stringValue(&cfg.BarkSound, "bark-sound", DefaultBarkSound, flags, environment, "SRE_BARK_SOUND")
 	stringValue(&cfg.BarkEncryptionKey, "bark-encryption-key", "", flags, environment, "SRE_BARK_ENCRYPTION_KEY")

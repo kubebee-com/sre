@@ -76,12 +76,25 @@ async function main(){
  const ignoreCall=apiCalls.find(c=>c.url==='/api/proposals/prop-deep-42/ignore');
  assert.ok(ignoreCall,'ignore API call should be made');
  assert.deepEqual(JSON.parse(ignoreCall.options.body),{reason:'Maintenance window',ttl:'24h'});
+ ctx.updateRuntimeSettings({
+  bark_configured: false,
+  bark_server_url_display: 'https://bark-lan.phslc.com',
+  bark_proxy_url_display: 'http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888'
+ });
+ assert.equal(element('settings-bark-status').textContent, 'Awaiting device keys');
+ assert.match(element('settings-bark-preview').textContent, /Preconfigured: https:\/\/bark-lan\.phslc\.com \(awaiting device keys\)/);
+ assert.equal(element('settings-bark-proxy-preview').textContent, 'Proxy: http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888');
  element('settings-bark-url').value='';
+ element('settings-bark-proxy-url').value='';
+ element('settings-bark-device-keys').value='lan-key-1';
  element('settings-bark-group').value='SRE OnCall';
  await ctx.saveBarkConfig();
  const barkCfgCall=apiCalls.find(c=>c.url==='/api/config');
  assert.ok(barkCfgCall,'saveBarkConfig should call /api/config');
- assert.equal(JSON.parse(barkCfgCall.options.body).bark_url,undefined,'blank Bark URL must not overwrite saved secret');
+ const barkPayload=JSON.parse(barkCfgCall.options.body);
+ assert.equal(barkPayload.bark_url,undefined,'blank Bark URL must not overwrite saved secret');
+ assert.equal(barkPayload.bark_proxy_url,undefined,'blank Bark proxy URL must not overwrite saved proxy');
+ assert.deepEqual(barkPayload.bark_device_keys,['lan-key-1']);
  console.log('proposal workflow contracts passed');
 }
 main().catch(err=>{console.error(err);process.exitCode=1;});

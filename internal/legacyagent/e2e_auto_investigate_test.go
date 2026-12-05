@@ -19,6 +19,7 @@ import (
 	"github.com/kubebee-com/sre/pkg/config"
 	"github.com/kubebee-com/sre/pkg/notifier"
 	"github.com/kubebee-com/sre/pkg/remediation"
+	"github.com/kubebee-com/sre/pkg/sanitizer"
 	"github.com/kubebee-com/sre/pkg/scanner"
 	"github.com/kubebee-com/sre/pkg/scanplan"
 	"github.com/kubebee-com/sre/pkg/triage"
@@ -742,4 +743,64 @@ func (r *recordingHarnessRunner) ApplySolution(ctx context.Context, req agenthar
 		return r.onApply(req)
 	}
 	return r.inner.ApplySolution(ctx, req)
+}
+
+func TestBuildBarkNotifierWiresProxyAndPreconfiguredServer(t *testing.T) {
+	cfg := &config.Config{
+		BarkURL:               "https://bark-lan.phslc.com",
+		BarkProxyURL:          "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888",
+		BarkGroup:             "Kubebee SRE",
+		BarkSound:             "minuet",
+		PublicURL:             "https://sre.example.com",
+		BarkAllowedHTTPSHosts: []string{"api.day.app", "bark.phslc.com", "bark-lan.phslc.com"},
+	}
+	bn := buildBarkNotifier(cfg, nil)
+	if bn.HasBarkConfig() {
+		t.Fatal("expected HasBarkConfig() == false while awaiting device keys")
+	}
+	if got := bn.PreconfiguredServerURL(); got != "https://bark-lan.phslc.com" {
+		t.Fatalf("PreconfiguredServerURL() = %q, want https://bark-lan.phslc.com", got)
+	}
+	if got := bn.MaskedProxyURL(); got != cfg.BarkProxyURL {
+		t.Fatalf("MaskedProxyURL() = %q, want %q", got, cfg.BarkProxyURL)
+	}
+}
+
+func TestProviderSecretValuesPreservesPreconfiguredBarkServerAndRedactsKeys(t *testing.T) {
+	preconfiguredCfg := &config.Config{
+		BarkURL:               "https://bark-lan.phslc.com",
+		BarkProxyURL:          "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888",
+		BarkAllowedHTTPSHosts: []string{"api.day.app", "bark.phslc.com", "bark-lan.phslc.com"},
+	}
+	redactor := sanitizer.RedactorForSecrets(providerSecretValues(preconfiguredCfg)...)
+	rendered := redactor.SafeLogValue(`{"bark_server_url_display":"https://bark-lan.phslc.com","bark_proxy_url_display":"http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888"}`)
+	if !strings.Contains(rendered, "https://bark-lan.phslc.com") {
+		t.Fatalf("expected preconfigured Bark server URL to remain visible, got %s", rendered)
+	}
+	if !strings.Contains(rendered, "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888") {
+		t.Fatalf("expected clean Bark proxy URL to remain visible, got %s", rendered)
+	}
+
+	bn := buildBarkNotifier(preconfiguredCfg, providerSecretValues(preconfiguredCfg))
+	if got := bn.PreconfiguredServerURL(); got != "https://bark-lan.phslc.com" {
+		t.Fatalf("PreconfiguredServerURL() = %q, want https://bark-lan.phslc.com", got)
+	}
+
+	secretCfg := &config.Config{
+		BarkURL:           "https://bark-lan.phslc.com, https://bark.phslc.com/secret-device-key-77",
+		BarkDeviceKeys:    []string{"extra-device-key-99"},
+		BarkProxyURL:      "http://proxyuser:proxypass@vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888",
+		BarkEncryptionKey: "1234567890abcdef",
+		BarkEncryptionIV:  "fedcba0987654321",
+	}
+	secretRedactor := sanitizer.RedactorForSecrets(providerSecretValues(secretCfg)...)
+	scrubbed := secretRedactor.SafeLogValue("base=https://bark-lan.phslc.com url=https://bark.phslc.com/secret-device-key-77 key2=extra-device-key-99 proxy=http://proxyuser:proxypass@vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888 aes=1234567890abcdef iv=fedcba0987654321")
+	if !strings.Contains(scrubbed, "https://bark-lan.phslc.com") {
+		t.Fatalf("expected base Bark URL to remain unredacted alongside keyed target, got %s", scrubbed)
+	}
+	for _, secret := range []string{"secret-device-key-77", "extra-device-key-99", "proxyuser:proxypass", "proxypass", "1234567890abcdef", "fedcba0987654321"} {
+		if strings.Contains(scrubbed, secret) {
+			t.Fatalf("expected secret %q to be redacted in %s", secret, scrubbed)
+		}
+	}
 }

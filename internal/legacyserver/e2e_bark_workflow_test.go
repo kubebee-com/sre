@@ -767,3 +767,111 @@ func TestSolveEndpointExtendsWriteDeadlinePastServerTimeout(t *testing.T) {
 		t.Fatalf("extended write deadline = %v, want >= %v", rec.deadline, wantMin)
 	}
 }
+
+func TestConfigPreconfiguredBarkLanAndProxyActivation(t *testing.T) {
+	engine := remediation.NewEngine(nil)
+	defer engine.Close()
+
+	const proxyURL = "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888"
+	const deviceKey = "lan-secret-device-key-999"
+
+	srv := NewServer(0, nil, nil, engine, nil, ServerOptions{
+		APIToken:        "config-token",
+		RequireAPIToken: true,
+		BarkURL:         "https://bark-lan.phslc.com",
+		BarkProxyURL:    proxyURL,
+		BarkGroup:       "Kubebee SRE",
+	})
+	h := testHandler(t, srv)
+
+	getReq := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+	getReq.Header.Set("Authorization", "Bearer config-token")
+	getRR := httptest.NewRecorder()
+	h.ServeHTTP(getRR, getReq)
+	if getRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/config status = %d, body = %s", getRR.Code, getRR.Body.String())
+	}
+	var initial struct {
+		BarkConfigured       bool     `json:"bark_configured"`
+		BarkURLDisplay       string   `json:"bark_url_display"`
+		BarkServerURLDisplay string   `json:"bark_server_url_display"`
+		BarkProxyURLDisplay  string   `json:"bark_proxy_url_display"`
+		BarkTargets          []string `json:"bark_targets"`
+	}
+	if err := json.Unmarshal(getRR.Body.Bytes(), &initial); err != nil {
+		t.Fatalf("decode initial config: %v", err)
+	}
+	if initial.BarkConfigured {
+		t.Fatalf("expected bark_configured=false before keys are added")
+	}
+	if initial.BarkURLDisplay != "" || len(initial.BarkTargets) != 0 {
+		t.Fatalf("expected empty bark_url_display/bark_targets before keys are added, got %q / %v", initial.BarkURLDisplay, initial.BarkTargets)
+	}
+	if initial.BarkServerURLDisplay != "https://bark-lan.phslc.com" {
+		t.Fatalf("bark_server_url_display = %q, want https://bark-lan.phslc.com", initial.BarkServerURLDisplay)
+	}
+	if initial.BarkProxyURLDisplay != proxyURL {
+		t.Fatalf("bark_proxy_url_display = %q, want %q", initial.BarkProxyURLDisplay, proxyURL)
+	}
+
+	// Supply only device keys via /api/config: preconfigured server + proxy stay intact and delivery activates.
+	postReq := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(`{"bark_device_keys":["`+deviceKey+`"]}`))
+	postReq.Header.Set("Authorization", "Bearer config-token")
+	postReq.Header.Set("Content-Type", "application/json")
+	postRR := httptest.NewRecorder()
+	h.ServeHTTP(postRR, postReq)
+	if postRR.Code != http.StatusOK {
+		t.Fatalf("POST /api/config (keys) status = %d, body = %s", postRR.Code, postRR.Body.String())
+	}
+	if strings.Contains(postRR.Body.String(), deviceKey) {
+		t.Fatalf("device key leaked in POST /api/config response: %s", postRR.Body.String())
+	}
+	var updated struct {
+		BarkConfigured       bool     `json:"bark_configured"`
+		BarkServerURLDisplay string   `json:"bark_server_url_display"`
+		BarkProxyURLDisplay  string   `json:"bark_proxy_url_display"`
+		BarkTargets          []string `json:"bark_targets"`
+	}
+	if err := json.Unmarshal(postRR.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated config: %v", err)
+	}
+	if !updated.BarkConfigured {
+		t.Fatalf("expected bark_configured=true after supplying keys")
+	}
+	if updated.BarkProxyURLDisplay != proxyURL {
+		t.Fatalf("bark_proxy_url_display = %q after key update, want %q", updated.BarkProxyURLDisplay, proxyURL)
+	}
+	if len(updated.BarkTargets) != 1 || !strings.HasPrefix(updated.BarkTargets[0], "https://bark-lan.phslc.com/") {
+		t.Fatalf("unexpected bark_targets = %v", updated.BarkTargets)
+	}
+
+	// Reject disallowed proxy URL (e.g. raw LAN IP).
+	badProxyReq := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(`{"bark_proxy_url":"http://192.168.8.8:8888"}`))
+	badProxyReq.Header.Set("Authorization", "Bearer config-token")
+	badProxyReq.Header.Set("Content-Type", "application/json")
+	badProxyRR := httptest.NewRecorder()
+	h.ServeHTTP(badProxyRR, badProxyReq)
+	if badProxyRR.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/config invalid proxy status = %d, want 400", badProxyRR.Code)
+	}
+
+	// Clearing proxy URL explicitly removes it without dropping targets.
+	clearProxyReq := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(`{"clear_bark_proxy_url":true}`))
+	clearProxyReq.Header.Set("Authorization", "Bearer config-token")
+	clearProxyReq.Header.Set("Content-Type", "application/json")
+	clearProxyRR := httptest.NewRecorder()
+	h.ServeHTTP(clearProxyRR, clearProxyReq)
+	if clearProxyRR.Code != http.StatusOK {
+		t.Fatalf("POST /api/config clear proxy status = %d, body = %s", clearProxyRR.Code, clearProxyRR.Body.String())
+	}
+	var cleared struct {
+		BarkConfigured      bool   `json:"bark_configured"`
+		BarkProxyURLDisplay string `json:"bark_proxy_url_display"`
+	}
+	if err := json.Unmarshal(clearProxyRR.Body.Bytes(), &cleared); err != nil {
+		t.Fatalf("decode cleared config: %v", err)
+	}
+	if !cleared.BarkConfigured || cleared.BarkProxyURLDisplay != "" {
+		t.Fatalf("unexpected cleared config: %+v", cleared)
+	}
+}

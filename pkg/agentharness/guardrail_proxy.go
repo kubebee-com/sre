@@ -1,15 +1,21 @@
 package agentharness
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -296,13 +302,18 @@ func (p *GuardrailProxy) Start(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	kubeTLSConfig, err := generateLoopbackTLSConfig()
+	if err != nil {
+		return fmt.Errorf("generate guardrail kube loopback TLS cert: %w", err)
+	}
 	type listenerSpec struct {
 		name    string
 		addr    string
 		handler http.Handler
+		tlsCfg  *tls.Config
 	}
 	specs := []listenerSpec{
-		{name: "kube", addr: p.cfg.KubeBindAddr, handler: p.KubeHandler()},
+		{name: "kube", addr: p.cfg.KubeBindAddr, handler: p.KubeHandler(), tlsCfg: kubeTLSConfig},
 		{name: "llm", addr: p.cfg.LLMBindAddr, handler: p.LLMHandler()},
 		{name: "gitops", addr: p.cfg.GitOpsBindAddr, handler: p.GitOpsHandler()},
 		{name: "egress", addr: p.cfg.EgressBindAddr, handler: p.EgressHandler()},
@@ -319,6 +330,12 @@ func (p *GuardrailProxy) Start(ctx context.Context) error {
 			}
 			return fmt.Errorf("listen guardrail %s proxy on %s: %w", spec.name, spec.addr, err)
 		}
+		serveLn := ln
+		if spec.tlsCfg != nil {
+			// Multiplex TLS (client-go/kubectl/helm/flux over https://127.0.0.1)
+			// and plain HTTP (loopback healthchecks and non-TLS test callers).
+			serveLn = newPeekTLSListener(ln, spec.tlsCfg)
+		}
 		srv := &http.Server{
 			Handler:           spec.handler,
 			ReadHeaderTimeout: 10 * time.Second,
@@ -330,7 +347,7 @@ func (p *GuardrailProxy) Start(ctx context.Context) error {
 			if err := s.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- fmt.Errorf("guardrail %s proxy: %w", name, err)
 			}
-		}(spec.name, srv, ln)
+		}(spec.name, srv, serveLn)
 	}
 
 	var runErr error
@@ -1318,4 +1335,145 @@ func RunGuardrailProxyHealthcheck(ctx context.Context, rawURL string) error {
 		return fmt.Errorf("guardrail-proxy healthcheck %s returned status %d", target, resp.StatusCode)
 	}
 	return nil
+}
+
+func generateLoopbackTLSConfig() (*tls.Config, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Add(-time.Hour)
+	tmpl := x509.Certificate{
+		SerialNumber: serial,
+		Subject: pkix.Name{
+			CommonName: "127.0.0.1",
+		},
+		NotBefore:             now,
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		DNSNames:              []string{"localhost"},
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		return nil, err
+	}
+	cert := tls.Certificate{
+		Certificate: [][]byte{derBytes},
+		PrivateKey:  key,
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"http/1.1"},
+	}, nil
+}
+
+type peekTLSListener struct {
+	net.Listener
+	tlsCfg *tls.Config
+	conns  chan net.Conn
+	errs   chan error
+	done   chan struct{}
+	once   sync.Once
+	wg     sync.WaitGroup
+}
+
+func newPeekTLSListener(inner net.Listener, tlsCfg *tls.Config) *peekTLSListener {
+	pl := &peekTLSListener{
+		Listener: inner,
+		tlsCfg:   tlsCfg,
+		conns:    make(chan net.Conn, 64),
+		errs:     make(chan error, 1),
+		done:     make(chan struct{}),
+	}
+	go pl.acceptLoop()
+	return pl
+}
+
+func (l *peekTLSListener) acceptLoop() {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			select {
+			case l.errs <- err:
+			default:
+			}
+			l.once.Do(func() {
+				close(l.done)
+			})
+			l.wg.Wait()
+			close(l.conns)
+			for c := range l.conns {
+				_ = c.Close()
+			}
+			return
+		}
+		l.wg.Add(1)
+		go func(conn net.Conn) {
+			defer l.wg.Done()
+			l.dispatch(conn)
+		}(c)
+	}
+}
+
+func (l *peekTLSListener) dispatch(c net.Conn) {
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(c)
+	first, err := br.Peek(1)
+	_ = c.SetReadDeadline(time.Time{})
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	pc := &peekedConn{Conn: c, r: br}
+	var out net.Conn = pc
+	if first[0] == 0x16 {
+		out = tls.Server(pc, l.tlsCfg)
+	}
+	select {
+	case l.conns <- out:
+	case <-l.done:
+		_ = out.Close()
+	}
+}
+
+func (l *peekTLSListener) Accept() (net.Conn, error) {
+	select {
+	case c, ok := <-l.conns:
+		if ok {
+			return c, nil
+		}
+		select {
+		case err := <-l.errs:
+			return nil, err
+		default:
+			return nil, net.ErrClosed
+		}
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *peekTLSListener) Close() error {
+	l.once.Do(func() {
+		close(l.done)
+	})
+	return l.Listener.Close()
+}
+
+type peekedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (p *peekedConn) Read(b []byte) (int, error) {
+	return p.r.Read(b)
 }

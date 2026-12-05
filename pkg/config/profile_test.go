@@ -847,6 +847,7 @@ func TestResolveConfigBarkAndAgentSolverPrecedence(t *testing.T) {
 			"BARK_URL":                              "https://api.day.app",
 			"SRE_BARK_URL":                          "https://bark.phslc.com",
 			"SRE_BARK_DEVICE_KEYS":                  "env-key-1, env-key-2",
+			"SRE_BARK_PROXY_URL":                    "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888",
 			"SRE_BARK_GROUP":                        "EnvGroup",
 			"SRE_BARK_ENCRYPTION_KEY":               "0123456789abcdef0123456789abcdef",
 			"SRE_BARK_ENCRYPTION_IV":                "abcdef0123456789",
@@ -878,6 +879,7 @@ func TestResolveConfigBarkAndAgentSolverPrecedence(t *testing.T) {
 	}
 	if resolved.BarkURL != "https://bark.phslc.com" ||
 		!reflect.DeepEqual(resolved.BarkDeviceKeys, []string{"env-key-1", "env-key-2"}) ||
+		resolved.BarkProxyURL != "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888" ||
 		resolved.BarkGroup != "FlagGroup" ||
 		resolved.BarkEncryptionKey != "0123456789abcdef0123456789abcdef" ||
 		resolved.BarkEncryptionIV != "abcdef0123456789" {

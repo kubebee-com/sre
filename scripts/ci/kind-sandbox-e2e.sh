@@ -329,8 +329,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 mode = "phase1_suggest"
             elif "fixture-noise" in text:
                 mode = "phase1_noise"
-            else:
+            elif "fixture-app" in text:
                 mode = "phase1_plan"
+            else:
+                mode = "phase1_other"
 
         with lock:
             requests_log.append({
@@ -377,7 +379,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         # Codex CLI SSE handling (Phase 1 / Suggest / Phase 2).
         item = None
-        if not tool_outputs:
+        if mode == "phase1_other":
+            answer = json.dumps({
+                "summary": "Cluster-scoped observation acknowledged for non-fixture resource",
+                "root_cause": "Cluster default policy binding observed",
+                "remediation_plan": "Review cluster-scoped RBAC policy manually",
+                "action_type": "Manual",
+                "proposed_commands": ["kubectl get clusterrolebindings"],
+                "verification_plan": "Inspect manually",
+                "rollback_plan": "N/A",
+                "confidence_score": 0.75,
+            })
+            item = {
+                "id": "msg_kind_other",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": answer, "annotations": []}],
+            }
+            ev_added = {"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_kind_other", "type": "message", "role": "assistant", "status": "in_progress", "content": []}}
+            ev_done = {"type": "response.output_item.done", "output_index": 0, "item": item}
+        elif not tool_outputs:
             if mode == "phase2_apply":
                 cmd = "kubectl -n sre-fixtures set env deployment/fixture-app FIXTURE_HEALTHY=true && kubectl -n sre-fixtures scale deployment/fixture-app --replicas=2 && kubectl -n sre-fixtures rollout status deployment/fixture-app --timeout=90s"
             else:
@@ -627,6 +649,7 @@ jq -n \
 			"SRE_AGENT_SOLVER_AUTO_INVESTIGATE": "true",
 			"SRE_AGENT_SOLVER_AUTO_MIN_OCCURRENCES": "1",
 			"SRE_AGENT_SOLVER_AUTO_MIN_AGE": "0s",
+			"SRE_AGENT_SOLVER_AUTO_MAX_CONCURRENT": "4",
 			"SRE_AGENT_SOLVER_TIMEOUT": "180s",
 			"SRE_AGENT_SOLVER_VERIFY_TIMEOUT": "90s",
 			"SRE_BARK_URL": "http://bark-mock.sre.svc.cluster.local:8080/kind-bark-key",
@@ -743,7 +766,7 @@ spec:
             - name: SRE_PROXY_TOKEN
               value: ${GUARDRAIL_TOKEN}
             - name: SRE_KUBE_PROXY_URL
-              value: http://127.0.0.1:18080
+              value: https://127.0.0.1:18080
             - name: KUBECONFIG
               value: /workspace/.kube/config
             - name: OPENAI_BASE_URL
@@ -887,7 +910,12 @@ done
 }
 
 # Assert sandbox Pod spec hardening on Phase 1 Job.
-plan_pod=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get pods -l app.kubernetes.io/component=sre-agent-sandbox,sre.kubebee.com/phase=plan -o json | jq -r '.items[0].metadata.name')
+plan_job=$(jq -r '.[] | select(.namespace == "'"$FIXTURE_NS"'" and (.name | startswith("fixture-app")) and .investigation_complete == true) | .diagnosis.agent_job_name // empty' "$WORK_DIR/proposals-1.json" | head -n1 || true)
+if [[ -n "$plan_job" ]]; then
+	plan_pod=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get pods -l "job-name=$plan_job" -o json | jq -r '.items[0].metadata.name')
+else
+	plan_pod=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get pods -l app.kubernetes.io/component=sre-agent-sandbox,sre.kubebee.com/phase=plan -o json | jq -r '.items | sort_by(.metadata.creationTimestamp) | last.metadata.name')
+fi
 [[ -n "$plan_pod" && "$plan_pod" != "null" ]] || {
 	printf 'missing Phase 1 sandbox pod in sre namespace\n' >&2
 	exit 1
@@ -998,7 +1026,7 @@ ready_reps=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$FIXTURE_NS" get deploy
 	exit 1
 }
 
-exec_pod=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get pods -l app.kubernetes.io/component=sre-agent-sandbox,sre.kubebee.com/phase=apply -o json | jq -r '.items[0].metadata.name')
+exec_pod=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get pods -l app.kubernetes.io/component=sre-agent-sandbox,sre.kubebee.com/phase=apply -o json | jq -r '.items | sort_by(.metadata.creationTimestamp) | last.metadata.name')
 [[ -n "$exec_pod" && "$exec_pod" != "null" ]] || {
 	printf 'missing Phase 2 sandbox pod\n' >&2
 	exit 1

@@ -326,20 +326,11 @@ func LegacyMain() {
 
 	log.Printf("Startup: Initializing webhook and Bark notifiers...")
 	webhookNotifier := notifier.NewWebhookNotifier(cfg.WebhookURL, cfg.PublicURL, redactionSecrets...)
-	barkNotifier := notifier.NewBarkNotifier(notifier.BarkOptions{
-		URL:                  cfg.BarkURL,
-		DeviceKeys:           cfg.BarkDeviceKeys,
-		Group:                cfg.BarkGroup,
-		Sound:                cfg.BarkSound,
-		PublicURL:            cfg.PublicURL,
-		EncryptionKey:        cfg.BarkEncryptionKey,
-		EncryptionIV:         cfg.BarkEncryptionIV,
-		AllowedHTTPSHosts:    cfg.BarkAllowedHTTPSHosts,
-		AllowedInternalHosts: cfg.BarkAllowedInternalHosts,
-		SecretValues:         redactionSecrets,
-	})
+	barkNotifier := buildBarkNotifier(cfg, redactionSecrets)
 	if barkNotifier.HasBarkConfig() {
 		log.Printf("Startup: Bark push notifications enabled (group=%s targets=%d)", cfg.BarkGroup, len(barkNotifier.MaskedTargets()))
+	} else if base := barkNotifier.PreconfiguredServerURL(); base != "" {
+		log.Printf("Startup: Bark server preconfigured (%s); awaiting device keys", sanitizeLog(cfg, base))
 	}
 	combinedNotifier := multiProposalNotifier{webhook: webhookNotifier, bark: barkNotifier}
 
@@ -556,6 +547,25 @@ func runGuardrailProxyCommand(args []string) error {
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return agentharness.RunGuardrailProxyFromEnv(sigCtx)
+}
+
+func buildBarkNotifier(cfg *config.Config, redactionSecrets []string) *notifier.BarkNotifier {
+	if cfg == nil {
+		return notifier.NewBarkNotifier(notifier.BarkOptions{SecretValues: redactionSecrets})
+	}
+	return notifier.NewBarkNotifier(notifier.BarkOptions{
+		URL:                  cfg.BarkURL,
+		DeviceKeys:           cfg.BarkDeviceKeys,
+		ProxyURL:             cfg.BarkProxyURL,
+		Group:                cfg.BarkGroup,
+		Sound:                cfg.BarkSound,
+		PublicURL:            cfg.PublicURL,
+		EncryptionKey:        cfg.BarkEncryptionKey,
+		EncryptionIV:         cfg.BarkEncryptionIV,
+		AllowedHTTPSHosts:    cfg.BarkAllowedHTTPSHosts,
+		AllowedInternalHosts: cfg.BarkAllowedInternalHosts,
+		SecretValues:         redactionSecrets,
+	})
 }
 
 func buildAgentSolver(cfg *config.Config, k8sClient kubernetes.Interface, secretValues []string) agentharness.Runner {
@@ -1530,10 +1540,10 @@ func providerSecretValues(cfg *config.Config) []string {
 		cfg.CacheEncryptionKey,
 		cfg.DatabaseURL,
 		cfg.AgentSolverGitOpsToken,
-		cfg.BarkURL,
 		cfg.BarkEncryptionKey,
 		cfg.BarkEncryptionIV,
 	}
+	values = append(values, notifier.ExtractBarkURLSecrets(cfg.BarkURL)...)
 	for _, k := range cfg.BarkDeviceKeys {
 		if strings.TrimSpace(k) != "" {
 			values = append(values, k)
@@ -1541,6 +1551,7 @@ func providerSecretValues(cfg *config.Config) []string {
 	}
 	values = append(values, urlSecretVariants(cfg.WebhookURL)...)
 	values = append(values, urlSecretVariants(cfg.DatabaseURL)...)
+	values = append(values, urlSecretVariants(cfg.BarkProxyURL)...)
 	for _, raw := range cfg.OpenAIHeaders {
 		if _, value, ok := strings.Cut(raw, ":"); ok {
 			values = append(values, strings.TrimSpace(value))

@@ -46,7 +46,7 @@ func BuildCommandSpec(cfg Config, harness HarnessKind, phase Phase, prompt strin
 			// guardrail proxies and fails under unprivileged drop-ALL caps.
 			sandboxFlag = "danger-full-access"
 		}
-		args := []string{"exec", "--skip-git-repo-check", "--sandbox", sandboxFlag}
+		args := []string{"exec", "--skip-git-repo-check", "-c", `approval_policy="never"`, "--sandbox", sandboxFlag}
 		if model := strings.TrimSpace(norm.Model); model != "" {
 			args = append(args, "--model", model)
 		}

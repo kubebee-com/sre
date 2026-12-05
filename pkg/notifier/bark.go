@@ -38,6 +38,7 @@ var (
 	defaultBarkHTTPSHosts = []string{
 		"api.day.app",
 		"bark.phslc.com",
+		"bark-lan.phslc.com",
 	}
 	defaultBarkInternalHosts = []string{
 		"bark-server",
@@ -51,12 +52,15 @@ var (
 	ErrProposalNotReadyForBark = errors.New("proposal is not ready for bark notification")
 	// ErrInvalidBarkURL is returned when a Bark target fails host/scheme/SSRF validation.
 	ErrInvalidBarkURL = errors.New("bark URL is not allowed")
+	// ErrInvalidBarkProxyURL is returned when a Bark proxy URL fails scheme/host/SSRF validation.
+	ErrInvalidBarkProxyURL = errors.New("bark proxy URL is not allowed")
 )
 
 // BarkOptions configures a BarkNotifier instance.
 type BarkOptions struct {
 	URL                  string
 	DeviceKeys           []string
+	ProxyURL             string
 	Group                string
 	Sound                string
 	PublicURL            string
@@ -82,6 +86,8 @@ type BarkNotifier struct {
 	mu                   sync.RWMutex
 	rawURL               string
 	deviceKeys           []string
+	proxyURL             string
+	baseServers          []string
 	group                string
 	sound                string
 	publicURL            string
@@ -145,6 +151,8 @@ type BarkConfigPatch struct {
 	ClearURL             bool
 	DeviceKeys           *[]string
 	ClearDeviceKeys      bool
+	ProxyURL             *string
+	ClearProxyURL        bool
 	Group                *string
 	Sound                *string
 	EncryptionKey        *string
@@ -163,6 +171,7 @@ func (n *BarkNotifier) UpdateConfig(patch BarkConfigPatch) error {
 	opts := BarkOptions{
 		URL:                  n.rawURL,
 		DeviceKeys:           append([]string(nil), n.deviceKeys...),
+		ProxyURL:             n.proxyURL,
 		Group:                n.group,
 		Sound:                n.sound,
 		PublicURL:            n.publicURL,
@@ -185,6 +194,11 @@ func (n *BarkNotifier) UpdateConfig(patch BarkConfigPatch) error {
 		opts.DeviceKeys = nil
 	} else if patch.DeviceKeys != nil && len(*patch.DeviceKeys) > 0 {
 		opts.DeviceKeys = append([]string(nil), (*patch.DeviceKeys)...)
+	}
+	if patch.ClearProxyURL {
+		opts.ProxyURL = ""
+	} else if patch.ProxyURL != nil && strings.TrimSpace(*patch.ProxyURL) != "" {
+		opts.ProxyURL = strings.TrimSpace(*patch.ProxyURL)
 	}
 	if patch.Group != nil {
 		opts.Group = *patch.Group
@@ -212,15 +226,42 @@ func (n *BarkNotifier) UpdateConfig(patch BarkConfigPatch) error {
 	return n.SetConfig(opts)
 }
 
-// HasBarkConfig reports whether any Bark URL or device key is configured.
+// HasBarkConfig reports whether any Bark delivery target with device key/endpoint is active.
 func (n *BarkNotifier) HasBarkConfig() bool {
 	if n == nil {
 		return false
 	}
 	n.mu.RLock()
-	configured := strings.TrimSpace(n.rawURL) != "" || len(n.deviceKeys) > 0
+	configured := len(n.targets) > 0 && n.configErr == nil
 	n.mu.RUnlock()
 	return configured
+}
+
+// PreconfiguredServerURL returns the validated non-secret base server URL(s) when set
+// (including when awaiting device keys), or empty if unconfigured/invalid.
+func (n *BarkNotifier) PreconfiguredServerURL() string {
+	if n == nil {
+		return ""
+	}
+	n.mu.RLock()
+	servers := append([]string(nil), n.baseServers...)
+	n.mu.RUnlock()
+	return strings.Join(servers, ", ")
+}
+
+// MaskedProxyURL returns the redacted proxy URL display string when configured.
+func (n *BarkNotifier) MaskedProxyURL() string {
+	if n == nil {
+		return ""
+	}
+	n.mu.RLock()
+	raw := n.proxyURL
+	redactor := n.redactorOrDefault()
+	n.mu.RUnlock()
+	if raw == "" {
+		return ""
+	}
+	return redactor.SanitizeURL(raw)
 }
 
 // MaskedURL returns a redacted summary of configured Bark target hosts without device keys.
@@ -236,6 +277,8 @@ func (n *BarkNotifier) MaskedTargets() []string {
 	}
 	n.mu.RLock()
 	targets := append([]barkTarget(nil), n.targets...)
+	baseServers := append([]string(nil), n.baseServers...)
+	configErr := n.configErr
 	rawURL := strings.TrimSpace(n.rawURL)
 	keys := append([]string(nil), n.deviceKeys...)
 	n.mu.RUnlock()
@@ -246,6 +289,9 @@ func (n *BarkNotifier) MaskedTargets() []string {
 			masked = append(masked, maskBarkTarget(target))
 		}
 		return masked
+	}
+	if len(baseServers) > 0 && configErr == nil && len(keys) == 0 {
+		return nil
 	}
 	if rawURL == "" && len(keys) == 0 {
 		return nil
@@ -309,15 +355,18 @@ func ValidateProposalReady(p *remediation.Proposal) error {
 
 // NotifyProposalCreated dispatches Bark push notifications once AI investigation is complete.
 func (n *BarkNotifier) NotifyProposalCreated(ctx context.Context, p *remediation.Proposal) error {
-	if n == nil || !n.HasBarkConfig() {
+	if n == nil {
 		return nil
-	}
-	if err := ValidateProposalReady(p); err != nil {
-		return err
 	}
 	targets, redactor, group, sound, encKey, encIV, client, publicURL, publicErr, configErr := n.snapshot()
 	if configErr != nil {
 		return configErr
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	if err := ValidateProposalReady(p); err != nil {
+		return err
 	}
 	if publicErr != nil {
 		return publicErr
@@ -358,15 +407,18 @@ func (n *BarkNotifier) NotifyProposalCreated(ctx context.Context, p *remediation
 
 // NotifyExecutionResult sends Bark push feedback when a proposal finishes execution or fails.
 func (n *BarkNotifier) NotifyExecutionResult(ctx context.Context, p *remediation.Proposal) error {
-	if n == nil || !n.HasBarkConfig() {
+	if n == nil {
 		return nil
-	}
-	if p == nil || p.Diagnosis == nil {
-		return fmt.Errorf("proposal diagnosis is required")
 	}
 	targets, redactor, group, sound, encKey, encIV, client, publicURL, publicErr, configErr := n.snapshot()
 	if configErr != nil {
 		return configErr
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	if p == nil || p.Diagnosis == nil {
+		return fmt.Errorf("proposal diagnosis is required")
 	}
 	if publicErr != nil {
 		return publicErr
@@ -428,9 +480,15 @@ func (n *BarkNotifier) SendTestNotification(ctx context.Context, overrideURL str
 		secrets := append([]string(nil), n.secretValues...)
 		n.mu.RUnlock()
 
-		resolved, parsedKeys, err := resolveBarkTargets(overrideURL, keys, httpsHosts, internalHosts, allowLoopback)
+		resolved, parsedKeys, baseServers, err := resolveBarkTargets(overrideURL, keys, httpsHosts, internalHosts, allowLoopback)
 		if err != nil {
 			return err
+		}
+		if len(resolved) == 0 {
+			if len(baseServers) > 0 {
+				return fmt.Errorf("bark device keys are required for %s", strings.Join(baseServers, ", "))
+			}
+			return fmt.Errorf("no Bark targets resolved")
 		}
 		targets = resolved
 		redactor = buildBarkRedactor(secrets, overrideURL, parsedKeys, encKey, encIV)
@@ -439,6 +497,9 @@ func (n *BarkNotifier) SendTestNotification(ctx context.Context, overrideURL str
 			return configErr
 		}
 		if len(targets) == 0 {
+			if base := n.PreconfiguredServerURL(); base != "" {
+				return fmt.Errorf("bark device keys are required for %s", base)
+			}
 			return fmt.Errorf("no Bark targets configured")
 		}
 	}
@@ -507,10 +568,14 @@ func (n *BarkNotifier) applyOptions(opts BarkOptions, atomic bool) error {
 
 	var targets []barkTarget
 	var targetKeys []string
+	var baseServers []string
 	var configErr error
-	if strings.TrimSpace(opts.URL) != "" || len(deviceKeys) > 0 {
+	parsedProxy, proxyErr := validateBarkProxyURL(opts.ProxyURL, opts.allowLoopbackForTest)
+	if proxyErr != nil {
+		configErr = proxyErr
+	} else if strings.TrimSpace(opts.URL) != "" || len(deviceKeys) > 0 {
 		var err error
-		targets, targetKeys, err = resolveBarkTargets(opts.URL, deviceKeys, allowedHTTPS, allowedInternal, opts.allowLoopbackForTest)
+		targets, targetKeys, baseServers, err = resolveBarkTargets(opts.URL, deviceKeys, allowedHTTPS, allowedInternal, opts.allowLoopbackForTest)
 		if err != nil {
 			configErr = err
 		}
@@ -524,11 +589,13 @@ func (n *BarkNotifier) applyOptions(opts BarkOptions, atomic bool) error {
 	}
 
 	redactor := buildBarkRedactor(rawSecrets, opts.URL, targetKeys, opts.EncryptionKey, opts.EncryptionIV)
-	client := newBarkHTTPClient(allowedHTTPS, allowedInternal, opts.allowLoopbackForTest, opts.HTTPTransport)
+	client := newBarkHTTPClient(allowedHTTPS, allowedInternal, opts.allowLoopbackForTest, parsedProxy, opts.HTTPTransport)
 
 	n.mu.Lock()
 	n.rawURL = strings.TrimSpace(opts.URL)
 	n.deviceKeys = deviceKeys
+	n.proxyURL = strings.TrimSpace(opts.ProxyURL)
+	n.baseServers = baseServers
 	n.group = group
 	n.sound = sound
 	n.publicURL = normalizedPublicURL
@@ -724,22 +791,23 @@ func resolveBarkTargets(
 	allowedHTTPSHosts []string,
 	allowedInternalHosts []string,
 	allowLoopbackForTest bool,
-) ([]barkTarget, []string, error) {
+) ([]barkTarget, []string, []string, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		if len(deviceKeys) > 0 {
-			return nil, nil, fmt.Errorf("%w: bark server URL is required", ErrInvalidBarkURL)
+			return nil, nil, nil, fmt.Errorf("%w: bark server URL is required", ErrInvalidBarkURL)
 		}
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	rawTargets := splitBarkCSV(rawURL)
 	if len(rawTargets) == 0 {
-		return nil, nil, fmt.Errorf("%w: bark server URL is empty", ErrInvalidBarkURL)
+		return nil, nil, nil, fmt.Errorf("%w: bark server URL is empty", ErrInvalidBarkURL)
 	}
 
 	var resolved []barkTarget
 	var collectedKeys []string
+	var baseServers []string
 	seenKey := make(map[string]struct{})
 	addKey := func(k string) {
 		if k == "" {
@@ -755,14 +823,16 @@ func resolveBarkTargets(
 		normalizedRaw := normalizeBarkScheme(rawItem)
 		parsed, host, isInternal, err := parseAndValidateBarkURL(normalizedRaw, allowedHTTPSHosts, allowedInternalHosts, allowLoopbackForTest)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
 		cleanPath := strings.Trim(parsed.Path, "/")
 		switch {
 		case cleanPath == "" || strings.EqualFold(cleanPath, "push"):
+			baseServers = append(baseServers, fmt.Sprintf("%s://%s", parsed.Scheme, parsed.Host))
 			if len(deviceKeys) == 0 {
-				return nil, nil, fmt.Errorf("%w: bark device keys are required for base server URL", ErrInvalidBarkURL)
+				// Valid base URL preconfigured before device keys are added; stay ready-awaiting-keys.
+				continue
 			}
 			endpoint := fmt.Sprintf("%s://%s/push", parsed.Scheme, parsed.Host)
 			for _, key := range dedupStrings(deviceKeys) {
@@ -776,6 +846,7 @@ func resolveBarkTargets(
 			}
 		case !strings.Contains(cleanPath, "/"):
 			// Single path segment `/<device_key>` maps to canonical POST `/push` with device_key in JSON.
+			baseServers = append(baseServers, fmt.Sprintf("%s://%s", parsed.Scheme, parsed.Host))
 			endpoint := fmt.Sprintf("%s://%s/push", parsed.Scheme, parsed.Host)
 			keys := dedupStrings(append([]string{cleanPath}, deviceKeys...))
 			for _, key := range keys {
@@ -789,6 +860,7 @@ func resolveBarkTargets(
 			}
 		default:
 			// Custom multi-segment proxy endpoint preserves path verbatim.
+			baseServers = append(baseServers, fmt.Sprintf("%s://%s", parsed.Scheme, parsed.Host))
 			endpoint := fmt.Sprintf("%s://%s/%s", parsed.Scheme, parsed.Host, cleanPath)
 			if len(deviceKeys) == 0 {
 				resolved = append(resolved, barkTarget{
@@ -810,7 +882,7 @@ func resolveBarkTargets(
 		}
 	}
 
-	return resolved, collectedKeys, nil
+	return resolved, collectedKeys, dedupStrings(baseServers), nil
 }
 
 func parseAndValidateBarkURL(
@@ -897,7 +969,75 @@ func looksLikeObfuscatedIP(host string) bool {
 	return true
 }
 
-func newBarkHTTPClient(allowedHTTPSHosts, allowedInternalHosts []string, allowLoopbackForTest bool, customTransport http.RoundTripper) *http.Client {
+func validateBarkProxyURL(raw string, allowLoopbackForTest bool) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if strings.ContainsAny(raw, "\r\n\t\x00 ") {
+		return nil, ErrInvalidBarkProxyURL
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed == nil || parsed.Opaque != "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, ErrInvalidBarkProxyURL
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return nil, ErrInvalidBarkProxyURL
+	}
+	if port := parsed.Port(); port != "" {
+		parsedPort, portErr := strconv.Atoi(port)
+		if portErr != nil || parsedPort < 1 || parsedPort > 65535 {
+			return nil, ErrInvalidBarkProxyURL
+		}
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), "."))
+	if host == "" || strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
+		return nil, ErrInvalidBarkProxyURL
+	}
+	if allowLoopbackForTest && isLocalWebhookHost(host) {
+		return parsed, nil
+	}
+	if net.ParseIP(host) != nil || looksLikeObfuscatedIP(host) {
+		return nil, ErrInvalidBarkProxyURL
+	}
+	isClusterSvc := !strings.Contains(host, ".") ||
+		(strings.HasSuffix(host, ".svc") && len(strings.TrimSuffix(host, ".svc")) > 0) ||
+		(strings.HasSuffix(host, ".svc.cluster.local") && len(strings.TrimSuffix(host, ".svc.cluster.local")) > 0)
+	for _, blocked := range []string{"localhost", ".localhost", ".internal", ".localdomain", ".home.arpa", ".arpa"} {
+		if host == strings.TrimPrefix(blocked, ".") || strings.HasSuffix(host, blocked) {
+			return nil, ErrInvalidBarkProxyURL
+		}
+	}
+	if (host == "local" || strings.HasSuffix(host, ".local")) && !strings.HasSuffix(host, ".svc.cluster.local") {
+		return nil, ErrInvalidBarkProxyURL
+	}
+	if parsed.Scheme == "http" {
+		// Unencrypted HTTP proxies are restricted to Kubernetes cluster service hostnames.
+		if !isClusterSvc {
+			return nil, fmt.Errorf("%w: insecure HTTP proxy host %q must be a cluster service DNS name", ErrInvalidBarkProxyURL, host)
+		}
+	}
+	return parsed, nil
+}
+
+func proxyHostPort(parsedProxy *url.URL) (string, string) {
+	if parsedProxy == nil {
+		return "", ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parsedProxy.Hostname()), "."))
+	port := parsedProxy.Port()
+	if port == "" {
+		if parsedProxy.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return host, port
+}
+
+func newBarkHTTPClient(allowedHTTPSHosts, allowedInternalHosts []string, allowLoopbackForTest bool, parsedProxy *url.URL, customTransport http.RoundTripper) *http.Client {
 	if customTransport != nil {
 		return &http.Client{
 			Timeout:   10 * time.Second,
@@ -917,7 +1057,12 @@ func newBarkHTTPClient(allowedHTTPSHosts, allowedInternalHosts []string, allowLo
 		}
 	}
 	cloned := transport.Clone()
-	cloned.Proxy = nil
+	if parsedProxy != nil {
+		cloned.Proxy = http.ProxyURL(parsedProxy)
+	} else {
+		cloned.Proxy = nil
+	}
+	proxyHost, proxyPort := proxyHostPort(parsedProxy)
 	dialer := net.Dialer{Timeout: 10 * time.Second}
 	cloned.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
@@ -925,7 +1070,8 @@ func newBarkHTTPClient(allowedHTTPSHosts, allowedInternalHosts []string, allowLo
 			return nil, fmt.Errorf("bark destination unavailable")
 		}
 		normalizedHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-		isInternal := (allowLoopbackForTest && isLocalWebhookHost(normalizedHost)) || stringSliceContainsFold(allowedInternalHosts, normalizedHost)
+		isConfiguredProxy := proxyHost != "" && strings.EqualFold(normalizedHost, proxyHost) && port == proxyPort
+		isInternal := isConfiguredProxy || (allowLoopbackForTest && isLocalWebhookHost(normalizedHost)) || stringSliceContainsFold(allowedInternalHosts, normalizedHost)
 		isHTTPSHost := stringSliceContainsFold(allowedHTTPSHosts, normalizedHost)
 		if !isInternal && !isHTTPSHost {
 			return nil, ErrInvalidBarkURL
@@ -1133,6 +1279,31 @@ func buildBarkProposalBody(p *sanitizedBarkProposal) string {
 	return truncateRunes(strings.Join(lines, "\n"), maxBarkBodyRunes)
 }
 
+// ExtractBarkURLSecrets returns credential-bearing components (userinfo and embedded device keys)
+// from Bark URL(s) so non-secret base server URLs (e.g. https://bark-lan.phslc.com) remain visible.
+func ExtractBarkURLSecrets(rawURL string) []string {
+	var secrets []string
+	for _, rawItem := range splitBarkCSV(rawURL) {
+		parsed, err := url.Parse(normalizeBarkScheme(rawItem))
+		if err != nil || parsed == nil {
+			continue
+		}
+		if parsed.User != nil {
+			if userInfo := parsed.User.String(); userInfo != "" {
+				secrets = append(secrets, userInfo)
+			}
+			if pw, ok := parsed.User.Password(); ok && len(pw) >= 4 {
+				secrets = append(secrets, pw)
+			}
+		}
+		seg := strings.Trim(parsed.Path, "/")
+		if seg != "" && !strings.EqualFold(seg, "push") && len(seg) >= 4 {
+			secrets = append(secrets, seg)
+		}
+	}
+	return dedupStrings(secrets)
+}
+
 func buildBarkRedactor(baseSecrets []string, rawURL string, keys []string, encKey, encIV string) *sanitizer.Redactor {
 	secrets := make([]string, 0, len(baseSecrets)+len(keys)+4)
 	for _, s := range baseSecrets {
@@ -1151,14 +1322,7 @@ func buildBarkRedactor(baseSecrets []string, rawURL string, keys []string, encKe
 	if len(encIV) >= 4 {
 		secrets = append(secrets, encIV)
 	}
-	for _, rawItem := range splitBarkCSV(rawURL) {
-		if parsed, err := url.Parse(normalizeBarkScheme(rawItem)); err == nil && parsed != nil {
-			seg := strings.Trim(parsed.Path, "/")
-			if seg != "" && !strings.Contains(seg, "/") && !strings.EqualFold(seg, "push") && len(seg) >= 4 {
-				secrets = append(secrets, seg)
-			}
-		}
-	}
+	secrets = append(secrets, ExtractBarkURLSecrets(rawURL)...)
 	return sanitizer.RedactorForSecrets(secrets...)
 }
 

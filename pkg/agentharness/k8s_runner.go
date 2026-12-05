@@ -434,7 +434,7 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 			},
 		})
 
-		kubeProxyURL := fmt.Sprintf("http://127.0.0.1:%d", GuardrailKubePort)
+		kubeProxyURL := fmt.Sprintf("https://127.0.0.1:%d", GuardrailKubePort)
 		gitopsProxyURL := fmt.Sprintf("http://127.0.0.1:%d", GuardrailGitOpsPort)
 		egressProxyURL := fmt.Sprintf("http://127.0.0.1:%d", GuardrailEgressProxyPort)
 

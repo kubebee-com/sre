@@ -30,7 +30,7 @@ const (
 	DefaultPlaybookMaxTotalTextBytes           = 256 << 10
 	DefaultBarkGroup                           = "Kubebee SRE"
 	DefaultBarkSound                           = "minuet"
-	DefaultBarkAllowedHTTPSHosts               = "api.day.app,bark.phslc.com"
+	DefaultBarkAllowedHTTPSHosts               = "api.day.app,bark.phslc.com,bark-lan.phslc.com"
 	DefaultBarkAllowedInternalHosts            = "bark-server,quant-bark-server,bark-server.quantvibe,bark-server.quantvibe.svc.cluster.local"
 	DefaultAgentSolverHarness                  = "codex"
 	DefaultAgentSolverMode                     = "k8s-job"
@@ -122,6 +122,7 @@ type Config struct {
 	WebhookURL                    string
 	BarkURL                       string   `json:"-" yaml:"-"`
 	BarkDeviceKeys                []string `json:"-" yaml:"-"`
+	BarkProxyURL                  string   `json:"-" yaml:"-"`
 	BarkGroup                     string
 	BarkSound                     string
 	BarkEncryptionKey             string `json:"-" yaml:"-"`
@@ -211,6 +212,7 @@ func (c Config) redactedForLog() any {
 	redactString(&redacted.WebhookURL)
 	redactString(&redacted.BarkURL)
 	redacted.BarkDeviceKeys = redactStringSlice(c.BarkDeviceKeys)
+	redactString(&redacted.BarkProxyURL)
 	redactString(&redacted.BarkEncryptionKey)
 	redactString(&redacted.BarkEncryptionIV)
 	redactString(&redacted.AgentSolverGitOpsToken)
@@ -336,6 +338,7 @@ func LoadConfigArgs(args []string) *Config {
 	flags.StringVar(&cfg.WebhookURL, "webhook-url", getEnv("WEBHOOK_URL", ""), "Webhook URL for notifications (Slack/Discord)")
 	flags.StringVar(&cfg.BarkURL, "bark-url", getEnv("SRE_BARK_URL", getEnv("BARK_URL", "")), "Bark push server URL or device endpoint URL (comma-separated supported)")
 	flags.StringVar(&barkDeviceKeys, "bark-device-keys", barkDeviceKeys, "Comma-separated Bark device keys when Bark URL is a server base URL")
+	flags.StringVar(&cfg.BarkProxyURL, "bark-proxy-url", getEnv("SRE_BARK_PROXY_URL", ""), "Optional outbound HTTP/HTTPS proxy URL for Bark delivery")
 	flags.StringVar(&cfg.BarkGroup, "bark-group", getEnv("SRE_BARK_GROUP", DefaultBarkGroup), "Notification group name for Bark push alerts")
 	flags.StringVar(&cfg.BarkSound, "bark-sound", getEnv("SRE_BARK_SOUND", DefaultBarkSound), "Notification sound name for Bark push alerts")
 	cfg.BarkEncryptionKey = getEnv("SRE_BARK_ENCRYPTION_KEY", "")

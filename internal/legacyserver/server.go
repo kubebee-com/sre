@@ -54,6 +54,7 @@ type ServerOptions struct {
 	BarkEncryptionIV         string
 	BarkAllowedHTTPSHosts    []string
 	BarkAllowedInternalHosts []string
+	BarkProxyURL             string
 	ReSolveProposal          func(ctx context.Context, proposalID, guidance, harness, actor string) error
 	Runtime                  RuntimeSettings
 	OIDCIssuer               string
@@ -92,6 +93,8 @@ type StatusSettings struct {
 	WebhookConfigured         bool     `json:"webhook_configured"`
 	BarkConfigured            bool     `json:"bark_configured"`
 	BarkURLDisplay            string   `json:"bark_url_display,omitempty"`
+	BarkServerURLDisplay      string   `json:"bark_server_url_display,omitempty"`
+	BarkProxyURLDisplay       string   `json:"bark_proxy_url_display,omitempty"`
 	BarkTargets               []string `json:"bark_targets,omitempty"`
 	BarkGroup                 string   `json:"bark_group,omitempty"`
 	BarkSound                 string   `json:"bark_sound,omitempty"`
@@ -326,7 +329,9 @@ func NewServer(
 	}
 	trustedProxyNetworks := parseTrustedProxyCIDRs(opts.TrustedProxyCIDRs)
 	allSecrets := append([]string(nil), opts.RedactionSecrets...)
-	for _, secret := range append([]string{opts.BarkURL, opts.BarkEncryptionKey, opts.BarkEncryptionIV}, opts.BarkDeviceKeys...) {
+	barkSecrets := append(notifier.ExtractBarkURLSecrets(opts.BarkURL), opts.BarkEncryptionKey, opts.BarkEncryptionIV)
+	barkSecrets = append(barkSecrets, opts.BarkDeviceKeys...)
+	for _, secret := range barkSecrets {
 		if strings.TrimSpace(secret) != "" {
 			allSecrets = append(allSecrets, secret)
 		}
@@ -352,6 +357,7 @@ func NewServer(
 			EncryptionIV:         opts.BarkEncryptionIV,
 			AllowedHTTPSHosts:    opts.BarkAllowedHTTPSHosts,
 			AllowedInternalHosts: opts.BarkAllowedInternalHosts,
+			ProxyURL:             opts.BarkProxyURL,
 			SecretValues:         allSecrets,
 		})
 	}

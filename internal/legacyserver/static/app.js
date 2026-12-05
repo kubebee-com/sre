@@ -449,10 +449,20 @@ function updateRuntimeSettings(data) {
   const webhookConfigured = settings.webhook_configured ?? data.webhook_configured;
   setDashboardText('settings-webhook-status', webhookConfigured === true ? 'Configured' : webhookConfigured === false ? 'Not configured' : undefined);
   const barkConfigured = settings.bark_configured ?? data.bark_configured;
-  const barkPreview = value('bark_url_display') || (barkConfigured ? 'Configured' : 'Not configured');
+  const barkServerURL = value('bark_server_url_display');
+  const barkProxyURL = value('bark_proxy_url_display');
+  const barkPreview = value('bark_url_display') || (barkConfigured ? 'Configured' : (barkServerURL ? `Preconfigured: ${barkServerURL} (awaiting device keys)` : 'Not configured'));
   const barkEncrypted = settings.bark_encrypted ?? data.bark_encrypted;
-  setDashboardText('settings-bark-status', barkConfigured === true ? (barkEncrypted ? 'Configured (Encrypted)' : 'Configured') : barkConfigured === false ? 'Not configured' : undefined);
+  setDashboardText(
+    'settings-bark-status',
+    barkConfigured === true
+      ? (barkEncrypted ? 'Configured (Encrypted)' : 'Configured')
+      : barkConfigured === false
+        ? (barkServerURL ? 'Awaiting device keys' : 'Not configured')
+        : undefined
+  );
   setDashboardText('settings-bark-preview', barkPreview, 'Not configured');
+  setDashboardText('settings-bark-proxy-preview', barkProxyURL ? `Proxy: ${barkProxyURL}` : '', '');
   const barkGroupEl = document.getElementById('settings-bark-group');
   if (barkGroupEl && !barkGroupEl.value && value('bark_group')) barkGroupEl.value = value('bark_group');
   const barkSoundEl = document.getElementById('settings-bark-sound');
@@ -1385,6 +1395,8 @@ async function saveBarkConfig() {
   const clearURL = Boolean(document.getElementById('settings-bark-clear-url')?.checked);
   const keysRaw = document.getElementById('settings-bark-device-keys')?.value.trim() || '';
   const clearKeys = Boolean(document.getElementById('settings-bark-clear-keys')?.checked);
+  const proxyURL = document.getElementById('settings-bark-proxy-url')?.value.trim() || '';
+  const clearProxyURL = Boolean(document.getElementById('settings-bark-clear-proxy')?.checked);
   const group = document.getElementById('settings-bark-group')?.value.trim() || '';
   const sound = document.getElementById('settings-bark-sound')?.value.trim() || '';
   const encKey = document.getElementById('settings-bark-enc-key')?.value || '';
@@ -1397,6 +1409,7 @@ async function saveBarkConfig() {
   const payload = {
     clear_bark_url: clearURL,
     clear_bark_device_keys: clearKeys,
+    clear_bark_proxy_url: clearProxyURL,
     clear_bark_encryption: clearEnc,
     bark_group: group,
     bark_sound: sound,
@@ -1405,6 +1418,7 @@ async function saveBarkConfig() {
   };
   if (url) payload.bark_url = url;
   if (keysRaw) payload.bark_device_keys = splitCSV(keysRaw);
+  if (proxyURL) payload.bark_proxy_url = proxyURL;
   if (encKey) payload.bark_encryption_key = encKey;
   if (encIV) payload.bark_encryption_iv = encIV;
 
@@ -1422,11 +1436,11 @@ async function saveBarkConfig() {
       }
       return;
     }
-    ['settings-bark-url', 'settings-bark-device-keys', 'settings-bark-enc-key', 'settings-bark-enc-iv'].forEach(id => {
+    ['settings-bark-url', 'settings-bark-device-keys', 'settings-bark-proxy-url', 'settings-bark-enc-key', 'settings-bark-enc-iv'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.value = '';
     });
-    ['settings-bark-clear-url', 'settings-bark-clear-keys', 'settings-bark-clear-enc'].forEach(id => {
+    ['settings-bark-clear-url', 'settings-bark-clear-keys', 'settings-bark-clear-proxy', 'settings-bark-clear-enc'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.checked = false;
     });

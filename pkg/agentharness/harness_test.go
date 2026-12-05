@@ -55,7 +55,7 @@ func TestBuildCommandSpecCodexAndAgy(t *testing.T) {
 		t.Fatalf("codex binary = %q, want codex", codexPlan.Binary)
 	}
 	joined := strings.Join(codexPlan.Args, " ")
-	for _, want := range []string{"exec", "--skip-git-repo-check", "--sandbox read-only", "--model gpt-test-model", `model_reasoning_effort="high"`} {
+	for _, want := range []string{"exec", "--skip-git-repo-check", `approval_policy="never"`, "--sandbox read-only", "--model gpt-test-model", `model_reasoning_effort="high"`} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("codex plan args %q missing %q", joined, want)
 		}
@@ -78,6 +78,9 @@ func TestBuildCommandSpecCodexAndAgy(t *testing.T) {
 	codexK8s, err := BuildCommandSpec(k8sCfg, HarnessCodex, PhasePlan, "diagnose")
 	if err != nil {
 		t.Fatalf("codex k8s-job error = %v", err)
+	}
+	if !strings.Contains(strings.Join(codexK8s.Args, " "), `approval_policy="never"`) {
+		t.Errorf("codex k8s-job args %q missing approval_policy=\"never\"", strings.Join(codexK8s.Args, " "))
 	}
 	if !strings.Contains(strings.Join(codexK8s.Args, " "), "--sandbox danger-full-access") {
 		t.Errorf("codex k8s-job args %q missing danger-full-access", strings.Join(codexK8s.Args, " "))
@@ -143,6 +146,9 @@ func TestBuildJobSpecSecurityAndRuntimeClass(t *testing.T) {
 		t.Fatal("expected AllowPrivilegeEscalation=false")
 	}
 	for _, env := range c.Env {
+		if env.Name == "SRE_KUBE_PROXY_URL" && env.Value != "https://127.0.0.1:18080" {
+			t.Fatalf("SRE_KUBE_PROXY_URL = %q, want https://127.0.0.1:18080", env.Value)
+		}
 		if env.Name == "GITOPS_TOKEN" {
 			t.Fatal("untrusted agent container must NEVER mount GITOPS_TOKEN")
 		}
