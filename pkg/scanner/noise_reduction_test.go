@@ -160,6 +160,51 @@ func TestScanConfigMapsHonorsOptionalVolumeAndProjectedSources(t *testing.T) {
 	}
 }
 
+func TestScanConfigMapsIgnoresCompletedJobsAndSucceededPodsForMissingRefs(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "active-prompt", Namespace: "sre"}},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "completed-solver-pod", Namespace: "sre"},
+			Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "agent"}},
+				Volumes: []corev1.Volume{
+					{Name: "deleted-prompt", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "old-deleted-prompt"}}}},
+					{Name: "present-prompt", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "active-prompt"}}}},
+				},
+			},
+		},
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: "completed-solver-job", Namespace: "sre"},
+			Status:     batchv1.JobStatus{Active: 0, Succeeded: 1},
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "agent"}},
+						Volumes: []corev1.Volume{
+							{Name: "deleted-prompt", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "old-deleted-prompt"}}}},
+							{Name: "present-prompt", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "active-prompt"}}}},
+						},
+					},
+				},
+			},
+		},
+	)
+
+	issues, err := NewClusterScanner(client).scanConfigMaps(context.Background(), "sre")
+	if err != nil {
+		t.Fatalf("scanConfigMaps() error = %v", err)
+	}
+	for _, issue := range issues {
+		if issue.Category == CategoryConfigMapReferenceMissing && issue.Name == "old-deleted-prompt" {
+			t.Fatalf("completed Job/Pod should not emit ConfigMapReferenceMissing: %#v", issue)
+		}
+		if issue.Category == CategoryConfigMapUnused && issue.Name == "active-prompt" {
+			t.Fatalf("live prompt ConfigMap owned by completed Job should not be flagged ConfigMapUnused: %#v", issue)
+		}
+	}
+}
+
 func TestScanServicesSkipsSingleInstanceCNPGReplicaOnly(t *testing.T) {
 	client := fake.NewSimpleClientset(
 		// Single-instance CNPG cluster (1 primary pod + 1 succeeded initdb job pod)

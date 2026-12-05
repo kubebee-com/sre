@@ -745,6 +745,80 @@ func TestE2E_CreateSolutionWithGuidance(t *testing.T) {
 	}
 }
 
+func TestK8sJobRunnerAttachesPromptConfigMapOwnerAndRetainsAcrossJobTTL(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		&nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "gvisor"}, Handler: "runsc"},
+	)
+	client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+		job.UID = "uid-solver-job-123"
+		job.Status.Succeeded = 1
+		_ = client.Tracker().Add(&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      job.Name + "-pod",
+				Namespace: job.Namespace,
+				Labels:    map[string]string{"job-name": job.Name},
+			},
+		})
+		return false, nil, nil
+	})
+
+	runner := NewK8sJobRunner(client, Config{
+		Enabled:          true,
+		Namespace:        "sre",
+		RuntimeClassName: RuntimeAuto,
+		Timeout:          30 * time.Second,
+	})
+	runner.pollInterval = 5 * time.Millisecond
+	runner.logFetcher = func(_ context.Context, _, _, _ string) (string, error) {
+		return `{"summary":"Fix probe","root_cause":"Bad port","remediation_plan":"Patch port","action_type":"GitOpsPR","gitops_patch":"port: 8080","verification_plan":"curl /healthz","rollback_plan":"revert","confidence_score":0.9}`, nil
+	}
+
+	sol, err := CreateSolutionWithGuidance(context.Background(), runner, SolutionRequest{
+		Issue: &scanner.Issue{ID: "iss-1", Namespace: "default", Kind: "Pod", Name: "web", Summary: "Unhealthy"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSolutionWithGuidance error = %v", err)
+	}
+
+	cm, err := client.CoreV1().ConfigMaps("sre").Get(context.Background(), sol.JobName+"-prompt", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected prompt ConfigMap %s-prompt to remain owned by finished Job: %v", sol.JobName, err)
+	}
+	if len(cm.OwnerReferences) != 1 || cm.OwnerReferences[0].Kind != "Job" || cm.OwnerReferences[0].Name != sol.JobName || cm.OwnerReferences[0].UID != "uid-solver-job-123" {
+		t.Fatalf("unexpected ConfigMap OwnerReferences = %#v", cm.OwnerReferences)
+	}
+}
+
+func TestK8sJobRunnerDeletesPromptConfigMapOnJobCreateError(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		&nodev1.RuntimeClass{ObjectMeta: metav1.ObjectMeta{Name: "gvisor"}, Handler: "runsc"},
+	)
+	client.PrependReactor("create", "jobs", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("simulated job quota exceeded")
+	})
+
+	runner := NewK8sJobRunner(client, Config{
+		Enabled:          true,
+		Namespace:        "sre",
+		RuntimeClassName: RuntimeAuto,
+		Timeout:          30 * time.Second,
+	})
+	if _, err := CreateSolutionWithGuidance(context.Background(), runner, SolutionRequest{
+		Issue: &scanner.Issue{ID: "iss-fail-1", Namespace: "default", Kind: "Pod", Name: "web", Summary: "Unhealthy"},
+	}); err == nil {
+		t.Fatal("expected job creation error")
+	}
+
+	cms, err := client.CoreV1().ConfigMaps("sre").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list configmaps: %v", err)
+	}
+	if len(cms.Items) != 0 {
+		t.Fatalf("expected prompt ConfigMap cleanup on Job creation failure, remaining=%d", len(cms.Items))
+	}
+}
+
 func TestRunGuardrailProxyHealthcheck(t *testing.T) {
 	proxy, err := NewGuardrailProxy(GuardrailProxyConfig{
 		Phase:            PhasePlan,

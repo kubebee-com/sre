@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -643,7 +645,11 @@ func (r *K8sJobRunner) runJobWithRuntime(ctx context.Context, harness HarnessKin
 	if _, err := r.client.CoreV1().ConfigMaps(r.cfg.Namespace).Create(runCtx, cm, metav1.CreateOptions{}); err != nil {
 		return "", "", fmt.Errorf("create solver prompt configmap: %w", err)
 	}
+	keepPromptConfigMap := false
 	defer func() {
+		if keepPromptConfigMap {
+			return
+		}
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
 		_ = r.client.CoreV1().ConfigMaps(r.cfg.Namespace).Delete(cleanupCtx, cmName, metav1.DeleteOptions{})
@@ -653,8 +659,14 @@ func (r *K8sJobRunner) runJobWithRuntime(ctx context.Context, harness HarnessKin
 	if err != nil {
 		return "", "", err
 	}
-	if _, err := r.client.BatchV1().Jobs(r.cfg.Namespace).Create(runCtx, job, metav1.CreateOptions{}); err != nil {
+	createdJob, err := r.client.BatchV1().Jobs(r.cfg.Namespace).Create(runCtx, job, metav1.CreateOptions{})
+	if err != nil {
 		return "", "", fmt.Errorf("create solver job: %w", err)
+	}
+	// Tie ConfigMap lifetime to the Job via OwnerReference so completed Pods/Jobs
+	// waiting on TTL cleanup do not reference a deleted ConfigMap.
+	if attached, _ := r.attachPromptConfigMapOwner(runCtx, cmName, createdJob); attached {
+		keepPromptConfigMap = true
 	}
 
 	pollInterval := r.pollInterval
@@ -694,6 +706,39 @@ func (r *K8sJobRunner) runJobWithRuntime(ctx context.Context, harness HarnessKin
 		case <-ticker.C:
 		}
 	}
+}
+
+func (r *K8sJobRunner) attachPromptConfigMapOwner(ctx context.Context, cmName string, job *batchv1.Job) (bool, error) {
+	if r == nil || r.client == nil || job == nil || job.UID == "" {
+		return false, nil
+	}
+	isController := true
+	blockOwnerDeletion := true
+	patchPayload, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"ownerReferences": []metav1.OwnerReference{{
+				APIVersion:         "batch/v1",
+				Kind:               "Job",
+				Name:               job.Name,
+				UID:                job.UID,
+				Controller:         &isController,
+				BlockOwnerDeletion: &blockOwnerDeletion,
+			}},
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+	if _, err := r.client.CoreV1().ConfigMaps(r.cfg.Namespace).Patch(
+		ctx,
+		cmName,
+		types.MergePatchType,
+		patchPayload,
+		metav1.PatchOptions{},
+	); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *K8sJobRunner) readJobPodLogs(ctx context.Context, jobName string) (string, error) {

@@ -1068,39 +1068,39 @@ func (s *ClusterScanner) configMapReferenceRequirements(ctx context.Context, nam
 			references[key] = configMapReference{optional: optional}
 		}
 	}
-	addContainer := func(ns string, env []corev1.EnvVar, envFrom []corev1.EnvFromSource) {
+	addContainer := func(ns string, env []corev1.EnvVar, envFrom []corev1.EnvFromSource, treatAsOptional bool) {
 		for _, variable := range env {
 			if variable.ValueFrom != nil && variable.ValueFrom.ConfigMapKeyRef != nil {
-				optional := variable.ValueFrom.ConfigMapKeyRef.Optional != nil && *variable.ValueFrom.ConfigMapKeyRef.Optional
+				optional := treatAsOptional || (variable.ValueFrom.ConfigMapKeyRef.Optional != nil && *variable.ValueFrom.ConfigMapKeyRef.Optional)
 				addReference(ns, variable.ValueFrom.ConfigMapKeyRef.Name, optional)
 			}
 		}
 		for _, source := range envFrom {
 			if source.ConfigMapRef != nil {
-				optional := source.ConfigMapRef.Optional != nil && *source.ConfigMapRef.Optional
+				optional := treatAsOptional || (source.ConfigMapRef.Optional != nil && *source.ConfigMapRef.Optional)
 				addReference(ns, source.ConfigMapRef.Name, optional)
 			}
 		}
 	}
-	addPodSpec := func(ns string, spec corev1.PodSpec) {
+	addPodSpec := func(ns string, spec corev1.PodSpec, treatAsOptional bool) {
 		for _, container := range spec.InitContainers {
-			addContainer(ns, container.Env, container.EnvFrom)
+			addContainer(ns, container.Env, container.EnvFrom, treatAsOptional)
 		}
 		for _, container := range spec.Containers {
-			addContainer(ns, container.Env, container.EnvFrom)
+			addContainer(ns, container.Env, container.EnvFrom, treatAsOptional)
 		}
 		for _, container := range spec.EphemeralContainers {
-			addContainer(ns, container.Env, container.EnvFrom)
+			addContainer(ns, container.Env, container.EnvFrom, treatAsOptional)
 		}
 		for _, volume := range spec.Volumes {
 			if volume.ConfigMap != nil {
-				optional := volume.ConfigMap.Optional != nil && *volume.ConfigMap.Optional
+				optional := treatAsOptional || (volume.ConfigMap.Optional != nil && *volume.ConfigMap.Optional)
 				addReference(ns, volume.ConfigMap.Name, optional)
 			}
 			if volume.Projected != nil {
 				for _, source := range volume.Projected.Sources {
 					if source.ConfigMap != nil {
-						optional := source.ConfigMap.Optional != nil && *source.ConfigMap.Optional
+						optional := treatAsOptional || (source.ConfigMap.Optional != nil && *source.ConfigMap.Optional)
 						addReference(ns, source.ConfigMap.Name, optional)
 					}
 				}
@@ -1112,49 +1112,52 @@ func (s *ClusterScanner) configMapReferenceRequirements(ctx context.Context, nam
 		return nil, err
 	}
 	for _, pod := range pods.Items {
-		addPodSpec(pod.Namespace, pod.Spec)
+		// Completed pods awaiting TTL cleanup already finished mounting volumes.
+		// Still track usage so live ConfigMaps owned by the Job aren't marked unused.
+		addPodSpec(pod.Namespace, pod.Spec, pod.Status.Phase == corev1.PodSucceeded)
 	}
 	deployments, err := s.client.AppsV1().Deployments(namespace).List(ctx, dependentListOptionsForScan(ctx))
 	if err != nil {
 		return nil, err
 	}
 	for _, workload := range deployments.Items {
-		addPodSpec(workload.Namespace, workload.Spec.Template.Spec)
+		addPodSpec(workload.Namespace, workload.Spec.Template.Spec, false)
 	}
 	statefulSets, err := s.client.AppsV1().StatefulSets(namespace).List(ctx, dependentListOptionsForScan(ctx))
 	if err != nil {
 		return nil, err
 	}
 	for _, workload := range statefulSets.Items {
-		addPodSpec(workload.Namespace, workload.Spec.Template.Spec)
+		addPodSpec(workload.Namespace, workload.Spec.Template.Spec, false)
 	}
 	daemonSets, err := s.client.AppsV1().DaemonSets(namespace).List(ctx, dependentListOptionsForScan(ctx))
 	if err != nil {
 		return nil, err
 	}
 	for _, workload := range daemonSets.Items {
-		addPodSpec(workload.Namespace, workload.Spec.Template.Spec)
+		addPodSpec(workload.Namespace, workload.Spec.Template.Spec, false)
 	}
 	replicaSets, err := s.client.AppsV1().ReplicaSets(namespace).List(ctx, dependentListOptionsForScan(ctx))
 	if err != nil {
 		return nil, err
 	}
 	for _, workload := range replicaSets.Items {
-		addPodSpec(workload.Namespace, workload.Spec.Template.Spec)
+		addPodSpec(workload.Namespace, workload.Spec.Template.Spec, false)
 	}
 	jobs, err := s.client.BatchV1().Jobs(namespace).List(ctx, dependentListOptionsForScan(ctx))
 	if err != nil {
 		return nil, err
 	}
 	for _, workload := range jobs.Items {
-		addPodSpec(workload.Namespace, workload.Spec.Template.Spec)
+		completed := workload.Status.Succeeded > 0 && workload.Status.Active == 0
+		addPodSpec(workload.Namespace, workload.Spec.Template.Spec, completed)
 	}
 	cronJobs, err := s.client.BatchV1().CronJobs(namespace).List(ctx, dependentListOptionsForScan(ctx))
 	if err != nil {
 		return nil, err
 	}
 	for _, workload := range cronJobs.Items {
-		addPodSpec(workload.Namespace, workload.Spec.JobTemplate.Spec.Template.Spec)
+		addPodSpec(workload.Namespace, workload.Spec.JobTemplate.Spec.Template.Spec, false)
 	}
 	return references, nil
 }
