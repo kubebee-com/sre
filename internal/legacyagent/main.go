@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -217,7 +218,7 @@ func LegacyMain() {
 		return
 	}
 	if firstCLICommand(args) == "guardrail-proxy" {
-		if err := runGuardrailProxyCommand(); err != nil {
+		if err := runGuardrailProxyCommand(args); err != nil {
 			fmt.Fprintln(os.Stderr, sanitizer.DefaultRedactor().SafeLogValue(err.Error()))
 			os.Exit(1)
 		}
@@ -531,7 +532,27 @@ func LegacyMain() {
 	log.Println("Kubebee SRE Agent stopped cleanly.")
 }
 
-func runGuardrailProxyCommand() error {
+func runGuardrailProxyCommand(args []string) error {
+	var cmdArgs []string
+	for i, a := range args {
+		if a == "guardrail-proxy" {
+			cmdArgs = args[i+1:]
+			break
+		}
+	}
+	fs := flag.NewFlagSet("guardrail-proxy", flag.ContinueOnError)
+	var healthcheck bool
+	var healthcheckURL string
+	fs.BoolVar(&healthcheck, "healthcheck", false, "Check local guardrail-proxy /healthz endpoint and exit")
+	fs.StringVar(&healthcheckURL, "healthcheck-url", "", "Override guardrail-proxy /healthz URL")
+	if err := fs.Parse(cmdArgs); err != nil {
+		return err
+	}
+	if healthcheck {
+		hcCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		return agentharness.RunGuardrailProxyHealthcheck(hcCtx, healthcheckURL)
+	}
 	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	return agentharness.RunGuardrailProxyFromEnv(sigCtx)

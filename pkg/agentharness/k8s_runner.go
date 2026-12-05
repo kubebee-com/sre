@@ -17,7 +17,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -419,14 +418,13 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 			},
 			StartupProbe: &corev1.Probe{
 				ProbeHandler: corev1.ProbeHandler{
-					HTTPGet: &corev1.HTTPGetAction{
-						Host: "127.0.0.1",
-						Port: intstr.FromInt(GuardrailKubePort),
-						Path: "/healthz",
+					Exec: &corev1.ExecAction{
+						Command: []string{"/usr/local/bin/sre-agent", "guardrail-proxy", "--healthcheck"},
 					},
 				},
 				InitialDelaySeconds: 1,
 				PeriodSeconds:       1,
+				TimeoutSeconds:      3,
 				FailureThreshold:    30,
 			},
 			SecurityContext: hardenedContainerSecCtx.DeepCopy(),

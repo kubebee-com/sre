@@ -65,6 +65,7 @@ collect_failure_artifacts() {
 		return 0
 	fi
 	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs,pods,cm -o wide >"$artifact_dir/sre-resources.txt" 2>&1 || true
+	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre describe jobs,pods >"$artifact_dir/sre-describe.txt" 2>&1 || true
 	kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$FIXTURE_NS" get deploy,rs,pods -o wide >"$artifact_dir/fixtures.txt" 2>&1 || true
 	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs,pods -o yaml 2>&1 | redact_stream >"$artifact_dir/sre-workloads.yaml" || true
 	kubectl --kubeconfig "$KUBECONFIG_FILE" get events --all-namespaces --sort-by=.lastTimestamp >"$artifact_dir/events.txt" 2>&1 || true
@@ -72,7 +73,46 @@ collect_failure_artifacts() {
 		kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre logs "$pod" --all-containers=true --prefix 2>&1 |
 			redact_stream >"$artifact_dir/${pod##*/}.log" || true
 	done
+	printf '=== Kind sandbox failure diagnostics (sre resources) ===\n' >&2
+	cat "$artifact_dir/sre-resources.txt" >&2 || true
+	printf '=== Kind sandbox failure events (tail) ===\n' >&2
+	tail -n 30 "$artifact_dir/events.txt" >&2 || true
+	for pod_log in "$artifact_dir"/*.log; do
+		[[ -f "$pod_log" ]] || continue
+		printf '=== %s ===\n' "$(basename "$pod_log")" >&2
+		tail -n 40 "$pod_log" >&2 || true
+	done
+	if [[ -n "${SRE_ENTERPRISE_ARTIFACTS:-}" ]]; then
+		mkdir -p "${SRE_ENTERPRISE_ARTIFACTS}/kind-sandbox-failure"
+		cp -R "$artifact_dir/." "${SRE_ENTERPRISE_ARTIFACTS}/kind-sandbox-failure/" 2>/dev/null || true
+	fi
 	stop_port_forwards
+}
+
+wait_for_job_complete() {
+	local job_name=$1 timeout_secs=${2:-180}
+	local deadline=$((SECONDS + timeout_secs))
+	local status_json complete failed
+	while ((SECONDS < deadline)); do
+		status_json=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get job "$job_name" -o json 2>/dev/null || true)
+		complete=$(printf '%s' "$status_json" | jq -r '.status.conditions[]? | select(.type=="Complete") | .status' 2>/dev/null | head -n1 || true)
+		failed=$(printf '%s' "$status_json" | jq -r '.status.conditions[]? | select(.type=="Failed") | .status' 2>/dev/null | head -n1 || true)
+		if [[ "$complete" == "True" ]]; then
+			return 0
+		fi
+		if [[ "$failed" == "True" ]]; then
+			printf 'job/%s failed fast; dumping pod/job diagnostics:\n' "$job_name" >&2
+			kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre describe job "$job_name" >&2 || true
+			kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre logs "job/$job_name" --all-containers=true --prefix 2>&1 | redact_stream >&2 || true
+			return 1
+		fi
+		sleep 2
+	done
+	printf 'timed out waiting %ds for job/%s completion:\n' "$timeout_secs" "$job_name" >&2
+	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre describe "job/$job_name" >&2 || true
+	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get pods -l "job-name=$job_name" -o wide >&2 || true
+	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre logs -l "job-name=$job_name" --all-containers=true --prefix 2>&1 | redact_stream >&2 || true
+	return 1
 }
 
 cleanup() {
@@ -674,12 +714,11 @@ spec:
                   name: sre-agent-secrets
                   key: OPENAI_API_KEY
           startupProbe:
-            httpGet:
-              host: 127.0.0.1
-              port: 18080
-              path: /healthz
+            exec:
+              command: ["/usr/local/bin/sre-agent", "guardrail-proxy", "--healthcheck"]
             initialDelaySeconds: 1
             periodSeconds: 1
+            timeoutSeconds: 3
             failureThreshold: 30
           securityContext:
             allowPrivilegeEscalation: false
@@ -773,6 +812,7 @@ spec:
           emptyDir: {}
         - name: sa-token
           projected:
+            defaultMode: 0440
             sources:
               - serviceAccountToken:
                   path: token
@@ -784,7 +824,7 @@ spec:
                       path: ca.crt
 YAML
 
-kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre wait --for=condition=complete job/sre-guardrail-probe --timeout=240s >"$WORK_DIR/probe-wait.txt"
+wait_for_job_complete "sre-guardrail-probe" 180 >"$WORK_DIR/probe-wait.txt"
 probe_logs=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre logs job/sre-guardrail-probe -c agent)
 printf '%s\n' "$probe_logs" | grep -q 'GUARDRAIL_PROBE_OK' || {
 	printf 'guardrail probe did not print GUARDRAIL_PROBE_OK:\n%s\n' "$probe_logs" >&2

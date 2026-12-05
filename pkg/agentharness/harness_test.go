@@ -157,6 +157,13 @@ func TestBuildJobSpecSecurityAndRuntimeClass(t *testing.T) {
 	if proxyContainer.RestartPolicy == nil || *proxyContainer.RestartPolicy != corev1.ContainerRestartPolicyAlways {
 		t.Fatal("expected guardrail-proxy to have RestartPolicy=Always native sidecar")
 	}
+	if proxyContainer.StartupProbe == nil || proxyContainer.StartupProbe.Exec == nil || proxyContainer.StartupProbe.HTTPGet != nil {
+		t.Fatalf("expected guardrail-proxy StartupProbe to use Exec (pod loopback), got %+v", proxyContainer.StartupProbe)
+	}
+	wantProbeCmd := []string{"/usr/local/bin/sre-agent", "guardrail-proxy", "--healthcheck"}
+	if strings.Join(proxyContainer.StartupProbe.Exec.Command, " ") != strings.Join(wantProbeCmd, " ") {
+		t.Fatalf("guardrail-proxy StartupProbe.Exec.Command = %v, want %v", proxyContainer.StartupProbe.Exec.Command, wantProbeCmd)
+	}
 	for _, env := range proxyContainer.Env {
 		if env.Name == "GITOPS_TOKEN" {
 			t.Fatal("plan phase guardrail-proxy must NOT mount GITOPS_TOKEN")

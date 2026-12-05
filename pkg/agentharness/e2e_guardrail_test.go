@@ -741,3 +741,32 @@ func TestE2E_CreateSolutionWithGuidance(t *testing.T) {
 		t.Fatalf("sol.SandboxRuntime = %q, want gvisor", sol.SandboxRuntime)
 	}
 }
+
+func TestRunGuardrailProxyHealthcheck(t *testing.T) {
+	proxy, err := NewGuardrailProxy(GuardrailProxyConfig{
+		Phase:            PhasePlan,
+		ProxyToken:       "hc-token",
+		KubeAPIServerURL: "https://127.0.0.1:6443",
+	})
+	if err != nil {
+		t.Fatalf("NewGuardrailProxy() error = %v", err)
+	}
+	srv := httptest.NewServer(proxy.KubeHandler())
+	defer srv.Close()
+
+	if err := RunGuardrailProxyHealthcheck(context.Background(), srv.URL+"/healthz"); err != nil {
+		t.Fatalf("RunGuardrailProxyHealthcheck(200) error = %v", err)
+	}
+
+	unhealthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "starting", http.StatusServiceUnavailable)
+	}))
+	defer unhealthy.Close()
+	if err := RunGuardrailProxyHealthcheck(context.Background(), unhealthy.URL+"/healthz"); err == nil {
+		t.Fatal("expected RunGuardrailProxyHealthcheck(503) to fail")
+	}
+
+	if err := RunGuardrailProxyHealthcheck(context.Background(), "ftp://127.0.0.1:18080/healthz"); err == nil {
+		t.Fatal("expected invalid scheme to fail")
+	}
+}

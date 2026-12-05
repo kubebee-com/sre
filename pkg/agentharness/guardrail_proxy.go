@@ -1277,3 +1277,45 @@ func RunGuardrailProxyFromEnv(ctx context.Context) error {
 	}
 	return proxy.Start(ctx)
 }
+
+// RunGuardrailProxyHealthcheck verifies that the local guardrail-proxy loopback
+// /healthz endpoint is responding with HTTP 200 inside the pod network namespace.
+func RunGuardrailProxyHealthcheck(ctx context.Context, rawURL string) error {
+	target := strings.TrimSpace(rawURL)
+	if target == "" {
+		target = strings.TrimSpace(os.Getenv("SRE_KUBE_PROXY_HEALTHCHECK_URL"))
+	}
+	if target == "" {
+		target = fmt.Sprintf("http://127.0.0.1:%d/healthz", GuardrailKubePort)
+	}
+	parsed, err := url.Parse(target)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return fmt.Errorf("invalid guardrail-proxy healthcheck URL %q", target)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hcCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(hcCtx, http.MethodGet, target, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("guardrail-proxy healthcheck %s returned status %d", target, resp.StatusCode)
+	}
+	return nil
+}
