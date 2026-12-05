@@ -20,6 +20,7 @@ import (
 
 const (
 	defaultExecutionTimeout       = 30 * time.Second
+	defaultAgentExecutionTimeout  = 11 * time.Minute
 	defaultVerificationTimeout    = 30 * time.Second
 	defaultOutcomeObserverTimeout = 5 * time.Second
 	defaultProposalTTL            = 15 * time.Minute
@@ -114,15 +115,16 @@ type EngineOptions struct {
 	ProposalTTL      time.Duration
 }
 
-// EngineVerificationOptions configures the optional verification and learning
-// lane without changing the legacy EngineOptions field layout. Non-positive
-// timeouts use bounded defaults.
+// EngineVerificationOptions configures optional verification, learning, and
+// long-running agent execution options without changing the legacy
+// EngineOptions field layout. Non-positive timeouts use bounded defaults.
 type EngineVerificationOptions struct {
 	Verifier               ProposalVerifier
 	OutcomeObserver        OutcomeObserver
 	TerminalObserver       OutcomeObserver // Best-effort audit of every durable terminal transition.
 	VerificationTimeout    time.Duration
 	OutcomeObserverTimeout time.Duration
+	AgentExecutionTimeout  time.Duration
 }
 
 type Engine struct {
@@ -144,6 +146,7 @@ type Engine struct {
 	closeOnce              sync.Once
 	closed                 chan struct{}
 	executionTimeout       time.Duration
+	agentExecutionTimeout  time.Duration
 	verificationTimeout    time.Duration
 	outcomeObserverTimeout time.Duration
 	proposalTTL            time.Duration
@@ -191,6 +194,13 @@ func NewEngineWithVerificationOptions(client kubernetes.Interface, options Engin
 	if executionTimeout <= 0 {
 		executionTimeout = defaultExecutionTimeout
 	}
+	agentExecutionTimeout := verificationOptions.AgentExecutionTimeout
+	if agentExecutionTimeout <= 0 {
+		agentExecutionTimeout = defaultAgentExecutionTimeout
+		if executionTimeout > agentExecutionTimeout {
+			agentExecutionTimeout = executionTimeout
+		}
+	}
 	proposalTTL := options.ProposalTTL
 	if proposalTTL <= 0 {
 		proposalTTL = defaultProposalTTL
@@ -217,6 +227,7 @@ func NewEngineWithVerificationOptions(client kubernetes.Interface, options Engin
 		queue:                  make(chan string, queueSize),
 		closed:                 make(chan struct{}),
 		executionTimeout:       executionTimeout,
+		agentExecutionTimeout:  agentExecutionTimeout,
 		verificationTimeout:    verificationTimeout,
 		outcomeObserverTimeout: outcomeObserverTimeout,
 		proposalTTL:            proposalTTL,
@@ -780,7 +791,7 @@ func (e *Engine) executeProposal(id string) {
 	if err != nil {
 		return
 	}
-	executionContext, cancelExecution := context.WithTimeout(e.workerContext, e.executionTimeout)
+	executionContext, cancelExecution := context.WithTimeout(e.workerContext, e.executionTimeoutForProposal(executing))
 	result, executionErr := e.executor.Execute(executionContext, executing)
 	cancelExecution()
 	if executionErr != nil {
@@ -793,6 +804,18 @@ func (e *Engine) executeProposal(id string) {
 	if verified && proposalSupportsLearningOutcome(completed) && e.outcomeObserver != nil {
 		e.scheduleOutcome(completed)
 	}
+}
+
+func (e *Engine) executionTimeoutForProposal(proposal *Proposal) time.Duration {
+	if proposal != nil && proposal.Diagnosis != nil {
+		switch proposal.Diagnosis.ActionType {
+		case triage.ActionAgentRemediation, triage.ActionGitOpsPR:
+			if e.agentExecutionTimeout > 0 {
+				return e.agentExecutionTimeout
+			}
+		}
+	}
+	return e.executionTimeout
 }
 
 func (e *Engine) finishExecution(id string, executionErr error, result string) {

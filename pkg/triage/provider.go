@@ -455,9 +455,6 @@ func validateProposedCommand(command string, redactor *sanitizer.Redactor) error
 	if len(command) > 4096 {
 		return fmt.Errorf("diagnosis proposed command is too long")
 	}
-	if strings.ContainsAny(command, ";&|<>\r\n\\\"'") || strings.Contains(command, "$"+"(") || strings.Contains(command, "$"+"{") || strings.Contains(command, string(rune(96))) {
-		return fmt.Errorf("diagnosis proposed command is unsafe")
-	}
 	if embeddedCredentialRegex.MatchString(command) {
 		return fmt.Errorf("diagnosis proposed command contains credentials")
 	}
@@ -468,7 +465,10 @@ func validateProposedCommand(command string, redactor *sanitizer.Redactor) error
 		return fmt.Errorf("diagnosis proposed command contains sensitive data")
 	}
 	if strings.HasPrefix(command, "#") {
-		return nil
+		return validateCommentCommand(command)
+	}
+	if strings.ContainsAny(command, ";&|<>\r\n\\\"'") || strings.Contains(command, "$"+"(") || strings.Contains(command, "$"+"{") || strings.Contains(command, string(rune(96))) {
+		return fmt.Errorf("diagnosis proposed command is unsafe")
 	}
 	fields := strings.Fields(command)
 	if len(fields) == 0 {
@@ -482,6 +482,27 @@ func validateProposedCommand(command string, redactor *sanitizer.Redactor) error
 	default:
 		return fmt.Errorf("diagnosis proposed command is not allow-listed")
 	}
+}
+
+// validateCommentCommand permits single-line or #-prefixed multi-line manual
+// notes containing natural prose punctuation while rejecting control sequences
+// and any non-comment continuation lines that could execute if pasted.
+func validateCommentCommand(command string) error {
+	for _, r := range command {
+		if r == '\r' || r == 0x7f || (r < 0x20 && r != '\n' && r != '\t') || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return fmt.Errorf("diagnosis proposed command is unsafe")
+		}
+	}
+	for _, rawLine := range strings.Split(command, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "#") {
+			return fmt.Errorf("diagnosis proposed command is unsafe")
+		}
+	}
+	return nil
 }
 
 func validateKubectlCommand(fields []string) error {

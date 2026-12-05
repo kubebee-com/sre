@@ -75,7 +75,12 @@ func (s *Server) handleVersionedScan(w http.ResponseWriter, r *http.Request) {
 	if plan.SchemaVersion == "" {
 		plan.SchemaVersion = scanplan.SchemaVersion
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), scanplan.MaxScanTimeout)
+	scanTimeout := scanplan.MaxScanTimeout
+	if plan.Timeout > 0 && plan.Timeout < scanTimeout {
+		scanTimeout = plan.Timeout
+	}
+	extendWriteDeadline(w, scanTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), scanTimeout)
 	defer cancel()
 	report, err := s.scanner.ScanWithPlan(ctx, plan)
 	if err != nil {

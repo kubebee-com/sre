@@ -929,7 +929,10 @@ func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ns := r.URL.Query().Get("namespace")
-	issues, err := s.scanner.Scan(r.Context(), ns)
+	extendWriteDeadline(w, scanplan.MaxScanTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), scanplan.MaxScanTimeout)
+	defer cancel()
+	issues, err := s.scanner.Scan(ctx, ns)
 	if err != nil {
 		s.writeOperationError(w, r, http.StatusInternalServerError, "scan failed", err)
 		return
@@ -1063,7 +1066,12 @@ func (s *Server) handleValidatedVersionedScan(w http.ResponseWriter, r *http.Req
 		s.writeError(w, http.StatusBadRequest, "invalid scan request")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), scanplan.MaxScanTimeout)
+	scanTimeout := scanplan.MaxScanTimeout
+	if plan.Timeout > 0 && plan.Timeout < scanTimeout {
+		scanTimeout = plan.Timeout
+	}
+	extendWriteDeadline(w, scanTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), scanTimeout)
 	defer cancel()
 	report, err := s.scanner.ScanWithPlan(ctx, plan)
 	if err != nil {
@@ -1306,7 +1314,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusServiceUnavailable, "chat sessions are unavailable")
 			return
 		}
-		reply, err := s.chatSessions.Send(r.Context(), requestActor(s, r), sessionID, req.Message)
+		extendWriteDeadline(w, defaultChatHandlerTimeout)
+		ctx, cancel := context.WithTimeout(r.Context(), defaultChatHandlerTimeout)
+		defer cancel()
+		reply, err := s.chatSessions.Send(ctx, requestActor(s, r), sessionID, req.Message)
 		if err != nil {
 			s.writeChatError(w, err)
 			return
@@ -1337,7 +1348,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusServiceUnavailable, "AI response unavailable")
 		return
 	}
-	reply, err := s.triage.Explain(r.Context(), s.redactor.SanitizeText(req.Message), matchingIssue)
+	extendWriteDeadline(w, defaultChatHandlerTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), defaultChatHandlerTimeout)
+	defer cancel()
+	reply, err := s.triage.Explain(ctx, s.redactor.SanitizeText(req.Message), matchingIssue)
 	if err != nil {
 		s.writeOperationError(w, r, http.StatusInternalServerError, "AI response unavailable", err)
 		return
@@ -1658,6 +1672,18 @@ func requestActor(s *Server, r *http.Request) string {
 	return actor
 }
 
+const (
+	defaultWriteDeadlineBuffer = 30 * time.Second
+	defaultChatHandlerTimeout  = 5 * time.Minute
+)
+
+func extendWriteDeadline(w http.ResponseWriter, operationTimeout time.Duration) {
+	if operationTimeout <= 0 {
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(operationTimeout + defaultWriteDeadlineBuffer))
+}
+
 func extendAgentWriteDeadline(w http.ResponseWriter, solver agentharness.Runner) {
 	timeout := 10 * time.Minute
 	if solver != nil {
@@ -1665,7 +1691,7 @@ func extendAgentWriteDeadline(w http.ResponseWriter, solver agentharness.Runner)
 			timeout = cfgTimeout
 		}
 	}
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + 15*time.Second))
+	extendWriteDeadline(w, timeout)
 }
 
 func requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {

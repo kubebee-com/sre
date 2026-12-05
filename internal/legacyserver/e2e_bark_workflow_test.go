@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,6 +20,7 @@ import (
 	"github.com/kubebee-com/sre/pkg/notifier"
 	"github.com/kubebee-com/sre/pkg/remediation"
 	"github.com/kubebee-com/sre/pkg/scanner"
+	"github.com/kubebee-com/sre/pkg/scanplan"
 	"github.com/kubebee-com/sre/pkg/triage"
 	"golang.org/x/oauth2"
 )
@@ -873,5 +875,326 @@ func TestConfigPreconfiguredBarkLanAndProxyActivation(t *testing.T) {
 	}
 	if !cleared.BarkConfigured || cleared.BarkProxyURLDisplay != "" {
 		t.Fatalf("unexpected cleared config: %+v", cleared)
+	}
+}
+
+type slowDeadlineScanner struct {
+	delay time.Duration
+}
+
+func (s *slowDeadlineScanner) sleep(ctx context.Context) error {
+	if s.delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(s.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *slowDeadlineScanner) Scan(ctx context.Context, _ string) ([]*scanner.Issue, error) {
+	if err := s.sleep(ctx); err != nil {
+		return nil, err
+	}
+	return []*scanner.Issue{{
+		ID:        "issue-slow-scan",
+		Namespace: "ops",
+		Kind:      "Pod",
+		Name:      "worker",
+		Severity:  scanner.SeverityMedium,
+		Category:  scanner.CategoryCrashLoop,
+		Summary:   "slow scan completed",
+	}}, nil
+}
+
+func (s *slowDeadlineScanner) ScanWithPlan(ctx context.Context, _ scanplan.Plan) (*scanner.ScanReport, error) {
+	if err := s.sleep(ctx); err != nil {
+		return nil, err
+	}
+	return &scanner.ScanReport{SchemaVersion: scanplan.SchemaVersion, Issues: []*scanner.Issue{}}, nil
+}
+
+func (s *slowDeadlineScanner) GetAnalyzers() []scanner.AnalyzerInfo { return nil }
+func (s *slowDeadlineScanner) GetPodCleaner() *scanner.PodCleaner   { return nil }
+func (s *slowDeadlineScanner) History() scanner.HistoryStore        { return nil }
+func (s *slowDeadlineScanner) QueryResource(ctx context.Context, _, _, _ string) (interface{}, error) {
+	if err := s.sleep(ctx); err != nil {
+		return nil, err
+	}
+	return map[string]any{"kind": "Pod", "name": "worker"}, nil
+}
+
+type slowDeadlineChatProvider struct {
+	delay time.Duration
+}
+
+func (p *slowDeadlineChatProvider) Name() string { return "slow-chat-provider" }
+func (p *slowDeadlineChatProvider) Diagnose(context.Context, *scanner.Issue) (*triage.Diagnosis, error) {
+	return nil, nil
+}
+func (p *slowDeadlineChatProvider) Explain(ctx context.Context, _ string, _ *scanner.Issue) (string, error) {
+	timer := time.NewTimer(p.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return "slow chat reply completed", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func TestScanAndChatEndpointsExtendWriteDeadlinePastHTTPServerTimeout(t *testing.T) {
+	const slowOpDelay = 160 * time.Millisecond
+	const serverWriteTimeout = 60 * time.Millisecond
+
+	engine := remediation.NewEngine(nil)
+	defer engine.Close()
+
+	srv := NewServer(
+		0,
+		&slowDeadlineScanner{delay: slowOpDelay},
+		&slowDeadlineChatProvider{delay: slowOpDelay},
+		engine,
+		nil,
+		ServerOptions{
+			APIToken:        "deadline-scan-token",
+			RequireAPIToken: true,
+		},
+	)
+	handler := testHandler(t, srv)
+
+	// Part A: Real TCP http.Server with WriteTimeout=60ms must not drop connections for 160ms scans/chats/queries.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	httpSrv := &http.Server{
+		Handler:           newRequestTracker(handler),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      serverWriteTimeout,
+		IdleTimeout:       10 * time.Second,
+	}
+	go func() {
+		_ = httpSrv.Serve(ln)
+	}()
+	defer func() {
+		_ = httpSrv.Close()
+	}()
+
+	baseURL := "http://" + ln.Addr().String()
+	client := &http.Client{Timeout: 5 * time.Second}
+	doAuthedPost := func(path, body string) {
+		t.Helper()
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, reqErr := http.NewRequest(http.MethodPost, baseURL+path, bodyReader)
+		if reqErr != nil {
+			t.Fatalf("new request %s: %v", path, reqErr)
+		}
+		req.Header.Set("Authorization", "Bearer deadline-scan-token")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, respErr := client.Do(req)
+		if respErr != nil {
+			t.Fatalf("POST %s failed past WriteTimeout (%s): %v", path, serverWriteTimeout, respErr)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST %s status = %d, body = %s", path, resp.StatusCode, string(raw))
+		}
+	}
+
+	doAuthedPost("/api/scan", "")
+	doAuthedPost("/api/v1/scan", `{}`)
+	doAuthedPost("/api/chat", `{"message":"diagnose"}`)
+
+	// Create a chat session then exercise slow /messages and /query past WriteTimeout.
+	createReq, err := http.NewRequest(http.MethodPost, baseURL+"/api/chat/sessions", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("new session request: %v", err)
+	}
+	createReq.Header.Set("Authorization", "Bearer deadline-scan-token")
+	createReq.Header.Set("Content-Type", "application/json")
+	createResp, err := client.Do(createReq)
+	if err != nil {
+		t.Fatalf("POST /api/chat/sessions: %v", err)
+	}
+	createBody, _ := io.ReadAll(createResp.Body)
+	createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/chat/sessions status = %d, body = %s", createResp.StatusCode, string(createBody))
+	}
+	var created chatSessionResponse
+	if err := json.Unmarshal(createBody, &created); err != nil || created.Session == nil {
+		t.Fatalf("decode session response: %v body=%s", err, string(createBody))
+	}
+	doAuthedPost("/api/chat/sessions/"+created.Session.ID+"/messages", `{"message":"explain slow"}`)
+	doAuthedPost("/api/chat/sessions/"+created.Session.ID+"/query", `{"tool":"resource.get","request":{"resource":"pod","namespace":"ops","name":"worker"}}`)
+
+	// Part B: Verify exact extended WriteDeadline timestamps via ResponseController + Unwrap.
+	fastSrv := NewServer(
+		0,
+		&slowDeadlineScanner{delay: 0},
+		&slowDeadlineChatProvider{delay: 0},
+		engine,
+		nil,
+		ServerOptions{
+			APIToken:        "deadline-scan-token",
+			RequireAPIToken: true,
+		},
+	)
+	fastHandler := testHandler(t, fastSrv)
+
+	checkRecordedDeadline := func(path, body string, wantMinDelta time.Duration) string {
+		t.Helper()
+		before := time.Now()
+		rr := httptest.NewRecorder()
+		rec := &deadlineRecordingWriter{ResponseWriter: rr}
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, bodyReader)
+		req.Header.Set("Authorization", "Bearer deadline-scan-token")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		fastHandler.ServeHTTP(rec, req)
+		if rr.Code != http.StatusOK && rr.Code != http.StatusCreated {
+			t.Fatalf("%s status = %d, body = %s", path, rr.Code, rr.Body.String())
+		}
+		if !rec.called {
+			t.Fatalf("%s did not invoke SetWriteDeadline", path)
+		}
+		wantMin := before.Add(wantMinDelta)
+		if rec.deadline.Before(wantMin) {
+			t.Fatalf("%s extended deadline = %v, want >= %v", path, rec.deadline, wantMin)
+		}
+		return rr.Body.String()
+	}
+
+	checkRecordedDeadline("/api/scan", "", scanplan.MaxScanTimeout+10*time.Second)
+	checkRecordedDeadline("/api/v1/scan", `{"timeout":"2m"}`, 2*time.Minute+10*time.Second)
+	checkRecordedDeadline("/api/chat", `{"message":"check"}`, defaultChatHandlerTimeout+10*time.Second)
+	sessCreateRR := serveJSONAuthRequest(fastHandler, http.MethodPost, "/api/chat/sessions", `{}`, "deadline-scan-token")
+	if sessCreateRR.Code != http.StatusCreated {
+		t.Fatalf("create fast session status=%d body=%s", sessCreateRR.Code, sessCreateRR.Body.String())
+	}
+	var fastSess chatSessionResponse
+	if err := json.Unmarshal(sessCreateRR.Body.Bytes(), &fastSess); err != nil || fastSess.Session == nil {
+		t.Fatalf("decode fast session: %v", err)
+	}
+	checkRecordedDeadline("/api/chat/sessions/"+fastSess.Session.ID+"/messages", `{"message":"msg"}`, defaultChatHandlerTimeout+10*time.Second)
+	checkRecordedDeadline("/api/chat/sessions/"+fastSess.Session.ID+"/query", `{"tool":"resource.get","request":{"resource":"pod","namespace":"ops","name":"worker"}}`, defaultChatHandlerTimeout+10*time.Second)
+}
+
+type blockingProposalExecutor struct {
+	started chan struct{}
+	unblock chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingProposalExecutor) Execute(ctx context.Context, _ *remediation.Proposal) (string, error) {
+	b.once.Do(func() { close(b.started) })
+	select {
+	case <-b.unblock:
+		return "executed after unblock", nil
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func TestApproveAndIgnoreStayAsyncNonBlockingUnderSlowExecutor(t *testing.T) {
+	exec := &blockingProposalExecutor{
+		started: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	defer func() {
+		select {
+		case <-exec.unblock:
+		default:
+			close(exec.unblock)
+		}
+	}()
+
+	engine := remediation.NewEngineWithVerificationOptions(
+		nil,
+		remediation.EngineOptions{
+			Store:       remediation.NewMemoryProposalStore(),
+			Executor:    exec,
+			WorkerCount: 1,
+			QueueSize:   8,
+			ProposalTTL: time.Hour,
+		},
+		remediation.EngineVerificationOptions{},
+	)
+	defer engine.Close()
+
+	makeProp := func(id string) *remediation.Proposal {
+		issue := &scanner.Issue{
+			ID:        "issue-" + id,
+			Namespace: "payments",
+			Kind:      "Deployment",
+			Name:      "api-" + id,
+			Severity:  scanner.SeverityHigh,
+			Category:  scanner.CategoryCrashLoop,
+			Summary:   "test async approval",
+		}
+		p, err := engine.CreateProposalForActor(issue, &triage.Diagnosis{
+			IssueID:         issue.ID,
+			Summary:         "Runbook check",
+			RootCause:       "Transient failure",
+			Severity:        scanner.SeverityHigh,
+			RemediationPlan: "Manual check",
+			ActionType:      triage.ActionManual,
+			ProposedCommand: "# manual verification",
+			ProviderName:    "claude",
+			ConfidenceScore: 0.9,
+		}, "coordinator")
+		if err != nil {
+			t.Fatalf("CreateProposalForActor(%s): %v", id, err)
+		}
+		return p
+	}
+
+	pApprove := makeProp("approve")
+	pIgnore := makeProp("ignore")
+
+	srv := NewServer(0, nil, nil, engine, nil, ServerOptions{
+		APIToken:        "async-token",
+		RequireAPIToken: true,
+	})
+	h := testHandler(t, srv)
+
+	approveStart := time.Now()
+	approveRR := serveJSONAuthRequest(h, http.MethodPost, "/api/proposals/"+pApprove.ID+"/approve", `{}`, "async-token")
+	if approveRR.Code != http.StatusOK {
+		t.Fatalf("approve status = %d, body = %s", approveRR.Code, approveRR.Body.String())
+	}
+	if elapsed := time.Since(approveStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("POST /approve blocked for %v while executor was blocked", elapsed)
+	}
+	select {
+	case <-exec.started:
+	case <-time.After(time.Second):
+		t.Fatal("expected background executor to start asynchronously after Approve returned")
+	}
+
+	ignoreStart := time.Now()
+	ignoreRR := serveJSONAuthRequest(h, http.MethodPost, "/api/proposals/"+pIgnore.ID+"/ignore", `{"reason":"noise"}`, "async-token")
+	if ignoreRR.Code != http.StatusOK {
+		t.Fatalf("ignore status = %d, body = %s", ignoreRR.Code, ignoreRR.Body.String())
+	}
+	if elapsed := time.Since(ignoreStart); elapsed > 200*time.Millisecond {
+		t.Fatalf("POST /ignore blocked for %v", elapsed)
 	}
 }

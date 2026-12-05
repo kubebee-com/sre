@@ -630,3 +630,15 @@ func TestObservedTriageProviderPreservesStructuredTaskRunner(t *testing.T) {
 		t.Fatalf("RunStructured() = %#v, want delegated structured result", result)
 	}
 }
+
+func TestRemediationAgentExecutionTimeout(t *testing.T) {
+	if got, want := remediationAgentExecutionTimeout(0), config.DefaultAgentSolverTimeout+agentExecutionTimeoutHeadroom; got != want {
+		t.Fatalf("remediationAgentExecutionTimeout(0) = %s, want %s", got, want)
+	}
+	if got, want := remediationAgentExecutionTimeout(-time.Second), config.DefaultAgentSolverTimeout+agentExecutionTimeoutHeadroom; got != want {
+		t.Fatalf("remediationAgentExecutionTimeout(-1s) = %s, want %s", got, want)
+	}
+	if got, want := remediationAgentExecutionTimeout(15*time.Minute), 16*time.Minute; got != want {
+		t.Fatalf("remediationAgentExecutionTimeout(15m) = %s, want %s", got, want)
+	}
+}

@@ -338,7 +338,8 @@ func LegacyMain() {
 	playbookService, closePlaybooks := startPlaybooks(context.Background(), cfg, triageProvider, metricsRegistry)
 	defer closePlaybooks()
 	verificationOptions := remediation.EngineVerificationOptions{
-		VerificationTimeout: cfg.AgentSolverVerifyTimeout,
+		VerificationTimeout:   cfg.AgentSolverVerifyTimeout,
+		AgentExecutionTimeout: remediationAgentExecutionTimeout(cfg.AgentSolverTimeout),
 	}
 	if playbookService != nil {
 		verificationOptions.OutcomeObserver = playbookService
@@ -566,6 +567,15 @@ func buildBarkNotifier(cfg *config.Config, redactionSecrets []string) *notifier.
 		AllowedInternalHosts: cfg.BarkAllowedInternalHosts,
 		SecretValues:         redactionSecrets,
 	})
+}
+
+const agentExecutionTimeoutHeadroom = time.Minute
+
+func remediationAgentExecutionTimeout(solverTimeout time.Duration) time.Duration {
+	if solverTimeout <= 0 {
+		solverTimeout = config.DefaultAgentSolverTimeout
+	}
+	return solverTimeout + agentExecutionTimeoutHeadroom
 }
 
 func buildAgentSolver(cfg *config.Config, k8sClient kubernetes.Interface, secretValues []string) agentharness.Runner {

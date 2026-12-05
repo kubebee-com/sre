@@ -145,7 +145,10 @@ func (s *Server) handleChatSessionMessage(w http.ResponseWriter, r *http.Request
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	reply, err := s.chatSessions.Send(r.Context(), requestActor(s, r), sessionID, request.Message)
+	extendWriteDeadline(w, defaultChatHandlerTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), defaultChatHandlerTimeout)
+	defer cancel()
+	reply, err := s.chatSessions.Send(ctx, requestActor(s, r), sessionID, request.Message)
 	if err != nil {
 		s.writeChatError(w, err)
 		return
@@ -170,7 +173,10 @@ func (s *Server) handleChatSessionQuery(w http.ResponseWriter, r *http.Request, 
 	if !decodeJSON(w, r, &request) {
 		return
 	}
-	result, err := s.chatSessions.Query(r.Context(), requestActor(s, r), sessionID, strings.TrimSpace(request.Tool), request.Request)
+	extendWriteDeadline(w, defaultChatHandlerTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), defaultChatHandlerTimeout)
+	defer cancel()
+	result, err := s.chatSessions.Query(ctx, requestActor(s, r), sessionID, strings.TrimSpace(request.Tool), request.Request)
 	if err != nil {
 		s.writeChatError(w, err)
 		return
