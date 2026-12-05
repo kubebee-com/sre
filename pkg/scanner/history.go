@@ -133,20 +133,14 @@ func (s *FileHistoryStore) Record(issues []*Issue) error {
 }
 
 func (s *FileHistoryStore) List() ([]HistoryEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, err := s.pruneRetentionLocked(time.Now().UTC()); err != nil {
-		return nil, err
-	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return cloneHistoryEntries(s.entries), nil
 }
 
 func (s *FileHistoryStore) ListLimit(limit int) ([]HistoryEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, err := s.pruneRetentionLocked(time.Now().UTC()); err != nil {
-		return nil, err
-	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return cloneHistoryEntriesLimit(s.entries, limit), nil
 }
 

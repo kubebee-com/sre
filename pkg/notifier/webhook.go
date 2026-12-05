@@ -359,15 +359,25 @@ func (n *WebhookNotifier) postJSON(ctx context.Context, url string, data interfa
 		client = newWebhookHTTPClient()
 	}
 
-	// Webhooks are POSTs, so retries are deliberately limited to transient
+	return sendJSONPost(ctx, client, url, body, redactor, "webhook")
+}
+
+func sendJSONPost(ctx context.Context, client *http.Client, targetURL string, body []byte, redactor *sanitizer.Redactor, label string) error {
+	if client == nil {
+		client = newWebhookHTTPClient()
+	}
+	if redactor == nil {
+		redactor = sanitizer.DefaultRedactor()
+	}
+	// Notifications are POSTs, so retries are deliberately limited to transient
 	// failures and a small fixed attempt budget to bound duplicate delivery.
 	for attempt := 1; attempt <= maxWebhookAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("dispatch webhook: %w", err)
+			return fmt.Errorf("dispatch %s: %w", label, err)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 		if err != nil {
-			return fmt.Errorf("create webhook request: %s", redactor.SanitizeText(err.Error()))
+			return fmt.Errorf("create %s request: %s", label, redactor.SanitizeText(err.Error()))
 		}
 		req.Header.Set("Content-Type", "application/json")
 
@@ -379,17 +389,17 @@ func (n *WebhookNotifier) postJSON(ctx context.Context, url string, data interfa
 			}
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					return fmt.Errorf("dispatch webhook: %w", ctxErr)
+					return fmt.Errorf("dispatch %s: %w", label, ctxErr)
 				}
-				return fmt.Errorf("dispatch webhook: %s", redactor.SanitizeText(err.Error()))
+				return fmt.Errorf("dispatch %s: %s", label, redactor.SanitizeText(err.Error()))
 			}
 			if attempt < maxWebhookAttempts {
 				if waitErr := waitWebhookRetry(ctx, webhookRetryDelay(attempt, "")); waitErr != nil {
-					return fmt.Errorf("dispatch webhook: %w", waitErr)
+					return fmt.Errorf("dispatch %s: %w", label, waitErr)
 				}
 				continue
 			}
-			return fmt.Errorf("dispatch webhook: %s", redactor.SanitizeText(err.Error()))
+			return fmt.Errorf("dispatch %s: %s", label, redactor.SanitizeText(err.Error()))
 		}
 
 		statusCode := resp.StatusCode
@@ -398,17 +408,20 @@ func (n *WebhookNotifier) postJSON(ctx context.Context, url string, data interfa
 			_, _ = io.CopyN(io.Discard, resp.Body, maxWebhookResponseBytes+1)
 			_ = resp.Body.Close()
 		}
+		if label == "bark" && statusCode >= http.StatusMultipleChoices && statusCode < http.StatusBadRequest {
+			return fmt.Errorf("bark responded with blocked redirect status %d", statusCode)
+		}
 		if statusCode < http.StatusBadRequest {
 			return nil
 		}
 		if attempt == maxWebhookAttempts || !retryableWebhookStatus(statusCode) {
-			return fmt.Errorf("webhook responded with status %d", statusCode)
+			return fmt.Errorf("%s responded with status %d", label, statusCode)
 		}
 		if err := waitWebhookRetry(ctx, webhookRetryDelay(attempt, retryAfter)); err != nil {
-			return fmt.Errorf("dispatch webhook: %w", err)
+			return fmt.Errorf("dispatch %s: %w", label, err)
 		}
 	}
-	return fmt.Errorf("webhook delivery attempts exhausted")
+	return fmt.Errorf("%s delivery attempts exhausted", label)
 }
 
 const (

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/kubebee-com/sre/pkg/sanitizer"
+	"github.com/kubebee-com/sre/pkg/scanner"
+	"github.com/kubebee-com/sre/pkg/triage"
 )
 
 const (
@@ -22,12 +24,15 @@ const (
 )
 
 var (
-	ErrProposalNotFound  = errors.New("proposal not found")
-	ErrProposalExists    = errors.New("proposal already exists")
-	ErrInvalidTransition = errors.New("invalid proposal transition")
-	ErrStoreClosed       = errors.New("proposal store is closed")
-	ErrActorRequired     = errors.New("authenticated actor is required")
-	ErrProposalExpired   = errors.New("proposal has expired")
+	ErrProposalNotFound    = errors.New("proposal not found")
+	ErrProposalExists      = errors.New("proposal already exists")
+	ErrInvalidTransition   = errors.New("invalid proposal transition")
+	ErrStoreClosed         = errors.New("proposal store is closed")
+	ErrActorRequired       = errors.New("authenticated actor is required")
+	ErrProposalExpired     = errors.New("proposal has expired")
+	ErrProposalSuppressed  = errors.New("proposal target is suppressed")
+	ErrSuppressionNotFound = errors.New("suppression rule not found")
+	ErrInvalidGuidance     = errors.New("suggestion guidance is required")
 )
 
 var auditIDSequence atomic.Uint64
@@ -36,8 +41,10 @@ type ProposalStatus string
 
 const (
 	StatusPending   ProposalStatus = "PENDING_APPROVAL"
+	StatusSuggested ProposalStatus = "SUGGESTED"
 	StatusApproved  ProposalStatus = "APPROVED"
 	StatusRejected  ProposalStatus = "REJECTED"
+	StatusIgnored   ProposalStatus = "IGNORED"
 	StatusExecuting ProposalStatus = "EXECUTING"
 	StatusCompleted ProposalStatus = "COMPLETED"
 	StatusFailed    ProposalStatus = "FAILED"
@@ -48,15 +55,47 @@ const (
 type AuditEventType string
 
 const (
-	AuditEventCreate    AuditEventType = "create"
-	AuditEventApprove   AuditEventType = "approve"
-	AuditEventReject    AuditEventType = "reject"
-	AuditEventExecution AuditEventType = "execution"
-	AuditEventStale     AuditEventType = "stale"
-	AuditEventFailure   AuditEventType = "failure"
-	AuditEventCleanup   AuditEventType = "cleanup"
-	AuditEventExpire    AuditEventType = "expire"
+	AuditEventCreate            AuditEventType = "create"
+	AuditEventApprove           AuditEventType = "approve"
+	AuditEventReject            AuditEventType = "reject"
+	AuditEventSuggest           AuditEventType = "suggest"
+	AuditEventRevise            AuditEventType = "revise"
+	AuditEventIgnore            AuditEventType = "ignore"
+	AuditEventSuppressionDelete AuditEventType = "suppression_delete"
+	AuditEventExecution         AuditEventType = "execution"
+	AuditEventStale             AuditEventType = "stale"
+	AuditEventFailure           AuditEventType = "failure"
+	AuditEventCleanup           AuditEventType = "cleanup"
+	AuditEventExpire            AuditEventType = "expire"
 )
+
+// ProposalRevision captures an archived diagnosis/guidance cycle prior to a revision.
+type ProposalRevision struct {
+	SolutionRevision int               `json:"solution_revision"`
+	Diagnosis        *triage.Diagnosis `json:"diagnosis"`
+	UserGuidance     string            `json:"user_guidance,omitempty"`
+	SuggestedBy      string            `json:"suggested_by,omitempty"`
+	RejectedBy       string            `json:"rejected_by,omitempty"`
+	RejectionReason  string            `json:"rejection_reason,omitempty"`
+	RecordedAt       time.Time         `json:"recorded_at"`
+}
+
+// SuppressionRule defines a persistent ignore/suppression entry matching a controller or signature.
+type SuppressionRule struct {
+	ID               string                `json:"id"`
+	ControllerKey    string                `json:"controller_key,omitempty"`
+	Signature        string                `json:"signature,omitempty"`
+	IssueID          string                `json:"issue_id,omitempty"`
+	Namespace        string                `json:"namespace,omitempty"`
+	Kind             string                `json:"kind,omitempty"`
+	Name             string                `json:"name,omitempty"`
+	Category         scanner.IssueCategory `json:"category,omitempty"`
+	Reason           string                `json:"reason,omitempty"`
+	CreatedBy        string                `json:"created_by"`
+	CreatedAt        time.Time             `json:"created_at"`
+	ExpiresAt        *time.Time            `json:"expires_at,omitempty"`
+	SourceProposalID string                `json:"source_proposal_id,omitempty"`
+}
 
 type AuditEvent struct {
 	ID         string         `json:"id"`
@@ -82,19 +121,28 @@ type ProposalStore interface {
 	Close() error
 }
 
+// SuppressionStore is an optional ProposalStore capability for persistent ignore rules.
+type SuppressionStore interface {
+	UpsertSuppression(*SuppressionRule) error
+	ListSuppressions() ([]*SuppressionRule, error)
+	DeleteSuppression(id, actor string) error
+}
+
 type proposalState struct {
-	Schema    string       `json:"schema"`
-	Version   int          `json:"version"`
-	Proposals []*Proposal  `json:"proposals"`
-	Audit     []AuditEvent `json:"audit"`
+	Schema       string             `json:"schema"`
+	Version      int                `json:"version"`
+	Proposals    []*Proposal        `json:"proposals"`
+	Audit        []AuditEvent       `json:"audit"`
+	Suppressions []*SuppressionRule `json:"suppressions,omitempty"`
 }
 
 func newProposalState() proposalState {
 	return proposalState{
-		Schema:    proposalStoreSchema,
-		Version:   proposalStoreVersion,
-		Proposals: make([]*Proposal, 0),
-		Audit:     make([]AuditEvent, 0),
+		Schema:       proposalStoreSchema,
+		Version:      proposalStoreVersion,
+		Proposals:    make([]*Proposal, 0),
+		Audit:        make([]AuditEvent, 0),
+		Suppressions: make([]*SuppressionRule, 0),
 	}
 }
 
@@ -194,6 +242,33 @@ func (s *memoryProposalStore) Close() error {
 	s.closed = true
 	s.mu.Unlock()
 	return nil
+}
+
+func (s *memoryProposalStore) UpsertSuppression(rule *SuppressionRule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	return upsertSuppressionInState(&s.state, rule)
+}
+
+func (s *memoryProposalStore) ListSuppressions() ([]*SuppressionRule, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, ErrStoreClosed
+	}
+	return cloneAndSortSuppressions(s.state.Suppressions), nil
+}
+
+func (s *memoryProposalStore) DeleteSuppression(id, actor string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	return deleteSuppressionInState(&s.state, id, actor)
 }
 
 // FileProposalStore persists one versioned state document. Each mutation is
@@ -308,13 +383,10 @@ func (s *FileProposalStore) Get(id string) (*Proposal, error) {
 }
 
 func (s *FileProposalStore) List() ([]*Proposal, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.closed {
 		return nil, ErrStoreClosed
-	}
-	if err := s.pruneOldProposalsLocked(); err != nil {
-		return nil, err
 	}
 	return cloneAndSortProposals(s.state.Proposals), nil
 }
@@ -360,6 +432,49 @@ func (s *FileProposalStore) Close() error {
 	if s.lockFile != nil {
 		return s.lockFile.Close()
 	}
+	return nil
+}
+
+func (s *FileProposalStore) UpsertSuppression(rule *SuppressionRule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	state := cloneState(s.state)
+	if err := upsertSuppressionInState(&state, rule); err != nil {
+		return err
+	}
+	if err := s.writeStateLocked(state); err != nil {
+		return err
+	}
+	s.state = state
+	return nil
+}
+
+func (s *FileProposalStore) ListSuppressions() ([]*SuppressionRule, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, ErrStoreClosed
+	}
+	return cloneAndSortSuppressions(s.state.Suppressions), nil
+}
+
+func (s *FileProposalStore) DeleteSuppression(id, actor string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrStoreClosed
+	}
+	state := cloneState(s.state)
+	if err := deleteSuppressionInState(&state, id, actor); err != nil {
+		return err
+	}
+	if err := s.writeStateLocked(state); err != nil {
+		return err
+	}
+	s.state = state
 	return nil
 }
 
@@ -449,11 +564,19 @@ func transitionState(state *proposalState, id string, from, to ProposalStatus, m
 func validProposalTransition(from, to ProposalStatus) bool {
 	switch from {
 	case StatusPending:
-		return to == StatusApproved || to == StatusRejected || to == StatusStale || to == StatusExpired
+		return to == StatusApproved || to == StatusRejected || to == StatusStale ||
+			to == StatusExpired || to == StatusSuggested || to == StatusIgnored
+	case StatusSuggested:
+		return to == StatusPending || to == StatusRejected || to == StatusIgnored ||
+			to == StatusStale || to == StatusExpired
 	case StatusApproved:
 		return to == StatusExecuting || to == StatusStale || to == StatusExpired
 	case StatusExecuting:
 		return to == StatusCompleted || to == StatusFailed || to == StatusStale
+	case StatusRejected:
+		return to == StatusPending || to == StatusSuggested || to == StatusIgnored
+	case StatusFailed, StatusStale, StatusExpired:
+		return to == StatusIgnored
 	default:
 		return false
 	}
@@ -489,7 +612,7 @@ func validateProposalForStore(proposal *Proposal) error {
 
 func validProposalStatus(status ProposalStatus) bool {
 	switch status {
-	case StatusPending, StatusApproved, StatusRejected, StatusExecuting,
+	case StatusPending, StatusSuggested, StatusApproved, StatusRejected, StatusIgnored, StatusExecuting,
 		StatusCompleted, StatusFailed, StatusStale, StatusExpired:
 		return true
 	default:
@@ -539,6 +662,14 @@ func sanitizeStateForStore(state proposalState) proposalState {
 	for index := range copy.Audit {
 		copy.Audit[index] = sanitizeAuditEvent(copy.Audit[index])
 	}
+	if len(state.Suppressions) > 0 {
+		copy.Suppressions = make([]*SuppressionRule, 0, len(state.Suppressions))
+		for _, rule := range state.Suppressions {
+			if sanitized := sanitizeSuppressionForStore(rule); sanitized != nil {
+				copy.Suppressions = append(copy.Suppressions, sanitized)
+			}
+		}
+	}
 	return copy
 }
 
@@ -554,8 +685,15 @@ func sanitizeProposalForStore(proposal *Proposal) *Proposal {
 	copy.Namespace = redactor.SanitizeText(copy.Namespace)
 	copy.Kind = redactor.SanitizeText(copy.Kind)
 	copy.Name = redactor.SanitizeText(copy.Name)
+	copy.ControllerKey = redactor.SanitizeText(copy.ControllerKey)
+	copy.Signature = redactor.SanitizeText(copy.Signature)
 	copy.TargetUID = redactor.SanitizeText(copy.TargetUID)
 	copy.TargetResourceVersion = redactor.SanitizeText(copy.TargetResourceVersion)
+	copy.UserGuidance = redactor.SanitizeText(copy.UserGuidance)
+	copy.SuggestedBy = redactor.SanitizeText(copy.SuggestedBy)
+	copy.SuppressionRuleID = redactor.SanitizeText(copy.SuppressionRuleID)
+	copy.IgnoredBy = redactor.SanitizeText(copy.IgnoredBy)
+	copy.IgnoreReason = redactor.SanitizeText(copy.IgnoreReason)
 	copy.ApprovedBy = redactor.SanitizeText(copy.ApprovedBy)
 	copy.RejectedBy = redactor.SanitizeText(copy.RejectedBy)
 	copy.RejectionReason = redactor.SanitizeText(copy.RejectionReason)
@@ -564,6 +702,15 @@ func sanitizeProposalForStore(proposal *Proposal) *Proposal {
 	copy.VerificationError = sanitizeAndBoundVerificationError(redactor, copy.VerificationError)
 	if copy.Diagnosis != nil {
 		copy.Diagnosis = copy.Diagnosis.SanitizedWithRedactor(redactor).AsDiagnosis()
+	}
+	for i := range copy.Revisions {
+		copy.Revisions[i].UserGuidance = redactor.SanitizeText(copy.Revisions[i].UserGuidance)
+		copy.Revisions[i].SuggestedBy = redactor.SanitizeText(copy.Revisions[i].SuggestedBy)
+		copy.Revisions[i].RejectedBy = redactor.SanitizeText(copy.Revisions[i].RejectedBy)
+		copy.Revisions[i].RejectionReason = redactor.SanitizeText(copy.Revisions[i].RejectionReason)
+		if copy.Revisions[i].Diagnosis != nil {
+			copy.Revisions[i].Diagnosis = copy.Revisions[i].Diagnosis.SanitizedWithRedactor(redactor).AsDiagnosis()
+		}
 	}
 	return copy
 }
@@ -579,6 +726,12 @@ func cloneState(state proposalState) proposalState {
 		copy.Proposals = append(copy.Proposals, cloneProposal(proposal))
 	}
 	copy.Audit = cloneAuditEvents(state.Audit)
+	if len(state.Suppressions) > 0 {
+		copy.Suppressions = make([]*SuppressionRule, 0, len(state.Suppressions))
+		for _, rule := range state.Suppressions {
+			copy.Suppressions = append(copy.Suppressions, cloneSuppressionRule(rule))
+		}
+	}
 	return copy
 }
 
@@ -603,7 +756,121 @@ func cloneProposal(proposal *Proposal) *Proposal {
 		expiresAt := *proposal.ExpiresAt
 		copy.ExpiresAt = &expiresAt
 	}
+	if proposal.SuggestedAt != nil {
+		suggestedAt := *proposal.SuggestedAt
+		copy.SuggestedAt = &suggestedAt
+	}
+	if proposal.IgnoredAt != nil {
+		ignoredAt := *proposal.IgnoredAt
+		copy.IgnoredAt = &ignoredAt
+	}
+	if proposal.IgnoreExpiresAt != nil {
+		ignoreExpiresAt := *proposal.IgnoreExpiresAt
+		copy.IgnoreExpiresAt = &ignoreExpiresAt
+	}
+	if len(proposal.Revisions) > 0 {
+		copy.Revisions = make([]ProposalRevision, len(proposal.Revisions))
+		for i, rev := range proposal.Revisions {
+			if rev.Diagnosis != nil {
+				diagCopy := *rev.Diagnosis
+				rev.Diagnosis = &diagCopy
+			}
+			copy.Revisions[i] = rev
+		}
+	}
 	return &copy
+}
+
+func upsertSuppressionInState(state *proposalState, rule *SuppressionRule) error {
+	if state == nil {
+		return errors.New("proposal state is required")
+	}
+	if rule == nil || strings.TrimSpace(rule.ID) == "" {
+		return errors.New("suppression rule ID is required")
+	}
+	if strings.TrimSpace(rule.CreatedBy) == "" {
+		return ErrActorRequired
+	}
+	sanitized := sanitizeSuppressionForStore(rule)
+	if sanitized.CreatedAt.IsZero() {
+		sanitized.CreatedAt = time.Now().UTC()
+	}
+	for idx, existing := range state.Suppressions {
+		if existing != nil && existing.ID == sanitized.ID {
+			state.Suppressions[idx] = sanitized
+			return nil
+		}
+	}
+	state.Suppressions = append(state.Suppressions, sanitized)
+	return nil
+}
+
+func deleteSuppressionInState(state *proposalState, id, actor string) error {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return ErrActorRequired
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ErrSuppressionNotFound
+	}
+	for idx, existing := range state.Suppressions {
+		if existing == nil || existing.ID != id {
+			continue
+		}
+		state.Suppressions = append(state.Suppressions[:idx], state.Suppressions[idx+1:]...)
+		ev := normalizeAuditEvent(AuditEvent{
+			Type:    AuditEventSuppressionDelete,
+			Actor:   actor,
+			Reason:  existing.Reason,
+			Message: "deleted suppression rule " + id,
+		}, &Proposal{ID: existing.SourceProposalID}, "", "")
+		state.Audit = append(state.Audit, ev)
+		return nil
+	}
+	return ErrSuppressionNotFound
+}
+
+func sanitizeSuppressionForStore(rule *SuppressionRule) *SuppressionRule {
+	copy := cloneSuppressionRule(rule)
+	if copy == nil {
+		return nil
+	}
+	redactor := sanitizer.DefaultRedactor()
+	copy.ID = redactor.SanitizeText(strings.TrimSpace(copy.ID))
+	copy.ControllerKey = redactor.SanitizeText(strings.TrimSpace(copy.ControllerKey))
+	copy.Signature = redactor.SanitizeText(strings.TrimSpace(copy.Signature))
+	copy.IssueID = redactor.SanitizeText(strings.TrimSpace(copy.IssueID))
+	copy.Namespace = redactor.SanitizeText(strings.TrimSpace(copy.Namespace))
+	copy.Kind = redactor.SanitizeText(strings.TrimSpace(copy.Kind))
+	copy.Name = redactor.SanitizeText(strings.TrimSpace(copy.Name))
+	copy.Reason = redactor.SanitizeText(strings.TrimSpace(copy.Reason))
+	copy.CreatedBy = redactor.SanitizeText(strings.TrimSpace(copy.CreatedBy))
+	copy.SourceProposalID = redactor.SanitizeText(strings.TrimSpace(copy.SourceProposalID))
+	return copy
+}
+
+func cloneSuppressionRule(rule *SuppressionRule) *SuppressionRule {
+	if rule == nil {
+		return nil
+	}
+	copy := *rule
+	if rule.ExpiresAt != nil {
+		exp := *rule.ExpiresAt
+		copy.ExpiresAt = &exp
+	}
+	return &copy
+}
+
+func cloneAndSortSuppressions(rules []*SuppressionRule) []*SuppressionRule {
+	result := make([]*SuppressionRule, 0, len(rules))
+	for _, rule := range rules {
+		if rule != nil {
+			result = append(result, cloneSuppressionRule(rule))
+		}
+	}
+	sort.SliceStable(result, func(i, j int) bool { return result[i].ID < result[j].ID })
+	return result
 }
 
 func cloneAndSortProposals(proposals []*Proposal) []*Proposal {

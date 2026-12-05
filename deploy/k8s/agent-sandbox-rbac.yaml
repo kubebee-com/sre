@@ -1,7 +1,10 @@
 # Least-privilege RBAC & Network Isolation for Kubebee SRE Sandboxed AI Agent Jobs.
 # Phase 1 (Plan / Create Solution): runs with `sre-agent-solver-ro` (read-only cluster access, no Secrets).
 # Phase 2 (Apply / Human-Approved Execution): runs with `sre-agent-solver-exec` (scoped mutations, no Secrets).
-# Both phases run inside ephemeral Jobs with runtimeClassName: gvisor (or kata on KVM nodes).
+# Both phases run inside ephemeral Jobs with automountServiceAccountToken: false on the
+# agent container; the native guardrail-proxy sidecar mediates kube-apiserver/model API/GitOps/egress
+# and isolates all projected tokens and API keys from the untrusted harness process.
+# RuntimeClass selection defaults to `gvisor` (or `auto` -> Kata/Firecracker microVM when available).
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -14,6 +17,30 @@ kind: ServiceAccount
 metadata:
   name: sre-agent-solver-exec
   namespace: sre
+---
+# Allow sre-agent control plane to discover cluster RuntimeClasses (gVisor, Kata, Firecracker)
+# when SRE_AGENT_SOLVER_RUNTIME_CLASS=auto or microvm.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sre-agent-runtimeclass-reader
+rules:
+  - apiGroups: ["node.k8s.io"]
+    resources: ["runtimeclasses"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sre-agent-runtimeclass-reader
+subjects:
+  - kind: ServiceAccount
+    name: sre-agent
+    namespace: sre
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: sre-agent-runtimeclass-reader
 ---
 # Allow sre-agent control plane to spawn and inspect ephemeral solver Jobs/ConfigMaps in `sre`.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -97,7 +124,7 @@ rules:
     resources: ["nodes"]
     verbs: ["patch", "update"]
   - apiGroups: ["apps"]
-    resources: ["deployments", "daemonsets", "statefulsets", "replicasets"]
+    resources: ["deployments", "deployments/scale", "daemonsets", "statefulsets", "statefulsets/scale", "replicasets", "replicasets/scale"]
     verbs: ["get", "list", "watch", "patch", "update"]
   - apiGroups: ["batch"]
     resources: ["jobs", "cronjobs"]
@@ -122,8 +149,9 @@ roleRef:
   kind: ClusterRole
   name: sre-agent-solver-exec
 ---
-# Network isolation: block lateral pod-to-pod access & cloud metadata (169.254.169.254).
-# Allow only DNS, Kubernetes API, and HTTPS egress (for LLM API & GitOps remote).
+# Network isolation: block lateral pod-to-pod access, CGNAT, and cloud metadata
+# (169.254.0.0/16, 100.64.0.0/10). Allow only DNS, Kubernetes API (443/6443), and
+# external HTTPS egress for the guardrail-proxy sidecar (model API & GitOps remote).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -149,12 +177,21 @@ spec:
           port: 53
     - ports:
         - protocol: TCP
-          port: 443
-        - protocol: TCP
           port: 6443
       to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              - 169.254.169.254/32
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+              - 10.42.0.0/16
+    - ports:
+        - protocol: TCP
+          port: 443
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 100.64.0.0/10
               - 10.42.0.0/16

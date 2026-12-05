@@ -664,3 +664,123 @@ func TestLoadConfigIgnoresRetiredPrefixVariables(t *testing.T) {
 		t.Fatalf("LoadConfigArgs() unexpectedly read retired prefix variables: %#v", cfg)
 	}
 }
+
+func TestLoadConfigBarkAndAgentSolverDefaultsEnvFlagsAndRedaction(t *testing.T) {
+	defaults := LoadConfigArgs(nil)
+	if !defaults.AgentSolverAutoInvestigate ||
+		defaults.AgentSolverAutoMinOccurrences != DefaultAgentSolverAutoMinOccurrences ||
+		defaults.AgentSolverAutoMinAge != DefaultAgentSolverAutoMinAge ||
+		defaults.AgentSolverAutoMaxConcurrent != DefaultAgentSolverAutoMaxConcurrent ||
+		defaults.AgentSolverAutoCooldown != DefaultAgentSolverAutoCooldown ||
+		defaults.AgentSolverRuntimeFallback != DefaultAgentSolverRuntimeFallback ||
+		!defaults.AgentSolverProxyEnabled ||
+		defaults.AgentSolverGitOpsBaseBranch != DefaultAgentSolverGitOpsBaseBranch ||
+		defaults.AgentSolverGitOpsBranchPrefix != DefaultAgentSolverGitOpsBranchPrefix ||
+		defaults.AgentSolverVerifyTimeout != DefaultAgentSolverVerifyTimeout {
+		t.Fatalf("unexpected agent solver defaults: %#v", defaults)
+	}
+	if defaults.BarkGroup != DefaultBarkGroup || defaults.BarkSound != DefaultBarkSound {
+		t.Fatalf("unexpected Bark defaults: group=%q sound=%q", defaults.BarkGroup, defaults.BarkSound)
+	}
+	if !reflect.DeepEqual(defaults.BarkAllowedHTTPSHosts, []string{"api.day.app", "bark.phslc.com"}) {
+		t.Fatalf("BarkAllowedHTTPSHosts default = %#v", defaults.BarkAllowedHTTPSHosts)
+	}
+	if !reflect.DeepEqual(defaults.BarkAllowedInternalHosts, []string{"bark-server", "quant-bark-server", "bark-server.quantvibe", "bark-server.quantvibe.svc.cluster.local"}) {
+		t.Fatalf("BarkAllowedInternalHosts default = %#v", defaults.BarkAllowedInternalHosts)
+	}
+
+	t.Setenv("BARK_URL", "https://api.day.app")
+	t.Setenv("BARK_DEVICE_KEYS", "fallback-key")
+	t.Setenv("SRE_BARK_URL", "https://bark.phslc.com/secret-device-key-123456")
+	t.Setenv("SRE_BARK_DEVICE_KEYS", "key-alpha-1111, key-beta-2222")
+	t.Setenv("SRE_BARK_GROUP", "Prod SRE")
+	t.Setenv("SRE_BARK_SOUND", "alarm")
+	t.Setenv("SRE_BARK_ENCRYPTION_KEY", "1234567890abcdef")
+	t.Setenv("SRE_BARK_ENCRYPTION_IV", "fedcba0987654321")
+	t.Setenv("SRE_BARK_ALLOWED_HTTPS_HOSTS", "bark.phslc.com, custom.bark.example")
+	t.Setenv("SRE_BARK_ALLOWED_INTERNAL_HOSTS", "bark-server")
+	t.Setenv("SRE_AGENT_SOLVER_AUTO_INVESTIGATE", "false")
+	t.Setenv("SRE_AGENT_SOLVER_AUTO_MIN_OCCURRENCES", "4")
+	t.Setenv("SRE_AGENT_SOLVER_AUTO_MIN_AGE", "5m")
+	t.Setenv("SRE_AGENT_SOLVER_AUTO_MAX_CONCURRENT", "3")
+	t.Setenv("SRE_AGENT_SOLVER_AUTO_COOLDOWN", "15m")
+	t.Setenv("SRE_AGENT_SOLVER_RUNTIME_FALLBACK", "strict")
+	t.Setenv("SRE_AGENT_SOLVER_PROXY_ENABLED", "false")
+	t.Setenv("SRE_AGENT_SOLVER_PROXY_IMAGE", "ghcr.io/kubebee-com/proxy:v1")
+	t.Setenv("SRE_AGENT_SOLVER_EGRESS_PROXY_URL", "http://egress.sre.svc:3128")
+	t.Setenv("SRE_AGENT_SOLVER_ALLOWED_EGRESS_HOSTS", "api.openai.com, github.com")
+	t.Setenv("SRE_AGENT_SOLVER_GITOPS_BASE_BRANCH", "develop")
+	t.Setenv("SRE_AGENT_SOLVER_GITOPS_BRANCH_PREFIX", "ai-fix/")
+	t.Setenv("SRE_AGENT_SOLVER_GITOPS_TOKEN", "ghp_super_secret_token_9999")
+	t.Setenv("SRE_AGENT_SOLVER_VERIFY_TIMEOUT", "90s")
+
+	cfg := LoadConfigArgs([]string{"--bark-group=Flag Group", "--agent-solver-auto-min-occurrences=6"})
+	if cfg.BarkURL != "https://bark.phslc.com/secret-device-key-123456" ||
+		!reflect.DeepEqual(cfg.BarkDeviceKeys, []string{"key-alpha-1111", "key-beta-2222"}) ||
+		cfg.BarkGroup != "Flag Group" ||
+		cfg.BarkSound != "alarm" ||
+		cfg.BarkEncryptionKey != "1234567890abcdef" ||
+		cfg.BarkEncryptionIV != "fedcba0987654321" ||
+		!reflect.DeepEqual(cfg.BarkAllowedHTTPSHosts, []string{"bark.phslc.com", "custom.bark.example"}) ||
+		!reflect.DeepEqual(cfg.BarkAllowedInternalHosts, []string{"bark-server"}) {
+		t.Fatalf("unexpected Bark env/flag config: %+v", cfg)
+	}
+	if cfg.AgentSolverAutoInvestigate ||
+		cfg.AgentSolverAutoMinOccurrences != 6 ||
+		cfg.AgentSolverAutoMinAge != 5*time.Minute ||
+		cfg.AgentSolverAutoMaxConcurrent != 3 ||
+		cfg.AgentSolverAutoCooldown != 15*time.Minute ||
+		cfg.AgentSolverRuntimeFallback != "strict" ||
+		cfg.AgentSolverProxyEnabled ||
+		cfg.AgentSolverProxyImage != "ghcr.io/kubebee-com/proxy:v1" ||
+		cfg.AgentSolverEgressProxyURL != "http://egress.sre.svc:3128" ||
+		!reflect.DeepEqual(cfg.AgentSolverAllowedEgressHosts, []string{"api.openai.com", "github.com"}) ||
+		cfg.AgentSolverGitOpsBaseBranch != "develop" ||
+		cfg.AgentSolverGitOpsBranchPrefix != "ai-fix/" ||
+		cfg.AgentSolverGitOpsToken != "ghp_super_secret_token_9999" ||
+		cfg.AgentSolverVerifyTimeout != 90*time.Second {
+		t.Fatalf("unexpected AgentSolver config: %+v", cfg)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error: %v", err)
+	}
+
+	formatted := fmt.Sprintf("%+v", cfg)
+	jsonBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(cfg) error = %v", err)
+	}
+	yamlBytes, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(cfg) error = %v", err)
+	}
+	for _, secret := range []string{
+		"secret-device-key-123456",
+		"key-alpha-1111",
+		"key-beta-2222",
+		"1234567890abcdef",
+		"fedcba0987654321",
+		"ghp_super_secret_token_9999",
+	} {
+		for label, blob := range map[string]string{
+			"fmt":  formatted,
+			"json": string(jsonBytes),
+			"yaml": string(yamlBytes),
+		} {
+			if strings.Contains(blob, secret) {
+				t.Fatalf("%s leaked secret %q in %s", label, secret, blob)
+			}
+		}
+	}
+
+	badKey := *cfg
+	badKey.BarkEncryptionKey = "too-short"
+	if err := badKey.Validate(); err == nil {
+		t.Fatal("Validate() expected error for invalid BarkEncryptionKey length")
+	}
+	badIV := *cfg
+	badIV.BarkEncryptionIV = "short-iv"
+	if err := badIV.Validate(); err == nil {
+		t.Fatal("Validate() expected error for invalid BarkEncryptionIV length")
+	}
+}

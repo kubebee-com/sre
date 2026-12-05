@@ -215,7 +215,7 @@ func (s *ClusterScanner) scanPods(ctx context.Context, namespace string) ([]*Iss
 			continue
 		}
 		logs, logErr := s.fetchPodLogsSnippetWithError(ctx, pod.Namespace, pod.Name)
-		if logErr != nil && !apierrors.IsNotFound(logErr) {
+		if logErr != nil && !isIgnorableContainerLogError(logErr) {
 			enrichmentErrors = append(enrichmentErrors, fmt.Errorf("read logs for Pod %s/%s: %w", pod.Namespace, pod.Name, logErr))
 		}
 		events, eventErr := s.fetchPodWarningEventsWithError(ctx, pod.Namespace, pod.Name)
@@ -596,6 +596,12 @@ func podOwnerReference(pod *corev1.Pod) *ResourceRef {
 		return nil
 	}
 	owner := pod.OwnerReferences[0]
+	for _, candidate := range pod.OwnerReferences {
+		if candidate.Controller != nil && *candidate.Controller {
+			owner = candidate
+			break
+		}
+	}
 	return &ResourceRef{Namespace: pod.Namespace, Kind: owner.Kind, Name: owner.Name, UID: string(owner.UID)}
 }
 
@@ -1314,7 +1320,7 @@ func (s *ClusterScanner) fetchPodLogsSnippetWithError(ctx context.Context, names
 			Previous:  previous,
 		}).Stream(ctx)
 		if err != nil {
-			if !apierrors.IsNotFound(err) {
+			if !isIgnorableContainerLogError(err) {
 				retrievalErrors = append(retrievalErrors, err)
 			}
 			continue

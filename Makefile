@@ -10,7 +10,7 @@ SRE_LEGACY_DASHBOARD_ARTIFACTS ?=
 
 export SRE_LEGACY_DASHBOARD_URL SRE_PLAYWRIGHT_MODULE SRE_LEGACY_DASHBOARD_CHROMIUM SRE_LEGACY_DASHBOARD_ARTIFACTS SRE_UI_TOKEN
 
-.PHONY: all build test run version check check-docs check-manifests check-image-metadata check-helm kind-shell-test unified-runner-test ci-syntax-test kind-test legacy-browser-test docker-build docker-push clean
+.PHONY: all build test run version check check-docs check-manifests check-image-metadata check-helm kind-shell-test unified-runner-test ci-syntax-test kind-test kind-sandbox-test legacy-browser-test docker-build docker-push clean
 
 all: test build
 
@@ -45,7 +45,7 @@ check-helm:
 	./scripts/ci/check-helm.sh
 
 kind-shell-test:
-	bash -n scripts/ci/kind-fixtures.sh scripts/ci/kind-assertions.sh scripts/ci/kind-fixtures_test.sh scripts/ci/kind-integration.sh
+	bash -n scripts/ci/kind-fixtures.sh scripts/ci/kind-assertions.sh scripts/ci/kind-fixtures_test.sh scripts/ci/kind-integration.sh scripts/ci/kind-sandbox-e2e.sh
 	bash scripts/ci/kind-fixtures_test.sh
 
 unified-runner-test:
@@ -70,6 +70,9 @@ legacy-browser-test:
 
 kind-test:
 	./scripts/ci/unified-kind.sh
+
+kind-sandbox-test:
+	./scripts/ci/kind-sandbox-e2e.sh
 
 docker-build:
 	docker build --build-arg VERSION=$(VERSION) --build-arg REVISION=$(REVISION) --build-arg BUILD_DATE=$(BUILD_DATE) -t $(IMAGE_NAME):$(IMAGE_TAG) -f deploy/Dockerfile .

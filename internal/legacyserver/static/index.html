@@ -684,6 +684,7 @@
           <select id="proposal-status-filter" data-action="proposal-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
             <option value="">All statuses</option>
             <option value="PENDING_APPROVAL">Pending approval</option>
+            <option value="SUGGESTED">Suggested (Re-investigating)</option>
             <option value="APPROVED">Approved</option>
             <option value="EXECUTING">Executing</option>
             <option value="COMPLETED">Action completed</option>
@@ -691,12 +692,23 @@
             <option value="STALE">Stale</option>
             <option value="EXPIRED">Expired</option>
             <option value="REJECTED">Rejected</option>
+            <option value="IGNORED">Ignored (Suppressed)</option>
           </select>
         </div>
       </div>
+      <div id="proposal-detail-panel" class="card p-5 space-y-4 hidden" aria-live="polite"></div>
       <div id="proposals-container" class="space-y-4">
         <!-- Injected via JavaScript -->
         <div class="card p-6 text-center text-gray-500 text-sm">Loading proposals...</div>
+      </div>
+      <div id="suppressions-panel" class="card p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-white">Suppressed Targets</h3>
+            <p class="text-xs text-gray-400">Ignored issues stay suppressed across future scans until their TTL expires or you remove them.</p>
+          </div>
+        </div>
+        <div id="suppressions-container" class="space-y-2 text-xs text-gray-400">Loading suppressions...</div>
       </div>
     </div>
 
@@ -1010,6 +1022,10 @@
             <div class="text-gray-500">Webhook</div>
             <div id="settings-webhook-status" class="text-gray-200 font-semibold mt-1">Unavailable</div>
           </div>
+          <div class="bg-[#0d1117] border border-[#30363d] rounded-md p-3">
+            <div class="text-gray-500">Bark Push</div>
+            <div id="settings-bark-status" class="text-gray-200 font-semibold mt-1">Unavailable</div>
+          </div>
         </div>
       </div>
 
@@ -1062,6 +1078,64 @@
           </button>
           <div id="test-alert-status" class="mt-2 text-xs"></div>
         </div>
+      </div>
+
+      <div class="card p-6 space-y-4 max-w-2xl" id="settings-bark-card">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-white">Bark Push Notifications</h3>
+            <p class="text-xs text-gray-400 mt-1">Push alerts are sent only after full AI investigation completes with root cause and solution.</p>
+          </div>
+          <span id="settings-bark-preview" class="text-xs font-mono text-gray-400">Not configured</span>
+        </div>
+        <div class="space-y-3 text-xs">
+          <div>
+            <label for="settings-bark-url" class="text-gray-300 font-semibold">Bark Server / Device URL (leave blank to keep existing)</label>
+            <input type="password" id="settings-bark-url" autocomplete="off" placeholder="https://bark.phslc.com/<device_key> or https://api.day.app" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            <label class="mt-1 flex items-center gap-2 text-gray-400"><input type="checkbox" id="settings-bark-clear-url"> Clear saved Bark URL</label>
+          </div>
+          <div>
+            <label for="settings-bark-device-keys" class="text-gray-300 font-semibold">Device Keys CSV (optional, leave blank to keep existing)</label>
+            <input type="password" id="settings-bark-device-keys" autocomplete="off" placeholder="key1, key2" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            <label class="mt-1 flex items-center gap-2 text-gray-400"><input type="checkbox" id="settings-bark-clear-keys"> Clear saved device keys</label>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label for="settings-bark-group" class="text-gray-300 font-semibold">Bark Group</label>
+              <input type="text" id="settings-bark-group" placeholder="Kubebee SRE" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            </div>
+            <div>
+              <label for="settings-bark-sound" class="text-gray-300 font-semibold">Bark Sound</label>
+              <input type="text" id="settings-bark-sound" placeholder="minuet" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            </div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label for="settings-bark-enc-key" class="text-gray-300 font-semibold">AES Encryption Key (16/24/32 bytes, leave blank to keep)</label>
+              <input type="password" id="settings-bark-enc-key" autocomplete="off" placeholder="Optional E2EE AES key" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            </div>
+            <div>
+              <label for="settings-bark-enc-iv" class="text-gray-300 font-semibold">AES Encryption IV (16 bytes, leave blank to keep)</label>
+              <input type="password" id="settings-bark-enc-iv" autocomplete="off" placeholder="Optional 16-byte IV" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            </div>
+          </div>
+          <label class="flex items-center gap-2 text-gray-400"><input type="checkbox" id="settings-bark-clear-enc"> Clear saved Bark encryption key/IV</label>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label for="settings-bark-allowed-https" class="text-gray-300 font-semibold">Allowed HTTPS Hosts CSV</label>
+              <input type="text" id="settings-bark-allowed-https" placeholder="api.day.app, bark.phslc.com" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            </div>
+            <div>
+              <label for="settings-bark-allowed-internal" class="text-gray-300 font-semibold">Allowed Internal Hosts CSV</label>
+              <input type="text" id="settings-bark-allowed-internal" placeholder="bark-server, quant-bark-server" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            </div>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" data-action="save-bark" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-md transition">Save Bark Settings</button>
+          <button type="button" data-action="test-bark" id="btn-test-bark" class="px-3 py-1.5 bg-[#21262d] hover:bg-[#30363d] text-gray-200 text-xs font-semibold rounded-md transition">Send Test Bark Push</button>
+        </div>
+        <div id="test-bark-status" class="text-xs"></div>
       </div>
       </div>
     </div>

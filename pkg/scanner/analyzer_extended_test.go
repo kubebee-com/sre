@@ -248,19 +248,39 @@ func TestScanPDBSemanticsReturnsPermissionErrors(t *testing.T) {
 	}
 }
 
-func TestScanIngressSemanticsReturnsSecretListPermissionErrors(t *testing.T) {
-	client := fake.NewSimpleClientset(&networkingv1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
-		Spec:       networkingv1.IngressSpec{TLS: []networkingv1.IngressTLS{{SecretName: "tls"}}},
-	})
-	client.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), "", errors.New("secret access denied"))
+func TestScanIngressSemanticsHandlesForbiddenSecretsAndPropagatesOtherErrors(t *testing.T) {
+	t.Run("forbidden secrets does not fail ingress semantics analyzer", func(t *testing.T) {
+		client := fake.NewSimpleClientset(&networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+			Spec:       networkingv1.IngressSpec{TLS: []networkingv1.IngressTLS{{SecretName: "tls"}}},
+		})
+		client.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), "", errors.New("secret access denied"))
+		})
+
+		issues, err := NewClusterScanner(client).scanIngressSemantics(context.Background(), "default")
+		if err != nil {
+			t.Fatalf("scanIngressSemantics() error = %v, want nil when secrets are forbidden", err)
+		}
+		if len(issues) == 0 || issues[0].Category != CategoryIngressClassMissing {
+			t.Fatalf("expected IngressClassMissing finding, got %#v", issues)
+		}
 	})
 
-	_, err := NewClusterScanner(client).scanIngressSemantics(context.Background(), "default")
-	if err == nil || !apierrors.IsForbidden(err) {
-		t.Fatalf("scanIngressSemantics() error = %v, want Forbidden", err)
-	}
+	t.Run("non-forbidden secret list errors propagate", func(t *testing.T) {
+		client := fake.NewSimpleClientset(&networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+			Spec:       networkingv1.IngressSpec{TLS: []networkingv1.IngressTLS{{SecretName: "tls"}}},
+		})
+		client.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("secret store unavailable"))
+		})
+
+		_, err := NewClusterScanner(client).scanIngressSemantics(context.Background(), "default")
+		if err == nil || !apierrors.IsInternalError(err) {
+			t.Fatalf("scanIngressSemantics() error = %v, want InternalError", err)
+		}
+	})
 }
 
 func TestPermissionErrorsDoNotChangeNotFoundFindings(t *testing.T) {

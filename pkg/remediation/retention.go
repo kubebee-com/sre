@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	"github.com/kubebee-com/sre/pkg/triage"
 )
 
 const completedProposalTTL = 7 * 24 * time.Hour
@@ -18,7 +20,7 @@ const maxAuditEntries = 10000
 // Only known terminal states are disposable. Unknown future states fail closed.
 func terminalProposal(status ProposalStatus) bool {
 	switch status {
-	case StatusCompleted, StatusRejected, StatusFailed, StatusStale, StatusExpired:
+	case StatusCompleted, StatusRejected, StatusIgnored, StatusFailed, StatusStale, StatusExpired:
 		return true
 	default:
 		return false
@@ -40,7 +42,7 @@ func proposalRetentionTimestamp(p *Proposal) time.Time {
 }
 
 func isStaleExpiredPending(p *Proposal, now time.Time) bool {
-	if p == nil || (p.Status != StatusPending && p.Status != StatusApproved) {
+	if p == nil || (p.Status != StatusPending && p.Status != StatusApproved && p.Status != StatusSuggested) {
 		return false
 	}
 	if p.ExpiresAt == nil || p.ExpiresAt.IsZero() {
@@ -56,13 +58,13 @@ func retentionState(state proposalState, now time.Time) (proposalState, int, err
 	type candidate struct {
 		proposal *Proposal
 		refTime  time.Time
-		size     int
+		estSize  int
 	}
 	inactive := make([]candidate, 0)
 	drop := make(map[string]bool)
 	transitioned := make(map[string]*Proposal)
 	newAudit := make([]AuditEvent, 0)
-	bytes := 0
+	estBytes := 0
 	for _, p := range state.Proposals {
 		effective := p
 		if isStaleExpiredPending(p, now) {
@@ -87,29 +89,63 @@ func retentionState(state proposalState, now time.Time) (proposalState, int, err
 			drop[effective.ID] = true
 			continue
 		}
-		data, err := json.MarshalIndent(effective, "    ", "  ")
-		if err != nil {
-			return state, 0, fmt.Errorf("measure inactive proposal: %w", err)
-		}
-		size := len(data) + 8
-		inactive = append(inactive, candidate{effective, refTime, size})
-		bytes += size
+		estSize := estimateProposalMaxBytes(effective)
+		inactive = append(inactive, candidate{proposal: effective, refTime: refTime, estSize: estSize})
+		estBytes += estSize
 	}
-	sort.Slice(inactive, func(i, j int) bool {
-		a, b := inactive[i], inactive[j]
-		if a.refTime.Equal(b.refTime) {
-			return a.proposal.ID < b.proposal.ID
+	if len(inactive) > maxInactiveProposals || estBytes > maxInactiveProposalBytes {
+		sort.Slice(inactive, func(i, j int) bool {
+			a, b := inactive[i], inactive[j]
+			if a.refTime.Equal(b.refTime) {
+				return a.proposal.ID < b.proposal.ID
+			}
+			return a.refTime.Before(b.refTime)
+		})
+		remaining := len(inactive)
+		keepStart := 0
+		for keepStart < len(inactive) && remaining > maxInactiveProposals {
+			item := inactive[keepStart]
+			drop[item.proposal.ID] = true
+			remaining--
+			estBytes -= item.estSize
+			keepStart++
 		}
-		return a.refTime.Before(b.refTime)
-	})
-	remaining := len(inactive)
-	for _, item := range inactive {
-		if remaining <= maxInactiveProposals && bytes <= maxInactiveProposalBytes {
-			break
+		if estBytes > maxInactiveProposalBytes {
+			exactBytes := 0
+			exactSizes := make([]int, len(inactive))
+			for i := keepStart; i < len(inactive); i++ {
+				data, err := json.MarshalIndent(inactive[i].proposal, "    ", "  ")
+				if err != nil {
+					return state, 0, fmt.Errorf("measure inactive proposal: %w", err)
+				}
+				size := len(data) + 8
+				exactSizes[i] = size
+				exactBytes += size
+			}
+			for i := keepStart; i < len(inactive); i++ {
+				if exactBytes <= maxInactiveProposalBytes {
+					break
+				}
+				drop[inactive[i].proposal.ID] = true
+				exactBytes -= exactSizes[i]
+			}
 		}
-		drop[item.proposal.ID] = true
-		remaining--
-		bytes -= item.size
+	}
+	// Prune expired suppression rules while keeping permanent (ExpiresAt == nil) or active rules.
+	suppressionsPruned := 0
+	keptSuppressions := state.Suppressions
+	if len(state.Suppressions) > 0 {
+		filteredSup := make([]*SuppressionRule, 0, len(state.Suppressions))
+		for _, rule := range state.Suppressions {
+			if rule != nil && rule.ExpiresAt != nil && !rule.ExpiresAt.IsZero() && !rule.ExpiresAt.After(now) {
+				suppressionsPruned++
+				continue
+			}
+			filteredSup = append(filteredSup, rule)
+		}
+		if suppressionsPruned > 0 {
+			keptSuppressions = filteredSup
+		}
 	}
 	// Separate, longer security audit retention policy (30d / 10k cap) prevents
 	// unbounded PVC growth without shortening the 7d operational proposal window.
@@ -137,7 +173,7 @@ func retentionState(state proposalState, now time.Time) (proposalState, int, err
 		}
 		keptAudit = filtered
 	}
-	if len(drop) == 0 && len(transitioned) == 0 && auditPruned == 0 {
+	if len(drop) == 0 && len(transitioned) == 0 && auditPruned == 0 && suppressionsPruned == 0 {
 		return state, 0, nil
 	}
 	result := state
@@ -155,13 +191,51 @@ func retentionState(state proposalState, now time.Time) (proposalState, int, err
 		}
 	}
 	result.Audit = keptAudit
+	result.Suppressions = keptSuppressions
 	transitionedOnly := 0
 	for id := range transitioned {
 		if !drop[id] {
 			transitionedOnly++
 		}
 	}
-	return result, len(drop) + transitionedOnly + auditPruned, nil
+	return result, len(drop) + transitionedOnly + auditPruned + suppressionsPruned, nil
+}
+
+func estimateProposalMaxBytes(p *Proposal) int {
+	if p == nil {
+		return 0
+	}
+	strBytes := len(p.ID) + len(p.IssueID) + len(p.CreatedBy) + len(p.Namespace) + len(p.Kind) + len(p.Name) +
+		len(p.Category) + len(p.Group) + len(p.ControllerKey) + len(p.Signature) +
+		len(p.TargetUID) + len(p.TargetResourceVersion) + len(p.Status) +
+		len(p.UserGuidance) + len(p.SuggestedBy) + len(p.SuppressionRuleID) + len(p.IgnoredBy) + len(p.IgnoreReason) +
+		len(p.ApprovedBy) + len(p.RejectedBy) + len(p.RejectionReason) +
+		len(p.ExecutionResult) + len(p.ExecutionError) + len(p.VerificationStatus) + len(p.VerificationError)
+	if p.Diagnosis != nil {
+		strBytes += estimateDiagnosisMaxBytes(p.Diagnosis)
+	}
+	for _, rev := range p.Revisions {
+		strBytes += len(rev.UserGuidance) + len(rev.SuggestedBy) + len(rev.RejectedBy) + len(rev.RejectionReason) + 256
+		if rev.Diagnosis != nil {
+			strBytes += estimateDiagnosisMaxBytes(rev.Diagnosis) + 256
+		}
+	}
+	return 2048 + strBytes*2
+}
+
+func estimateDiagnosisMaxBytes(d *triage.Diagnosis) int {
+	if d == nil {
+		return 0
+	}
+	strBytes := len(d.IssueID) + len(d.Summary) + len(d.RootCause) + len(d.Severity) +
+		len(d.RemediationPlan) + len(d.ActionType) + len(d.ProposedCommand) +
+		len(d.TargetImage) + len(d.TargetVersion) + len(d.ProviderName) +
+		len(d.AgentHarness) + len(d.SandboxRuntime) + len(d.GitOpsPatch) +
+		len(d.VerificationPlan) + len(d.RollbackPlan) + len(d.AgentJobName)
+	for _, cmd := range d.ProposedCommands {
+		strBytes += len(cmd) + 12
+	}
+	return strBytes
 }
 
 func (s *FileProposalStore) pruneOldProposalsLocked() error {

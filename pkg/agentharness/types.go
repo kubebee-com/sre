@@ -42,21 +42,68 @@ const (
 )
 
 const (
+	// RuntimeAuto probes cluster RuntimeClasses and prefers microVM (Kata/Firecracker)
+	// when available, falling back to gVisor (or configured RuntimeFallback).
+	RuntimeAuto        = "auto"
+	RuntimeGVisor      = "gvisor"
+	RuntimeMicroVM     = "microvm"
+	RuntimeKata        = "kata"
+	RuntimeKataFC      = "kata-fc"
+	RuntimeKataQEMU    = "kata-qemu"
+	RuntimeKataCLH     = "kata-clh"
+	RuntimeFirecracker = "firecracker"
+	RuntimePod         = "pod"
+
+	IsolationTierMicroVM     = "microvm"
+	IsolationTierGVisor      = "gvisor"
+	IsolationTierHardenedPod = "hardened-pod"
+
 	DefaultHarness               = HarnessCodex
-	DefaultRuntimeClassName      = "gvisor"
+	DefaultRuntimeClassName      = RuntimeGVisor
+	DefaultRuntimeFallback       = RuntimeGVisor
 	DefaultSandboxImage          = "ghcr.io/kubebee-com/sre-agent-sandbox:latest"
 	DefaultSandboxNamespace      = "sre"
 	DefaultPlanServiceAccount    = "sre-agent-solver-ro"
 	DefaultApplyServiceAccount   = "sre-agent-solver-exec"
 	DefaultOpenAISecretName      = "sre-openai-secrets"
+	DefaultGitOpsBaseBranch      = "main"
+	DefaultGitOpsBranchPrefix    = "sre-fix/"
 	DefaultTimeout               = 10 * time.Minute
+	DefaultVerifyTimeout         = 45 * time.Second
 	DefaultTTLSecondsAfterFinish = int32(600)
 	DefaultCPURequest            = "250m"
 	DefaultCPULimit              = "2"
 	DefaultMemoryRequest         = "512Mi"
 	DefaultMemoryLimit           = "2Gi"
 	MaxCapturedLogBytes          = 512 * 1024
+
+	GuardrailKubePort        = 18080
+	GuardrailLLMPort         = 18081
+	GuardrailGitOpsPort      = 18082
+	GuardrailEgressProxyPort = 18128
 )
+
+// DefaultMicroVMRuntimeClasses lists Kata/Firecracker RuntimeClasses in
+// priority order for automatic microVM selection.
+var DefaultMicroVMRuntimeClasses = []string{
+	RuntimeKataFC,
+	RuntimeFirecracker,
+	RuntimeKataQEMU,
+	RuntimeKataCLH,
+	RuntimeKata,
+}
+
+// DefaultAutoRuntimeClasses lists RuntimeClasses in priority order when
+// RuntimeClassName is set to "auto".
+var DefaultAutoRuntimeClasses = []string{
+	RuntimeKataFC,
+	RuntimeFirecracker,
+	RuntimeKataQEMU,
+	RuntimeKataCLH,
+	RuntimeKata,
+	RuntimeGVisor,
+	"runsc",
+}
 
 // Config controls how Kubebee launches AI agent harnesses to create solutions
 // and apply approved remediations.
@@ -68,12 +115,23 @@ type Config struct {
 	Namespace               string
 	Image                   string
 	RuntimeClassName        string
+	RuntimeFallback         string
+	PreferredRuntimes       []string
+	ProxyEnabled            bool
+	DisableProxy            bool
+	ProxyImage              string
+	EgressProxyURL          string
+	AllowedEgressHosts      []string
 	PlanServiceAccount      string
 	ApplyServiceAccount     string
 	OpenAISecretName        string
 	GitOpsRepoURL           string
 	GitOpsSecretName        string
+	GitOpsBaseBranch        string
+	GitOpsBranchPrefix      string
+	GitOpsToken             string `json:"-" yaml:"-"`
 	Timeout                 time.Duration
+	VerifyTimeout           time.Duration
 	TTLSecondsAfterFinished int32
 	CPURequest              string
 	CPULimit                string
@@ -83,8 +141,9 @@ type Config struct {
 	AgyBinary               string
 	Model                   string
 	ReasoningEffort         string
+	WireAPI                 string
 	APIEndpoint             string
-	SecretValues            []string
+	SecretValues            []string `json:"-" yaml:"-"`
 }
 
 // Normalized returns a copy of Config populated with safe defaults.
@@ -107,11 +166,22 @@ func (c Config) Normalized() Config {
 	} else {
 		out.SandboxMode = SandboxMode(strings.ToLower(strings.TrimSpace(string(out.SandboxMode))))
 	}
+	if out.DisableProxy {
+		out.ProxyEnabled = false
+	} else if !out.ProxyEnabled && out.SandboxMode == SandboxModeK8sJob {
+		out.ProxyEnabled = true
+	}
 	if strings.TrimSpace(out.Namespace) == "" {
 		out.Namespace = DefaultSandboxNamespace
 	}
 	if strings.TrimSpace(out.Image) == "" {
 		out.Image = DefaultSandboxImage
+	}
+	if strings.TrimSpace(out.ProxyImage) == "" {
+		out.ProxyImage = out.Image
+	}
+	if strings.TrimSpace(out.RuntimeFallback) == "" {
+		out.RuntimeFallback = DefaultRuntimeFallback
 	}
 	if strings.TrimSpace(out.PlanServiceAccount) == "" {
 		out.PlanServiceAccount = DefaultPlanServiceAccount
@@ -122,8 +192,17 @@ func (c Config) Normalized() Config {
 	if strings.TrimSpace(out.OpenAISecretName) == "" {
 		out.OpenAISecretName = DefaultOpenAISecretName
 	}
+	if strings.TrimSpace(out.GitOpsBaseBranch) == "" {
+		out.GitOpsBaseBranch = DefaultGitOpsBaseBranch
+	}
+	if strings.TrimSpace(out.GitOpsBranchPrefix) == "" {
+		out.GitOpsBranchPrefix = DefaultGitOpsBranchPrefix
+	}
 	if out.Timeout <= 0 {
 		out.Timeout = DefaultTimeout
+	}
+	if out.VerifyTimeout <= 0 {
+		out.VerifyTimeout = DefaultVerifyTimeout
 	}
 	if out.TTLSecondsAfterFinished <= 0 {
 		out.TTLSecondsAfterFinished = DefaultTTLSecondsAfterFinish
@@ -145,6 +224,9 @@ func (c Config) Normalized() Config {
 	}
 	if strings.TrimSpace(out.AgyBinary) == "" {
 		out.AgyBinary = "agy"
+	}
+	if strings.TrimSpace(out.GitOpsToken) != "" {
+		out.SecretValues = append(append([]string(nil), out.SecretValues...), out.GitOpsToken)
 	}
 	return out
 }
@@ -284,10 +366,55 @@ type ApplyRequest struct {
 	RollbackPlan     string
 }
 
+// SolutionRequest describes a Phase 1 read-only investigation request,
+// optionally carrying prior proposal context and human operator guidance
+// (for "Suggest different action" re-investigations).
+type SolutionRequest struct {
+	Issue             *scanner.Issue
+	Harness           HarnessKind
+	UserGuidance      string
+	PreviousSummary   string
+	PreviousRootCause string
+	PreviousPlan      string
+	PreviousCommands  []string
+	PreviousPatch     string
+	Revision          uint64
+}
+
 // Runner creates solutions (Phase 1, read-only) and executes approved
 // solutions (Phase 2, approval-gated) using a sandboxed AI agent harness.
 type Runner interface {
 	Config() Config
 	CreateSolution(ctx context.Context, issue *scanner.Issue, harness HarnessKind) (*Solution, error)
 	ApplySolution(ctx context.Context, req ApplyRequest) (string, error)
+}
+
+// GuidanceRunner extends Runner for operator-guided re-investigation ("Suggest
+// different action") while keeping the core Runner interface compact.
+type GuidanceRunner interface {
+	Runner
+	CreateSolutionWithGuidance(ctx context.Context, req SolutionRequest) (*Solution, error)
+}
+
+// CreateSolutionWithGuidance invokes GuidanceRunner when supported, or falls
+// back to augmenting a copy of req.Issue with operator guidance for plain
+// Runner implementations.
+func CreateSolutionWithGuidance(ctx context.Context, runner Runner, req SolutionRequest) (*Solution, error) {
+	if runner == nil {
+		return nil, fmt.Errorf("agent runner is unavailable")
+	}
+	if guided, ok := runner.(GuidanceRunner); ok {
+		return guided.CreateSolutionWithGuidance(ctx, req)
+	}
+	if req.Issue == nil {
+		return nil, fmt.Errorf("issue is required")
+	}
+	augmented := *req.Issue
+	if g := strings.TrimSpace(req.UserGuidance); g != "" {
+		if strings.TrimSpace(augmented.Details) != "" {
+			augmented.Details += "\n\n"
+		}
+		augmented.Details += "Operator Guidance (Suggest different action): " + g
+	}
+	return runner.CreateSolution(ctx, &augmented, req.Harness)
 }

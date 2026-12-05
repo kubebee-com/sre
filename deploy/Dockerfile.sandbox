@@ -1,36 +1,91 @@
-# syntax=docker/dockerfile:1
-# Sandboxed AI Agent Runner Image for Kubebee SRE
+# syntax=docker/dockerfile:1.7
+# Multi-arch Sandboxed AI Agent Runner + Guardrail Proxy Sidecar Image for Kubebee SRE.
 # Runs inside ephemeral Kubernetes Jobs isolated by gVisor (runtimeClassName: gvisor)
-# or Kata Containers (runtimeClassName: kata) on KVM-capable nodes.
+# or Kata/Firecracker microVMs (kata-fc / kata-qemu / firecracker / kata) on KVM nodes.
+ARG GO_IMAGE=golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab
 ARG NODE_IMAGE=node:22-bookworm-slim
+
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS go-builder
+ARG TARGETOS=linux
 ARG TARGETARCH
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG BUILD_DATE=unknown
+
+WORKDIR /src
+RUN apk add --no-cache ca-certificates git tzdata
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH:-$(go env GOARCH)} go build \
+    -trimpath \
+    -ldflags="-s -w -X github.com/kubebee-com/sre/pkg/buildinfo.Version=${VERSION} -X github.com/kubebee-com/sre/pkg/buildinfo.Revision=${REVISION} -X github.com/kubebee-com/sre/pkg/buildinfo.BuildDate=${BUILD_DATE}" \
+    -o /out/sre-agent ./cmd/sre-agent
+
+FROM ${NODE_IMAGE} AS c-builder
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY deploy/sandbox/egress_guard.c /tmp/egress_guard.c
+RUN gcc -shared -fPIC -O2 -Wall -Wextra -Werror /tmp/egress_guard.c -o /tmp/libsre_egress_guard.so -ldl
+
 FROM ${NODE_IMAGE}
 
 ARG TARGETARCH
 ARG KUBECTL_VERSION=v1.35.0
+ARG HELM_VERSION=v3.17.3
+ARG FLUX_VERSION=2.5.1
 ARG CODEX_VERSION=latest
+ARG AGY_INSTALL_CMD=""
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \
       git \
       jq \
+      less \
       openssh-client \
+      python3 \
+      ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
-# Install kubectl for cluster inspection (Phase 1 RO) and approved remediation (Phase 2).
-RUN curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH:-amd64}/kubectl" \
-      -o /usr/local/bin/kubectl \
-    && chmod 0755 /usr/local/bin/kubectl
+# Install kubectl, helm, and flux CLI for read-only inspection (Phase 1) and
+# human-approved remediation + GitOps verification (Phase 2).
+RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && curl -fsSL "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" -o /usr/local/bin/kubectl \
+    && chmod 0755 /usr/local/bin/kubectl \
+    && curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-${ARCH}.tar.gz" \
+       | tar -xz --strip-components=1 -C /usr/local/bin "linux-${ARCH}/helm" \
+    && chmod 0755 /usr/local/bin/helm \
+    && curl -fsSL "https://github.com/fluxcd/flux2/releases/download/v${FLUX_VERSION}/flux_${FLUX_VERSION}_linux_${ARCH}.tar.gz" \
+       | tar -xz -C /usr/local/bin flux \
+    && chmod 0755 /usr/local/bin/flux
 
 # Install OpenAI Codex CLI (default Kubebee agent harness).
 RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
     && npm cache clean --force
 
-# Optional: mount or bake `agy` binary into /usr/local/bin/agy for agy harness mode.
+# Optional custom install step for `agy` harness CLI when building enterprise/agy images.
+RUN if [ -n "${AGY_INSTALL_CMD}" ]; then /bin/sh -ec "${AGY_INSTALL_CMD}"; fi
+
+# Install Kubebee guardrail-proxy binary, socket egress guard, sandbox helpers, MCPs, and skills.
+COPY --from=go-builder /out/sre-agent /usr/local/bin/sre-agent
+COPY --from=c-builder /tmp/libsre_egress_guard.so /usr/local/lib/libsre_egress_guard.so
+COPY deploy/sandbox/sre-sandbox-init.sh /usr/local/bin/sre-sandbox-init
+COPY deploy/sandbox/sre-gitops-pr.sh /usr/local/bin/sre-gitops-pr
+COPY deploy/sandbox/mcp/sre_readonly_mcp.py /usr/local/share/sre-mcp/sre_readonly_mcp.py
+COPY deploy/sandbox/skills /usr/local/share/sre-skills
+RUN chmod -R a+rX /usr/local/share/sre-skills /usr/local/share/sre-mcp \
+    && chmod 0755 /usr/local/bin/sre-agent /usr/local/bin/sre-sandbox-init /usr/local/bin/sre-gitops-pr /usr/local/share/sre-mcp/sre_readonly_mcp.py \
+    && chmod 0644 /usr/local/lib/libsre_egress_guard.so
+
 RUN groupadd -g 10001 sre && useradd -u 10001 -g 10001 -m -d /workspace -s /bin/sh sre \
-    && mkdir -p /workspace /tmp \
-    && chown 10001:10001 /workspace /tmp
+    && mkdir -p /workspace/.kube /workspace/.codex /tmp \
+    && chown -R 10001:10001 /workspace /tmp
+
+ENV HOME=/workspace \
+    CODEX_HOME=/workspace/.codex \
+    SRE_SKILLS_DIR=/usr/local/share/sre-skills \
+    PYTHONDONTWRITEBYTECODE=1
 
 USER 10001:10001
 WORKDIR /workspace

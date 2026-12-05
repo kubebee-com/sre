@@ -27,14 +27,21 @@ func (r *LocalRunner) Config() Config {
 }
 
 func (r *LocalRunner) CreateSolution(ctx context.Context, issue *scanner.Issue, requested HarnessKind) (*Solution, error) {
-	if issue == nil {
+	return r.CreateSolutionWithGuidance(ctx, SolutionRequest{
+		Issue:   issue,
+		Harness: requested,
+	})
+}
+
+func (r *LocalRunner) CreateSolutionWithGuidance(ctx context.Context, req SolutionRequest) (*Solution, error) {
+	if req.Issue == nil {
 		return nil, errors.New("issue is required")
 	}
-	harness, err := r.cfg.ResolveHarness(string(requested))
+	harness, err := r.cfg.ResolveHarness(string(req.Harness))
 	if err != nil {
 		return nil, err
 	}
-	prompt := BuildPlanPrompt(issue, r.cfg.GitOpsRepoURL, r.cfg.SecretValues...)
+	prompt := BuildPlanPromptWithRequest(req, r.cfg.GitOpsRepoURL, r.cfg.SecretValues...)
 	output, err := r.run(ctx, harness, PhasePlan, prompt)
 	if err != nil {
 		return nil, err

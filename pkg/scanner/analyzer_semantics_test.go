@@ -225,19 +225,52 @@ func TestScanIngressesPropagatesServiceListErrors(t *testing.T) {
 	}
 }
 
-func TestScanIngressesPropagatesSecretListErrors(t *testing.T) {
-	client := fake.NewSimpleClientset(&networkingv1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
-		Spec:       networkingv1.IngressSpec{TLS: []networkingv1.IngressTLS{{SecretName: "web-tls"}}},
-	})
-	client.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), "", errors.New("secret access denied"))
+func TestScanIngressesSkipsForbiddenSecretsAndPropagatesOtherSecretErrors(t *testing.T) {
+	t.Run("forbidden secrets skips TLS check without analyzer error", func(t *testing.T) {
+		client := fake.NewSimpleClientset(&networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+			Spec: networkingv1.IngressSpec{
+				TLS: []networkingv1.IngressTLS{{SecretName: "web-tls"}},
+				Rules: []networkingv1.IngressRule{{IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
+					Paths: []networkingv1.HTTPIngressPath{{
+						Path:    "/",
+						Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{Name: "missing-svc", Port: networkingv1.ServiceBackendPort{Number: 80}}},
+					}},
+				}}}},
+			},
+		})
+		client.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), "", errors.New("secret access denied"))
+		})
+
+		issues, err := NewClusterScanner(client).scanIngresses(context.Background(), "default")
+		if err != nil {
+			t.Fatalf("scanIngresses() error = %v, want nil when secrets are forbidden", err)
+		}
+		for _, issue := range issues {
+			if issue.Category == CategoryIngressTLSSecretMissing {
+				t.Fatalf("unexpected TLS secret missing finding when secrets list is forbidden: %#v", issue)
+			}
+		}
+		if !hasIssue(issues, "web", CategoryIngressBackendNotFound) {
+			t.Fatalf("expected backend not found issue even when secrets are forbidden, got %#v", issues)
+		}
 	})
 
-	_, err := NewClusterScanner(client).scanIngresses(context.Background(), "default")
-	if err == nil || !apierrors.IsForbidden(err) {
-		t.Fatalf("scanIngresses() error = %v, want Forbidden", err)
-	}
+	t.Run("non-forbidden secret list errors propagate", func(t *testing.T) {
+		client := fake.NewSimpleClientset(&networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+			Spec:       networkingv1.IngressSpec{TLS: []networkingv1.IngressTLS{{SecretName: "web-tls"}}},
+		})
+		client.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("secret store unavailable"))
+		})
+
+		_, err := NewClusterScanner(client).scanIngresses(context.Background(), "default")
+		if err == nil || !apierrors.IsInternalError(err) {
+			t.Fatalf("scanIngresses() error = %v, want InternalError", err)
+		}
+	})
 }
 
 func TestScanIngressesDoesNotApplyIngressNameSelectorToDependencies(t *testing.T) {

@@ -676,10 +676,64 @@ func ResolveConfig(options ResolveOptions) (*Config, UserConfig, error) {
 	stringValue(&cfg.OpenAIProxyURL, "openai-proxy-url", settings.OpenAIProxyURL, flags, environment, "OPENAI_PROXY_URL")
 	cfg.OpenAIHeaders = transientHeaderValues(flags, environment)
 	stringValue(&cfg.HarnessCommand, "harness-command", settings.HarnessCommand, flags, environment, "HARNESS_COMMAND")
+	if err := boolValue(&cfg.AgentSolverEnabled, "agent-solver-enabled", false, flags, environment, "SRE_AGENT_SOLVER_ENABLED"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	stringValue(&cfg.AgentSolverHarness, "agent-solver-harness", DefaultAgentSolverHarness, flags, environment, "SRE_AGENT_SOLVER_HARNESS")
+	stringValue(&cfg.AgentSolverMode, "agent-solver-mode", DefaultAgentSolverMode, flags, environment, "SRE_AGENT_SOLVER_MODE")
+	stringValue(&cfg.AgentSolverRuntimeClass, "agent-solver-runtime-class", DefaultAgentSolverRuntimeClass, flags, environment, "SRE_AGENT_SOLVER_RUNTIME_CLASS")
+	stringValue(&cfg.AgentSolverImage, "agent-solver-image", DefaultAgentSolverImage, flags, environment, "SRE_AGENT_SOLVER_IMAGE")
+	stringValue(&cfg.AgentSolverNamespace, "agent-solver-namespace", DefaultAgentSolverNamespace, flags, environment, "SRE_AGENT_SOLVER_NAMESPACE")
+	stringValue(&cfg.AgentSolverPlanSA, "agent-solver-plan-sa", DefaultAgentSolverPlanSA, flags, environment, "SRE_AGENT_SOLVER_PLAN_SA")
+	stringValue(&cfg.AgentSolverApplySA, "agent-solver-apply-sa", DefaultAgentSolverApplySA, flags, environment, "SRE_AGENT_SOLVER_APPLY_SA")
+	stringValue(&cfg.AgentSolverOpenAISecret, "agent-solver-openai-secret", DefaultAgentSolverOpenAISecret, flags, environment, "SRE_AGENT_SOLVER_OPENAI_SECRET")
+	stringValue(&cfg.AgentSolverGitOpsRepo, "agent-solver-gitops-repo", "", flags, environment, "SRE_AGENT_SOLVER_GITOPS_REPO")
+	stringValue(&cfg.AgentSolverGitOpsSecret, "agent-solver-gitops-secret", "", flags, environment, "SRE_AGENT_SOLVER_GITOPS_SECRET")
+	if err := durationValue(&cfg.AgentSolverTimeout, "agent-solver-timeout", DefaultAgentSolverTimeout.String(), flags, environment, "SRE_AGENT_SOLVER_TIMEOUT"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	stringValue(&cfg.AgentSolverCodexBin, "agent-solver-codex-bin", DefaultAgentSolverCodexBin, flags, environment, "SRE_AGENT_SOLVER_CODEX_BIN")
+	stringValue(&cfg.AgentSolverAgyBin, "agent-solver-agy-bin", DefaultAgentSolverAgyBin, flags, environment, "SRE_AGENT_SOLVER_AGY_BIN")
+	if err := boolValue(&cfg.AgentSolverAutoInvestigate, "agent-solver-auto-investigate", true, flags, environment, "SRE_AGENT_SOLVER_AUTO_INVESTIGATE"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	if err := intValue(&cfg.AgentSolverAutoMinOccurrences, "agent-solver-auto-min-occurrences", DefaultAgentSolverAutoMinOccurrences, flags, environment, "SRE_AGENT_SOLVER_AUTO_MIN_OCCURRENCES"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	if err := durationValue(&cfg.AgentSolverAutoMinAge, "agent-solver-auto-min-age", DefaultAgentSolverAutoMinAge.String(), flags, environment, "SRE_AGENT_SOLVER_AUTO_MIN_AGE"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	if err := intValue(&cfg.AgentSolverAutoMaxConcurrent, "agent-solver-auto-max-concurrent", DefaultAgentSolverAutoMaxConcurrent, flags, environment, "SRE_AGENT_SOLVER_AUTO_MAX_CONCURRENT"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	if err := durationValue(&cfg.AgentSolverAutoCooldown, "agent-solver-auto-cooldown", DefaultAgentSolverAutoCooldown.String(), flags, environment, "SRE_AGENT_SOLVER_AUTO_COOLDOWN"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	stringValue(&cfg.AgentSolverRuntimeFallback, "agent-solver-runtime-fallback", DefaultAgentSolverRuntimeFallback, flags, environment, "SRE_AGENT_SOLVER_RUNTIME_FALLBACK")
+	if err := boolValue(&cfg.AgentSolverProxyEnabled, "agent-solver-proxy-enabled", true, flags, environment, "SRE_AGENT_SOLVER_PROXY_ENABLED"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	stringValue(&cfg.AgentSolverProxyImage, "agent-solver-proxy-image", "", flags, environment, "SRE_AGENT_SOLVER_PROXY_IMAGE")
+	stringValue(&cfg.AgentSolverEgressProxyURL, "agent-solver-egress-proxy-url", "", flags, environment, "SRE_AGENT_SOLVER_EGRESS_PROXY_URL")
+	cfg.AgentSolverAllowedEgressHosts = listValue(nil, flags, environment, "agent-solver-allowed-egress-hosts", "SRE_AGENT_SOLVER_ALLOWED_EGRESS_HOSTS")
+	stringValue(&cfg.AgentSolverGitOpsBaseBranch, "agent-solver-gitops-base-branch", DefaultAgentSolverGitOpsBaseBranch, flags, environment, "SRE_AGENT_SOLVER_GITOPS_BASE_BRANCH")
+	stringValue(&cfg.AgentSolverGitOpsBranchPrefix, "agent-solver-gitops-branch-prefix", DefaultAgentSolverGitOpsBranchPrefix, flags, environment, "SRE_AGENT_SOLVER_GITOPS_BRANCH_PREFIX")
+	stringValue(&cfg.AgentSolverGitOpsToken, "agent-solver-gitops-token", "", flags, environment, "SRE_AGENT_SOLVER_GITOPS_TOKEN")
+	if err := durationValue(&cfg.AgentSolverVerifyTimeout, "agent-solver-verify-timeout", DefaultAgentSolverVerifyTimeout.String(), flags, environment, "SRE_AGENT_SOLVER_VERIFY_TIMEOUT"); err != nil {
+		return nil, UserConfig{}, err
+	}
 	stringValue(&cfg.PublicURL, "public-url", settings.PublicURL, flags, environment, "PUBLIC_URL")
 	stringValue(&cfg.APIToken, "api-token", "", flags, environment, "SRE_API_TOKEN", "API_TOKEN")
 	stringValue(&cfg.OpenAIAPIKey, "openai-api-key", "", flags, environment, "OPENAI_API_KEY")
 	stringValue(&cfg.WebhookURL, "webhook-url", "", flags, environment, "WEBHOOK_URL")
+	stringValue(&cfg.BarkURL, "bark-url", "", flags, environment, "SRE_BARK_URL", "BARK_URL")
+	cfg.BarkDeviceKeys = listValues(nil, flags, environment, "bark-device-keys", "SRE_BARK_DEVICE_KEYS", "BARK_DEVICE_KEYS")
+	stringValue(&cfg.BarkGroup, "bark-group", DefaultBarkGroup, flags, environment, "SRE_BARK_GROUP")
+	stringValue(&cfg.BarkSound, "bark-sound", DefaultBarkSound, flags, environment, "SRE_BARK_SOUND")
+	stringValue(&cfg.BarkEncryptionKey, "bark-encryption-key", "", flags, environment, "SRE_BARK_ENCRYPTION_KEY")
+	stringValue(&cfg.BarkEncryptionIV, "bark-encryption-iv", "", flags, environment, "SRE_BARK_ENCRYPTION_IV")
+	cfg.BarkAllowedHTTPSHosts = listValue(splitCSV(DefaultBarkAllowedHTTPSHosts), flags, environment, "bark-allowed-https-hosts", "SRE_BARK_ALLOWED_HTTPS_HOSTS")
+	cfg.BarkAllowedInternalHosts = listValue(splitCSV(DefaultBarkAllowedInternalHosts), flags, environment, "bark-allowed-internal-hosts", "SRE_BARK_ALLOWED_INTERNAL_HOSTS")
 	stringValue(&cfg.AlertmanagerURL, "alertmanager-url", "", flags, environment, "SRE_ALERTMANAGER_URL")
 	stringValue(&cfg.AlertmanagerMinSeverity, "alertmanager-min-severity", "HIGH", flags, environment, "SRE_ALERTMANAGER_MIN_SEVERITY")
 	if err := boolValue(&cfg.AlertmanagerIncludePosture, "alertmanager-include-posture", false, flags, environment, "SRE_ALERTMANAGER_INCLUDE_POSTURE"); err != nil {
@@ -800,6 +854,39 @@ func ResolveConfig(options ResolveOptions) (*Config, UserConfig, error) {
 		cfg.CacheMaxValueBytes = DefaultCacheMaxValueBytes
 	}
 	cfg.PlaybookLearningMode = normalizePlaybookLearningMode(cfg.PlaybookLearningMode)
+	if cfg.AgentSolverTimeout <= 0 {
+		cfg.AgentSolverTimeout = DefaultAgentSolverTimeout
+	}
+	if cfg.AgentSolverAutoMinOccurrences <= 0 {
+		cfg.AgentSolverAutoMinOccurrences = DefaultAgentSolverAutoMinOccurrences
+	}
+	if cfg.AgentSolverAutoMinAge < 0 {
+		cfg.AgentSolverAutoMinAge = DefaultAgentSolverAutoMinAge
+	}
+	if cfg.AgentSolverAutoMaxConcurrent <= 0 {
+		cfg.AgentSolverAutoMaxConcurrent = DefaultAgentSolverAutoMaxConcurrent
+	}
+	if cfg.AgentSolverAutoCooldown < 0 {
+		cfg.AgentSolverAutoCooldown = DefaultAgentSolverAutoCooldown
+	}
+	if strings.TrimSpace(cfg.AgentSolverRuntimeFallback) == "" {
+		cfg.AgentSolverRuntimeFallback = DefaultAgentSolverRuntimeFallback
+	}
+	if strings.TrimSpace(cfg.AgentSolverGitOpsBaseBranch) == "" {
+		cfg.AgentSolverGitOpsBaseBranch = DefaultAgentSolverGitOpsBaseBranch
+	}
+	if strings.TrimSpace(cfg.AgentSolverGitOpsBranchPrefix) == "" {
+		cfg.AgentSolverGitOpsBranchPrefix = DefaultAgentSolverGitOpsBranchPrefix
+	}
+	if cfg.AgentSolverVerifyTimeout <= 0 {
+		cfg.AgentSolverVerifyTimeout = DefaultAgentSolverVerifyTimeout
+	}
+	if strings.TrimSpace(cfg.BarkGroup) == "" {
+		cfg.BarkGroup = DefaultBarkGroup
+	}
+	if strings.TrimSpace(cfg.BarkSound) == "" {
+		cfg.BarkSound = DefaultBarkSound
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, UserConfig{}, err
 	}
@@ -832,10 +919,14 @@ func stringValue(destination *string, flagKey, fileValue string, flags, environm
 }
 
 func listValue(fileValue []string, flags, environment map[string]string, flagKey, environmentKey string) []string {
+	return listValues(fileValue, flags, environment, flagKey, environmentKey)
+}
+
+func listValues(fileValue []string, flags, environment map[string]string, flagKey string, environmentKeys ...string) []string {
 	if value, ok := firstMapValue(flags, flagKey); ok {
 		return splitCSV(value)
 	}
-	if value, ok := firstMapValue(environment, environmentKey); ok {
+	if value, ok := firstMapValue(environment, environmentKeys...); ok {
 		return splitCSV(value)
 	}
 	return append([]string(nil), fileValue...)

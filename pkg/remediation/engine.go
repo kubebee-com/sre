@@ -43,12 +43,25 @@ type Proposal struct {
 	Name                  string             `json:"name"`
 	Category              string             `json:"category,omitempty"`
 	Group                 string             `json:"group,omitempty"`
+	ControllerKey         string             `json:"controller_key,omitempty"`
+	Signature             string             `json:"signature,omitempty"`
 	TargetUID             string             `json:"target_uid,omitempty"`
 	TargetResourceVersion string             `json:"target_resource_version,omitempty"`
 	Revision              uint64             `json:"revision"`
+	SolutionRevision      int                `json:"solution_revision,omitempty"`
+	InvestigationComplete bool               `json:"investigation_complete,omitempty"`
 	ExpiresAt             *time.Time         `json:"expires_at,omitempty"`
 	Diagnosis             *triage.Diagnosis  `json:"diagnosis"`
 	Status                ProposalStatus     `json:"status"`
+	UserGuidance          string             `json:"user_guidance,omitempty"`
+	SuggestedBy           string             `json:"suggested_by,omitempty"`
+	SuggestedAt           *time.Time         `json:"suggested_at,omitempty"`
+	Revisions             []ProposalRevision `json:"revisions,omitempty"`
+	SuppressionRuleID     string             `json:"suppression_rule_id,omitempty"`
+	IgnoredBy             string             `json:"ignored_by,omitempty"`
+	IgnoredAt             *time.Time         `json:"ignored_at,omitempty"`
+	IgnoreReason          string             `json:"ignore_reason,omitempty"`
+	IgnoreExpiresAt       *time.Time         `json:"ignore_expires_at,omitempty"`
 	ApprovedBy            string             `json:"approved_by,omitempty"`
 	ApprovedAt            *time.Time         `json:"approved_at,omitempty"`
 	RejectedBy            string             `json:"rejected_by,omitempty"`
@@ -126,6 +139,8 @@ type Engine struct {
 	queue                  chan string
 	workers                sync.WaitGroup
 	createMu               sync.Mutex
+	fallbackSuppressionsMu sync.RWMutex
+	fallbackSuppressions   map[string]*SuppressionRule
 	closeOnce              sync.Once
 	closed                 chan struct{}
 	executionTimeout       time.Duration
@@ -286,6 +301,9 @@ func (e *Engine) CreateProposalForActor(issue *scanner.Issue, diag *triage.Diagn
 
 	e.createMu.Lock()
 	defer e.createMu.Unlock()
+	if _, suppressed := e.MatchingSuppression(issue); suppressed {
+		return nil, ErrProposalSuppressed
+	}
 	proposals, err := e.store.List()
 	if err != nil {
 		return nil, fmt.Errorf("list proposals: %w", err)
@@ -294,9 +312,14 @@ func (e *Engine) CreateProposalForActor(issue *scanner.Issue, diag *triage.Diagn
 	if group == "" {
 		group = string(scanner.ResolveFindingGroup(issue.Category))
 	}
+	ctrlKey := scanner.ControllerKey(issue)
+	sig := scanner.IssueSignature(issue)
 	now := time.Now().UTC()
 	for _, existing := range proposals {
-		if existing.IssueID == issue.ID && isActiveProposalStatus(existing.Status) {
+		if !isActiveProposalStatus(existing.Status) {
+			continue
+		}
+		if activeProposalMatchesIssue(existing, issue, ctrlKey, sig) {
 			return existing, nil
 		}
 	}
@@ -312,9 +335,13 @@ func (e *Engine) CreateProposalForActor(issue *scanner.Issue, diag *triage.Diagn
 		Name:                  issue.Name,
 		Category:              string(issue.Category),
 		Group:                 group,
+		ControllerKey:         ctrlKey,
+		Signature:             sig,
 		TargetUID:             issue.TargetUID,
 		TargetResourceVersion: issue.TargetResourceVersion,
 		Revision:              1,
+		SolutionRevision:      1,
+		InvestigationComplete: isDiagnosisInvestigated(diag),
 		Diagnosis:             cloneDiagnosis(diag),
 		Status:                StatusPending,
 	}
@@ -436,8 +463,8 @@ func (e *Engine) Reject(id, rejectedBy string, reasons ...string) (*Proposal, er
 	if err != nil {
 		return nil, err
 	}
-	if proposalExpired(proposal, time.Now().UTC()) {
-		expired, transitionErr := e.transition(id, StatusPending, StatusExpired, func(updated *Proposal) error {
+	if proposalExpired(proposal, time.Now().UTC()) && (proposal.Status == StatusPending || proposal.Status == StatusSuggested) {
+		expired, transitionErr := e.transition(id, proposal.Status, StatusExpired, func(updated *Proposal) error {
 			updated.ExecutionError = safeExecutionError(ErrProposalExpired)
 			return nil
 		}, AuditEvent{Type: AuditEventExpire, Actor: rejectedBy, Message: safeExecutionError(ErrProposalExpired)})
@@ -447,7 +474,7 @@ func (e *Engine) Reject(id, rejectedBy string, reasons ...string) (*Proposal, er
 		return expired, ErrProposalExpired
 	}
 	now := time.Now().UTC()
-	return e.transition(id, StatusPending, StatusRejected, func(updated *Proposal) error {
+	return e.transition(id, proposal.Status, StatusRejected, func(updated *Proposal) error {
 		updated.RejectedBy = rejectedBy
 		updated.RejectedAt = &now
 		if len(reasons) > 0 {
@@ -455,6 +482,260 @@ func (e *Engine) Reject(id, rejectedBy string, reasons ...string) (*Proposal, er
 		}
 		return nil
 	}, AuditEvent{Type: AuditEventReject, Actor: rejectedBy, Reason: firstReason(reasons)})
+}
+
+// SuggestAction captures operator guidance and marks the proposal as actively
+// awaiting AI re-investigation without allowing duplicate scan proposals.
+func (e *Engine) SuggestAction(id, actor, guidance string) (*Proposal, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return nil, ErrActorRequired
+	}
+	guidance = strings.TrimSpace(guidance)
+	if guidance == "" {
+		return nil, ErrInvalidGuidance
+	}
+	proposal, err := e.store.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	if proposal.Status == StatusPending && proposalExpired(proposal, now) {
+		expired, transitionErr := e.transition(id, StatusPending, StatusExpired, func(updated *Proposal) error {
+			updated.ExecutionError = safeExecutionError(ErrProposalExpired)
+			return nil
+		}, AuditEvent{Type: AuditEventExpire, Actor: actor, Message: safeExecutionError(ErrProposalExpired)})
+		if transitionErr != nil {
+			return nil, ErrProposalExpired
+		}
+		return expired, ErrProposalExpired
+	}
+	if proposal.Status != StatusPending && proposal.Status != StatusRejected {
+		return nil, fmt.Errorf("%w: %s to %s", ErrInvalidTransition, proposal.Status, StatusSuggested)
+	}
+	return e.transition(id, proposal.Status, StatusSuggested, func(updated *Proposal) error {
+		updated.UserGuidance = guidance
+		updated.SuggestedBy = actor
+		updated.SuggestedAt = &now
+		updated.InvestigationComplete = false
+		return nil
+	}, AuditEvent{Type: AuditEventSuggest, Actor: actor, Reason: guidance})
+}
+
+// ReviseProposal snapshots the current diagnosis, installs the revised AI
+// diagnosis, bumps SolutionRevision, and moves the proposal back to PENDING_APPROVAL.
+func (e *Engine) ReviseProposal(id, actor string, diag *triage.Diagnosis, investigationComplete bool) (*Proposal, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return nil, ErrActorRequired
+	}
+	proposal, err := e.store.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if triage.ValidateDiagnosis(diag, proposal.IssueID) != nil {
+		return nil, errors.New("invalid proposal diagnosis")
+	}
+	if proposalTargetsRequired(diag.ActionType) && (strings.TrimSpace(proposal.TargetUID) == "" || strings.TrimSpace(proposal.TargetResourceVersion) == "") {
+		return nil, ErrMissingPrecondition
+	}
+	if proposal.Status != StatusSuggested && proposal.Status != StatusRejected && proposal.Status != StatusPending {
+		return nil, fmt.Errorf("%w: %s to %s", ErrInvalidTransition, proposal.Status, StatusPending)
+	}
+	now := time.Now().UTC()
+	return e.transition(id, proposal.Status, StatusPending, func(updated *Proposal) error {
+		currentRev := updated.SolutionRevision
+		if currentRev <= 0 {
+			currentRev = 1
+		}
+		updated.Revisions = append(updated.Revisions, ProposalRevision{
+			SolutionRevision: currentRev,
+			Diagnosis:        cloneDiagnosis(updated.Diagnosis),
+			UserGuidance:     updated.UserGuidance,
+			SuggestedBy:      updated.SuggestedBy,
+			RejectedBy:       updated.RejectedBy,
+			RejectionReason:  updated.RejectionReason,
+			RecordedAt:       now,
+		})
+		updated.Diagnosis = cloneDiagnosis(diag)
+		updated.SolutionRevision = currentRev + 1
+		updated.InvestigationComplete = investigationComplete
+		updated.RejectedBy = ""
+		updated.RejectedAt = nil
+		updated.RejectionReason = ""
+		updated.ExecutionResult = ""
+		updated.ExecutionError = ""
+		updated.VerificationStatus = ""
+		updated.VerificationError = ""
+		expiresAt := now.Add(e.proposalTTL)
+		updated.ExpiresAt = &expiresAt
+		return nil
+	}, AuditEvent{Type: AuditEventRevise, Actor: actor, Message: fmt.Sprintf("revised solution to revision %d", max(1, proposal.SolutionRevision)+1)})
+}
+
+// Ignore marks the proposal IGNORED and records a persistent suppression rule
+// keyed on controller/signature with an optional TTL (ttl <= 0 is permanent).
+func (e *Engine) Ignore(id, actor, reason string, ttl time.Duration) (*Proposal, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return nil, ErrActorRequired
+	}
+	proposal, err := e.store.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	reason = strings.TrimSpace(reason)
+	now := time.Now().UTC()
+	ruleID := newSuppressionID()
+	var expPtr *time.Time
+	if ttl > 0 {
+		exp := now.Add(ttl)
+		expPtr = &exp
+	}
+	ctrlKey := strings.TrimSpace(proposal.ControllerKey)
+	if ctrlKey == "" {
+		ctrlKey = scanner.ControllerKey(&scanner.Issue{
+			ID:        proposal.IssueID,
+			Namespace: proposal.Namespace,
+			Kind:      proposal.Kind,
+			Name:      proposal.Name,
+		})
+	}
+	sig := strings.TrimSpace(proposal.Signature)
+	rule := &SuppressionRule{
+		ID:               ruleID,
+		ControllerKey:    ctrlKey,
+		Signature:        sig,
+		IssueID:          proposal.IssueID,
+		Namespace:        proposal.Namespace,
+		Kind:             proposal.Kind,
+		Name:             proposal.Name,
+		Category:         scanner.IssueCategory(proposal.Category),
+		Reason:           reason,
+		CreatedBy:        actor,
+		CreatedAt:        now,
+		ExpiresAt:        expPtr,
+		SourceProposalID: proposal.ID,
+	}
+	ignored, err := e.transition(id, proposal.Status, StatusIgnored, func(updated *Proposal) error {
+		updated.SuppressionRuleID = ruleID
+		updated.IgnoredBy = actor
+		updated.IgnoredAt = &now
+		updated.IgnoreReason = reason
+		updated.IgnoreExpiresAt = expPtr
+		return nil
+	}, AuditEvent{Type: AuditEventIgnore, Actor: actor, Reason: reason})
+	if err != nil {
+		return nil, err
+	}
+	if err := e.upsertSuppression(rule); err != nil {
+		return ignored, err
+	}
+	return ignored, nil
+}
+
+// AddSuppression creates or updates a persistent suppression rule directly.
+func (e *Engine) AddSuppression(rule SuppressionRule) (*SuppressionRule, error) {
+	rule.CreatedBy = strings.TrimSpace(rule.CreatedBy)
+	if rule.CreatedBy == "" {
+		return nil, ErrActorRequired
+	}
+	if strings.TrimSpace(rule.ID) == "" {
+		rule.ID = newSuppressionID()
+	}
+	if rule.CreatedAt.IsZero() {
+		rule.CreatedAt = time.Now().UTC()
+	}
+	copy := cloneSuppressionRule(&rule)
+	if err := e.upsertSuppression(copy); err != nil {
+		return nil, err
+	}
+	return sanitizeSuppressionForStore(copy), nil
+}
+
+// ListSuppressions returns all active (non-expired) suppression rules.
+func (e *Engine) ListSuppressions() ([]*SuppressionRule, error) {
+	rules, err := e.rawSuppressions()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	active := make([]*SuppressionRule, 0, len(rules))
+	for _, rule := range rules {
+		if rule == nil || suppressionExpired(rule, now) {
+			continue
+		}
+		active = append(active, cloneSuppressionRule(rule))
+	}
+	return active, nil
+}
+
+// DeleteSuppression removes a suppression rule by ID and records an audit entry.
+func (e *Engine) DeleteSuppression(id, actor string) error {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return ErrActorRequired
+	}
+	if store, ok := e.store.(SuppressionStore); ok {
+		return store.DeleteSuppression(id, actor)
+	}
+	e.fallbackSuppressionsMu.Lock()
+	defer e.fallbackSuppressionsMu.Unlock()
+	if e.fallbackSuppressions == nil || e.fallbackSuppressions[id] == nil {
+		return ErrSuppressionNotFound
+	}
+	delete(e.fallbackSuppressions, id)
+	return nil
+}
+
+// MatchingSuppression returns the first active suppression rule matching issue.
+func (e *Engine) MatchingSuppression(issue *scanner.Issue) (*SuppressionRule, bool) {
+	if issue == nil {
+		return nil, false
+	}
+	rules, err := e.rawSuppressions()
+	if err != nil {
+		return nil, false
+	}
+	now := time.Now().UTC()
+	for _, rule := range rules {
+		if suppressionMatchesIssue(rule, issue, now) {
+			return cloneSuppressionRule(rule), true
+		}
+	}
+	return nil, false
+}
+
+// IsIssueSuppressed reports whether issue is currently suppressed by any active ignore rule.
+func (e *Engine) IsIssueSuppressed(issue *scanner.Issue) bool {
+	_, ok := e.MatchingSuppression(issue)
+	return ok
+}
+
+func (e *Engine) upsertSuppression(rule *SuppressionRule) error {
+	if store, ok := e.store.(SuppressionStore); ok {
+		return store.UpsertSuppression(rule)
+	}
+	e.fallbackSuppressionsMu.Lock()
+	defer e.fallbackSuppressionsMu.Unlock()
+	if e.fallbackSuppressions == nil {
+		e.fallbackSuppressions = make(map[string]*SuppressionRule)
+	}
+	e.fallbackSuppressions[rule.ID] = sanitizeSuppressionForStore(rule)
+	return nil
+}
+
+func (e *Engine) rawSuppressions() ([]*SuppressionRule, error) {
+	if store, ok := e.store.(SuppressionStore); ok {
+		return store.ListSuppressions()
+	}
+	e.fallbackSuppressionsMu.RLock()
+	defer e.fallbackSuppressionsMu.RUnlock()
+	list := make([]*SuppressionRule, 0, len(e.fallbackSuppressions))
+	for _, rule := range e.fallbackSuppressions {
+		list = append(list, cloneSuppressionRule(rule))
+	}
+	return list, nil
 }
 
 func (e *Engine) enqueue(id string, ctx context.Context) error {
@@ -562,8 +843,11 @@ func proposalSupportsLearningOutcome(proposal *Proposal) bool {
 	switch proposal.Diagnosis.ActionType {
 	case triage.ActionRestartPod, triage.ActionDeleteFailedPod, triage.ActionCleanupPods,
 		triage.ActionRolloutRestart, triage.ActionCordonNode, triage.ActionScaleWorkload,
-		triage.ActionBumpVersion, triage.ActionUpgradeApp:
+		triage.ActionBumpVersion, triage.ActionUpgradeApp, triage.ActionAgentRemediation:
 		return true
+	case triage.ActionGitOpsPR:
+		return strings.TrimSpace(proposal.Diagnosis.AgentHarness) != "" ||
+			strings.TrimSpace(proposal.Diagnosis.GitOpsPatch) != ""
 	default:
 		return false
 	}
@@ -612,8 +896,77 @@ func (e *Engine) Close() error {
 	return e.closeErr
 }
 
+func activeProposalMatchesIssue(existing *Proposal, issue *scanner.Issue, ctrlKey, sig string) bool {
+	if existing == nil || issue == nil {
+		return false
+	}
+	if existing.IssueID == issue.ID {
+		return true
+	}
+	if sig != "" && existing.Signature != "" && existing.Signature == sig {
+		return true
+	}
+	if ctrlKey != "" && existing.ControllerKey == ctrlKey {
+		if existing.Category == string(issue.Category) && (existing.Signature == "" || sig == "") {
+			return true
+		}
+		if (existing.Category == string(scanner.CategoryDeploymentMismatch) && issue.Category == scanner.CategoryReplicaSetStuck) ||
+			(existing.Category == string(scanner.CategoryReplicaSetStuck) && issue.Category == scanner.CategoryDeploymentMismatch) {
+			return true
+		}
+		if issue.Category == scanner.CategoryWarningEvent {
+			return true
+		}
+	}
+	return false
+}
+
 func isActiveProposalStatus(status ProposalStatus) bool {
-	return status == StatusPending || status == StatusApproved || status == StatusExecuting
+	return status == StatusPending || status == StatusApproved || status == StatusExecuting || status == StatusSuggested
+}
+
+func isDiagnosisInvestigated(diag *triage.Diagnosis) bool {
+	if diag == nil {
+		return false
+	}
+	if strings.TrimSpace(diag.AgentHarness) != "" || strings.TrimSpace(diag.GitOpsPatch) != "" {
+		return true
+	}
+	provider := strings.TrimSpace(diag.ProviderName)
+	return provider != "" && provider != triage.RuleBasedProviderName && provider != triage.NoOpProviderName
+}
+
+func suppressionExpired(rule *SuppressionRule, now time.Time) bool {
+	return rule != nil && rule.ExpiresAt != nil && !rule.ExpiresAt.IsZero() && !now.Before(rule.ExpiresAt.UTC())
+}
+
+func suppressionMatchesIssue(rule *SuppressionRule, issue *scanner.Issue, now time.Time) bool {
+	if rule == nil || issue == nil || suppressionExpired(rule, now) {
+		return false
+	}
+	sig := scanner.IssueSignature(issue)
+	if rule.Signature != "" && sig != "" && rule.Signature == sig {
+		return true
+	}
+	ctrlKey := scanner.ControllerKey(issue)
+	if rule.ControllerKey != "" && ctrlKey != "" && rule.ControllerKey == ctrlKey {
+		if rule.Category == "" || rule.Category == issue.Category {
+			return true
+		}
+	}
+	if rule.IssueID != "" && issue.ID != "" && rule.IssueID == issue.ID {
+		return true
+	}
+	return false
+}
+
+func newSuppressionID() string {
+	sequence := proposalIDSequence.Add(1)
+	var random [8]byte
+	if _, err := rand.Read(random[:]); err == nil {
+		return fmt.Sprintf("sup-%d-%d-%s", time.Now().UnixNano(), sequence, hex.EncodeToString(random[:]))
+	}
+	return fmt.Sprintf("sup-%d-%d", time.Now().UnixNano(), sequence)
 }
 
 func proposalTargetsRequired(action triage.ActionType) bool {

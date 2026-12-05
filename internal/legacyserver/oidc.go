@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,7 @@ type loginChallenge struct {
 	verifier    string
 	nonce       string
 	redirectURL string
+	returnTo    string
 	expires     time.Time
 }
 
@@ -167,11 +169,17 @@ func (a *oidcAuthenticator) handleLogin(w http.ResponseWriter, r *http.Request) 
 	nonce := identity.NewID()
 	codeVerifier := oauth2.GenerateVerifier()
 	redirectURL := a.callbackURL(r)
+	nextTarget := strings.TrimSpace(r.URL.Query().Get("next"))
+	if nextTarget == "" {
+		nextTarget = strings.TrimSpace(r.URL.Query().Get("redirect"))
+	}
+	returnTo := sanitizeOIDCReturnTo(nextTarget)
 
 	a.challenges[state] = loginChallenge{
 		verifier:    codeVerifier,
 		nonce:       nonce,
 		redirectURL: redirectURL,
+		returnTo:    returnTo,
 		expires:     time.Now().Add(10 * time.Minute),
 	}
 	oauthCfg := *a.oauthCfg
@@ -306,7 +314,22 @@ func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Reques
 		MaxAge:   maxAge,
 	})
 
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, sanitizeOIDCReturnTo(challenge.returnTo), http.StatusSeeOther)
+}
+
+func sanitizeOIDCReturnTo(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 512 || strings.ContainsAny(raw, "\r\n\x00\\") {
+		return "/"
+	}
+	if !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") {
+		return "/"
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed == nil || parsed.Scheme != "" || parsed.Host != "" || parsed.Opaque != "" || parsed.User != nil {
+		return "/"
+	}
+	return raw
 }
 
 func (a *oidcAuthenticator) handleLogout(w http.ResponseWriter, r *http.Request) {

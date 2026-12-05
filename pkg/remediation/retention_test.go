@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/kubebee-com/sre/pkg/scanner"
+	"github.com/kubebee-com/sre/pkg/triage"
 )
 
 func TestRetentionCanceledWorkerDoesNotPrune(t *testing.T) {
@@ -209,5 +212,126 @@ func TestFileProposalStoreCleansOrphanedTempFilesOnStartup(t *testing.T) {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Fatalf("expected non-orphan path %s to be preserved, lstat err=%v", kept, err)
 		}
+	}
+}
+
+func TestFileProposalStoreList10kInactiveProposalsFastPath(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileProposalStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileProposalStore() error = %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC()
+	proposals := make([]*Proposal, 0, 10000)
+	for i := 0; i < 10000; i++ {
+		proposals = append(proposals, &Proposal{
+			ID:        fmt.Sprintf("prop-%05d", i),
+			IssueID:   fmt.Sprintf("issue-%05d", i),
+			CreatedBy: "scanner",
+			CreatedAt: now.Add(-2 * time.Hour),
+			UpdatedAt: now.Add(-time.Hour),
+			Namespace: "default",
+			Kind:      "Pod",
+			Name:      fmt.Sprintf("worker-%05d", i),
+			Revision:  1,
+			Status:    StatusCompleted,
+			Diagnosis: &triage.Diagnosis{
+				IssueID:         fmt.Sprintf("issue-%05d", i),
+				Summary:         "Container crashed",
+				RootCause:       "Exit 1",
+				Severity:        scanner.SeverityHigh,
+				RemediationPlan: "Restart pod",
+				ActionType:      triage.ActionManual,
+				ProposedCommand: "kubectl get pods -n default",
+				ConfidenceScore: 0.9,
+				ProviderName:    "test-ai",
+			},
+		})
+	}
+	store.mu.Lock()
+	store.state.Proposals = proposals
+	store.mu.Unlock()
+
+	start := time.Now()
+	listed, err := store.List()
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(listed) != 10000 {
+		t.Fatalf("List() len = %d, want 10000", len(listed))
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("FileProposalStore.List() over 10k entries took %s, want < 500ms", elapsed)
+	}
+
+	pruneStart := time.Now()
+	removed, err := store.PruneRetention(now)
+	pruneElapsed := time.Since(pruneStart)
+	if err != nil {
+		t.Fatalf("PruneRetention() error = %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("PruneRetention() removed = %d, want 0 within 10k/128MiB budget", removed)
+	}
+	if pruneElapsed > 500*time.Millisecond {
+		t.Fatalf("FileProposalStore.PruneRetention() over 10k entries took %s, want < 500ms", pruneElapsed)
+	}
+}
+
+func TestRetentionPrunesExpiredSuppressionsAndIgnoredProposals(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	expiredAt := now.Add(-time.Minute)
+	futureAt := now.Add(time.Hour)
+	state := proposalState{
+		Schema:  proposalStoreSchema,
+		Version: proposalStoreVersion,
+		Proposals: []*Proposal{
+			{
+				ID:        "old-ignored",
+				IssueID:   "i1",
+				CreatedBy: "scanner",
+				CreatedAt: now.Add(-8 * 24 * time.Hour),
+				UpdatedAt: now.Add(-8 * 24 * time.Hour),
+				Namespace: "default",
+				Kind:      "Pod",
+				Name:      "old-pod",
+				Revision:  1,
+				Status:    StatusIgnored,
+			},
+			{
+				ID:        "recent-ignored",
+				IssueID:   "i2",
+				CreatedBy: "scanner",
+				CreatedAt: now.Add(-time.Hour),
+				UpdatedAt: now.Add(-time.Hour),
+				Namespace: "default",
+				Kind:      "Pod",
+				Name:      "recent-pod",
+				Revision:  1,
+				Status:    StatusIgnored,
+			},
+		},
+		Suppressions: []*SuppressionRule{
+			{ID: "sup-expired", ControllerKey: "default/Deployment/a", CreatedBy: "op", CreatedAt: now.Add(-2 * time.Hour), ExpiresAt: &expiredAt},
+			{ID: "sup-active", ControllerKey: "default/Deployment/b", CreatedBy: "op", CreatedAt: now.Add(-time.Hour), ExpiresAt: &futureAt},
+			{ID: "sup-perm", ControllerKey: "default/Deployment/c", CreatedBy: "op", CreatedAt: now.Add(-10 * 24 * time.Hour)},
+		},
+	}
+
+	next, count, err := retentionState(state, now)
+	if err != nil {
+		t.Fatalf("retentionState() error = %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("retentionState() count = %d, want 2 (1 expired proposal + 1 expired suppression)", count)
+	}
+	if len(next.Proposals) != 1 || next.Proposals[0].ID != "recent-ignored" {
+		t.Fatalf("unexpected remaining proposals: %#v", next.Proposals)
+	}
+	if len(next.Suppressions) != 2 {
+		t.Fatalf("unexpected remaining suppressions len = %d, want 2", len(next.Suppressions))
 	}
 }

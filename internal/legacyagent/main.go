@@ -216,6 +216,13 @@ func LegacyMain() {
 		fmt.Println(buildinfo.String())
 		return
 	}
+	if firstCLICommand(args) == "guardrail-proxy" {
+		if err := runGuardrailProxyCommand(); err != nil {
+			fmt.Fprintln(os.Stderr, sanitizer.DefaultRedactor().SafeLogValue(err.Error()))
+			os.Exit(1)
+		}
+		return
+	}
 	if isCLIInvocation(args) {
 		if err := runCLIInvocation(args); err != nil {
 			fmt.Fprintln(os.Stderr, sanitizer.DefaultRedactor().SafeLogValue(err.Error()))
@@ -313,14 +320,45 @@ func LegacyMain() {
 		log.Printf("Startup: Initializing memory proposal store...")
 		proposalStore = remediation.NewMemoryProposalStore()
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	log.Printf("Startup: Initializing webhook and Bark notifiers...")
+	webhookNotifier := notifier.NewWebhookNotifier(cfg.WebhookURL, cfg.PublicURL, redactionSecrets...)
+	barkNotifier := notifier.NewBarkNotifier(notifier.BarkOptions{
+		URL:                  cfg.BarkURL,
+		DeviceKeys:           cfg.BarkDeviceKeys,
+		Group:                cfg.BarkGroup,
+		Sound:                cfg.BarkSound,
+		PublicURL:            cfg.PublicURL,
+		EncryptionKey:        cfg.BarkEncryptionKey,
+		EncryptionIV:         cfg.BarkEncryptionIV,
+		AllowedHTTPSHosts:    cfg.BarkAllowedHTTPSHosts,
+		AllowedInternalHosts: cfg.BarkAllowedInternalHosts,
+		SecretValues:         redactionSecrets,
+	})
+	if barkNotifier.HasBarkConfig() {
+		log.Printf("Startup: Bark push notifications enabled (group=%s targets=%d)", cfg.BarkGroup, len(barkNotifier.MaskedTargets()))
+	}
+	combinedNotifier := multiProposalNotifier{webhook: webhookNotifier, bark: barkNotifier}
+
 	log.Printf("Startup: Initializing playbooks...")
 	playbookService, closePlaybooks := startPlaybooks(context.Background(), cfg, triageProvider, metricsRegistry)
 	defer closePlaybooks()
-	verificationOptions := remediation.EngineVerificationOptions{}
+	verificationOptions := remediation.EngineVerificationOptions{
+		VerificationTimeout: cfg.AgentSolverVerifyTimeout,
+	}
 	if playbookService != nil {
 		verificationOptions.OutcomeObserver = playbookService
-		verificationOptions.TerminalObserver = playbookAuditObserver{service: playbookService}
 		verificationOptions.OutcomeObserverTimeout = time.Minute
+	}
+	var baseTerminalObserver remediation.OutcomeObserver
+	if playbookService != nil {
+		baseTerminalObserver = playbookAuditObserver{service: playbookService}
+	}
+	verificationOptions.TerminalObserver = barkTerminalObserver{
+		next: baseTerminalObserver,
+		bark: barkNotifier,
 	}
 	log.Printf("Startup: Initializing remediation engine...")
 	agentSolver := buildAgentSolver(cfg, k8sClient, redactionSecrets)
@@ -332,8 +370,11 @@ func LegacyMain() {
 	if playbookService != nil {
 		playbookService.SetProposalCreator(remediationEngine)
 	}
-	log.Printf("Startup: Initializing webhook notifier...")
-	webhookNotifier := notifier.NewWebhookNotifier(cfg.WebhookURL, cfg.PublicURL, redactionSecrets...)
+	autoInvestigator := NewAutoInvestigator(ctx, cfg, agentSolver, remediationEngine, scanHistory, combinedNotifier)
+	var reSolveFn func(context.Context, string, string, string, string) error
+	if agentSolver != nil {
+		reSolveFn = autoInvestigator.ReSolveProposalFn()
+	}
 	alertmanagerNotifier, amErr := notifier.NewAlertmanagerNotifier(notifier.AlertmanagerOptions{
 		Endpoint:       cfg.AlertmanagerURL,
 		MinSeverity:    cfg.AlertmanagerMinSeverity,
@@ -371,8 +412,10 @@ func LegacyMain() {
 		Readiness:             readiness.Ready,
 		Metrics:               metricsRegistry,
 		Alertmanager:          alertmanagerNotifier,
+		Bark:                  barkNotifier,
 		Playbooks:             playbookService,
 		AgentSolver:           agentSolver,
+		ReSolveProposal:       reSolveFn,
 		Runtime: server.RuntimeSettings{
 			OpenAIProvider:            cfg.OpenAIProvider,
 			OpenAIMode:                cfg.OpenAIMode,
@@ -424,8 +467,6 @@ func LegacyMain() {
 		}()
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	stopRetention, err := startRetentionWorkers(ctx, map[string]any{
 		"scan-history": scanHistory, "proposals": proposalStore,
 	}, retentionSweepInterval, func(name string, removed int, sweepErr error) {
@@ -452,7 +493,7 @@ func LegacyMain() {
 
 	// 6. Start Background Proactive Scanner Loop
 	log.Printf("Startup: Launching scanner loop goroutine...")
-	go runScannerLoopWithLeader(ctx, cfg, clusterScanner, triageProvider, remediationEngine, webhookNotifier, apiServer, readiness, k8sClient)
+	go runScannerLoopWithAutoInvestigator(ctx, cfg, clusterScanner, triageProvider, remediationEngine, combinedNotifier, apiServer, readiness, k8sClient, autoInvestigator)
 
 	// Graceful Shutdown
 	sigCh := make(chan os.Signal, 1)
@@ -465,6 +506,7 @@ func LegacyMain() {
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
+	_ = autoInvestigator.Wait(shutdownCtx)
 	if grpcServer != nil {
 		grpcDone := make(chan struct{})
 		go func() {
@@ -489,6 +531,12 @@ func LegacyMain() {
 	log.Println("Kubebee SRE Agent stopped cleanly.")
 }
 
+func runGuardrailProxyCommand() error {
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return agentharness.RunGuardrailProxyFromEnv(sigCtx)
+}
+
 func buildAgentSolver(cfg *config.Config, k8sClient kubernetes.Interface, secretValues []string) agentharness.Runner {
 	if cfg == nil || !cfg.AgentSolverEnabled {
 		return nil
@@ -500,16 +548,27 @@ func buildAgentSolver(cfg *config.Config, k8sClient kubernetes.Interface, secret
 		Namespace:           cfg.AgentSolverNamespace,
 		Image:               cfg.AgentSolverImage,
 		RuntimeClassName:    cfg.AgentSolverRuntimeClass,
+		RuntimeFallback:     cfg.AgentSolverRuntimeFallback,
+		ProxyEnabled:        cfg.AgentSolverProxyEnabled,
+		DisableProxy:        !cfg.AgentSolverProxyEnabled,
+		ProxyImage:          cfg.AgentSolverProxyImage,
+		EgressProxyURL:      cfg.AgentSolverEgressProxyURL,
+		AllowedEgressHosts:  append([]string(nil), cfg.AgentSolverAllowedEgressHosts...),
 		PlanServiceAccount:  cfg.AgentSolverPlanSA,
 		ApplyServiceAccount: cfg.AgentSolverApplySA,
 		OpenAISecretName:    cfg.AgentSolverOpenAISecret,
 		GitOpsRepoURL:       cfg.AgentSolverGitOpsRepo,
 		GitOpsSecretName:    cfg.AgentSolverGitOpsSecret,
+		GitOpsBaseBranch:    cfg.AgentSolverGitOpsBaseBranch,
+		GitOpsBranchPrefix:  cfg.AgentSolverGitOpsBranchPrefix,
+		GitOpsToken:         cfg.AgentSolverGitOpsToken,
 		Timeout:             cfg.AgentSolverTimeout,
+		VerifyTimeout:       cfg.AgentSolverVerifyTimeout,
 		CodexBinary:         cfg.AgentSolverCodexBin,
 		AgyBinary:           cfg.AgentSolverAgyBin,
 		Model:               cfg.OpenAIModel,
 		ReasoningEffort:     cfg.OpenAIReasoningEffort,
+		WireAPI:             effectiveWireAPI(cfg),
 		APIEndpoint:         cfg.OpenAIAPIEndpoint,
 		SecretValues:        secretValues,
 	}.Normalized()
@@ -919,6 +978,25 @@ func runScannerLoopWithLeader(
 	readiness *startupReadiness,
 	client kubernetes.Interface,
 ) {
+	var pNotif proposalCreationNotifier
+	if notif != nil {
+		pNotif = notif
+	}
+	runScannerLoopWithAutoInvestigator(ctx, cfg, sc, tp, eng, pNotif, srv, readiness, client, nil)
+}
+
+func runScannerLoopWithAutoInvestigator(
+	ctx context.Context,
+	cfg *config.Config,
+	sc server.Scanner,
+	tp triage.TriageProvider,
+	eng *remediation.Engine,
+	notif proposalCreationNotifier,
+	srv *server.Server,
+	readiness *startupReadiness,
+	client kubernetes.Interface,
+	autoInv *AutoInvestigator,
+) {
 	if cfg == nil || cfg.ScanInterval <= 0 || sc == nil || tp == nil || eng == nil || srv == nil || readiness == nil {
 		return
 	}
@@ -926,7 +1004,7 @@ func runScannerLoopWithLeader(
 		Interval: cfg.ScanInterval,
 		Jitter:   cfg.ScanJitter,
 		Job: func(scanCtx context.Context) error {
-			err := runSingleScan(scanCtx, cfg, sc, tp, eng, notif, srv)
+			err := runSingleScanWithAutoInvestigator(scanCtx, cfg, sc, tp, eng, notif, srv, cfg.ScanPlan(), autoInv)
 			readiness.MarkScanResult(err)
 			if err != nil && scanCtx.Err() == nil {
 				log.Printf("Scheduled scan failed: %s", sanitizeLog(cfg, err.Error()))
@@ -943,7 +1021,7 @@ func runScannerLoopWithLeader(
 		return
 	}
 	runScheduledScans := func(scanCtx context.Context) error {
-		return runScheduledScansWithTriggers(scanCtx, cfg, client, runner, sc, tp, eng, notif, srv, readiness)
+		return runScheduledScansWithTriggers(scanCtx, cfg, client, runner, sc, tp, eng, notif, srv, readiness, autoInv)
 	}
 	if !cfg.LeaderElection {
 		if err := runScheduledScans(ctx); err != nil && ctx.Err() == nil {
@@ -982,9 +1060,10 @@ func runScheduledScansWithTriggers(
 	sc server.Scanner,
 	tp triage.TriageProvider,
 	eng *remediation.Engine,
-	notif *notifier.WebhookNotifier,
+	notif proposalCreationNotifier,
 	srv *server.Server,
 	readiness *startupReadiness,
+	autoInv *AutoInvestigator,
 ) error {
 	if cfg == nil || runner == nil {
 		return scheduler.ErrJobRequired
@@ -1062,7 +1141,7 @@ func runScheduledScansWithTriggers(
 				recentTriggerMu.Unlock()
 			}()
 		}
-		err := runSingleScanWithPlan(scanCtx, cfg, sc, tp, eng, notif, srv, plan)
+		err := runSingleScanWithAutoInvestigator(scanCtx, cfg, sc, tp, eng, notif, srv, plan, autoInv)
 		readiness.MarkScanResult(err)
 		if err != nil && scanCtx.Err() == nil {
 			log.Printf("Event-triggered scan failed for %s/%s/%s: %s", sanitizeLog(cfg, trigger.Resource), sanitizeLog(cfg, trigger.Namespace), sanitizeLog(cfg, trigger.Name), sanitizeLog(cfg, err.Error()))
@@ -1117,6 +1196,24 @@ func runSingleScanWithPlan(
 	notif *notifier.WebhookNotifier,
 	srv *server.Server,
 	plan scanplan.Plan,
+) error {
+	var pNotif proposalCreationNotifier
+	if notif != nil {
+		pNotif = notif
+	}
+	return runSingleScanWithAutoInvestigator(ctx, cfg, sc, tp, eng, pNotif, srv, plan, nil)
+}
+
+func runSingleScanWithAutoInvestigator(
+	ctx context.Context,
+	cfg *config.Config,
+	sc server.Scanner,
+	tp triage.TriageProvider,
+	eng *remediation.Engine,
+	notif proposalCreationNotifier,
+	srv *server.Server,
+	plan scanplan.Plan,
+	autoInv *AutoInvestigator,
 ) error {
 	if cfg == nil || sc == nil || tp == nil || eng == nil || srv == nil {
 		return fmt.Errorf("scan dependencies are unavailable")
@@ -1174,7 +1271,15 @@ func runSingleScanWithPlan(
 		}
 	}
 
+	var historyEntries []scanner.HistoryEntry
+	if autoInv != nil {
+		historyEntries = autoInv.LoadHistoryEntries()
+	}
+
 	for _, issue := range foldedIssues {
+		if eng.IsIssueSuppressed(issue) || isSolverSelfIssue(cfg, issue) {
+			continue
+		}
 		sanitizedIssue := providerIssue(cfg, issue)
 		var resolver playbookResolver
 		if service := srv.PlaybookService(); service != nil {
@@ -1188,6 +1293,11 @@ func runSingleScanWithPlan(
 			if proposal == nil {
 				continue
 			}
+		} else if autoInv != nil && autoInv.ShouldManageIssue(issue) {
+			// Gate proposal creation & Bark notifications behind Phase 1 AI
+			// sandbox investigation so users only see verified concrete plans.
+			autoInv.ConsiderIssue(sanitizedIssue, previous, historyEntries, known)
+			continue
 		} else {
 			// Pre-alert triage has diagnosed, or is diagnosing, the serious
 			// findings. The rest are routine.
@@ -1391,7 +1501,23 @@ func providerSecretValues(cfg *config.Config) []string {
 	if cfg == nil {
 		return nil
 	}
-	values := []string{cfg.OpenAIAPIKey, cfg.APIToken, cfg.OIDCClientSecret, cfg.WebhookURL, cfg.CacheEncryptionKey, cfg.DatabaseURL}
+	values := []string{
+		cfg.OpenAIAPIKey,
+		cfg.APIToken,
+		cfg.OIDCClientSecret,
+		cfg.WebhookURL,
+		cfg.CacheEncryptionKey,
+		cfg.DatabaseURL,
+		cfg.AgentSolverGitOpsToken,
+		cfg.BarkURL,
+		cfg.BarkEncryptionKey,
+		cfg.BarkEncryptionIV,
+	}
+	for _, k := range cfg.BarkDeviceKeys {
+		if strings.TrimSpace(k) != "" {
+			values = append(values, k)
+		}
+	}
 	values = append(values, urlSecretVariants(cfg.WebhookURL)...)
 	values = append(values, urlSecretVariants(cfg.DatabaseURL)...)
 	for _, raw := range cfg.OpenAIHeaders {

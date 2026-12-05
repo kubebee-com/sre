@@ -819,3 +819,68 @@ func TestResolveConfigIgnoresRetiredPrefixSettingsAndEnvironment(t *testing.T) {
 		t.Fatalf("ResolveConfig() unexpectedly read retired prefix inputs: %#v", resolved)
 	}
 }
+
+func TestResolveConfigBarkAndAgentSolverPrecedence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "absent.yaml")
+	resolvedDefaults, _, err := ResolveConfig(ResolveOptions{Path: path, Environment: map[string]string{}})
+	if err != nil {
+		t.Fatalf("ResolveConfig() defaults error = %v", err)
+	}
+	if !resolvedDefaults.AgentSolverAutoInvestigate ||
+		resolvedDefaults.AgentSolverAutoMinOccurrences != DefaultAgentSolverAutoMinOccurrences ||
+		resolvedDefaults.AgentSolverAutoMinAge != DefaultAgentSolverAutoMinAge ||
+		resolvedDefaults.AgentSolverAutoMaxConcurrent != DefaultAgentSolverAutoMaxConcurrent ||
+		resolvedDefaults.AgentSolverAutoCooldown != DefaultAgentSolverAutoCooldown ||
+		resolvedDefaults.AgentSolverRuntimeFallback != DefaultAgentSolverRuntimeFallback ||
+		!resolvedDefaults.AgentSolverProxyEnabled ||
+		resolvedDefaults.AgentSolverGitOpsBaseBranch != DefaultAgentSolverGitOpsBaseBranch ||
+		resolvedDefaults.AgentSolverGitOpsBranchPrefix != DefaultAgentSolverGitOpsBranchPrefix ||
+		resolvedDefaults.AgentSolverVerifyTimeout != DefaultAgentSolverVerifyTimeout ||
+		resolvedDefaults.BarkGroup != DefaultBarkGroup ||
+		resolvedDefaults.BarkSound != DefaultBarkSound {
+		t.Fatalf("ResolveConfig() unexpected defaults: %#v", resolvedDefaults)
+	}
+
+	resolved, _, err := ResolveConfig(ResolveOptions{
+		Path: path,
+		Environment: map[string]string{
+			"BARK_URL":                              "https://api.day.app",
+			"SRE_BARK_URL":                          "https://bark.phslc.com",
+			"SRE_BARK_DEVICE_KEYS":                  "env-key-1, env-key-2",
+			"SRE_BARK_GROUP":                        "EnvGroup",
+			"SRE_BARK_ENCRYPTION_KEY":               "0123456789abcdef0123456789abcdef",
+			"SRE_BARK_ENCRYPTION_IV":                "abcdef0123456789",
+			"SRE_AGENT_SOLVER_ENABLED":              "true",
+			"SRE_AGENT_SOLVER_HARNESS":              "agy",
+			"SRE_AGENT_SOLVER_AUTO_INVESTIGATE":     "false",
+			"SRE_AGENT_SOLVER_AUTO_MIN_OCCURRENCES": "5",
+			"SRE_AGENT_SOLVER_ALLOWED_EGRESS_HOSTS": "api.openai.com,github.com",
+			"SRE_AGENT_SOLVER_GITOPS_TOKEN":         "env-gitops-token",
+			"SRE_AGENT_SOLVER_VERIFY_TIMEOUT":       "2m",
+		},
+		Flags: map[string]string{
+			"bark-group":                       "FlagGroup",
+			"agent-solver-auto-max-concurrent": "4",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveConfig() env+flag error = %v", err)
+	}
+	if !resolved.AgentSolverEnabled ||
+		resolved.AgentSolverHarness != "agy" ||
+		resolved.AgentSolverAutoInvestigate ||
+		resolved.AgentSolverAutoMinOccurrences != 5 ||
+		resolved.AgentSolverAutoMaxConcurrent != 4 ||
+		!reflect.DeepEqual(resolved.AgentSolverAllowedEgressHosts, []string{"api.openai.com", "github.com"}) ||
+		resolved.AgentSolverGitOpsToken != "env-gitops-token" ||
+		resolved.AgentSolverVerifyTimeout != 2*time.Minute {
+		t.Fatalf("ResolveConfig() unexpected AgentSolver resolution: %#v", resolved)
+	}
+	if resolved.BarkURL != "https://bark.phslc.com" ||
+		!reflect.DeepEqual(resolved.BarkDeviceKeys, []string{"env-key-1", "env-key-2"}) ||
+		resolved.BarkGroup != "FlagGroup" ||
+		resolved.BarkEncryptionKey != "0123456789abcdef0123456789abcdef" ||
+		resolved.BarkEncryptionIV != "abcdef0123456789" {
+		t.Fatalf("ResolveConfig() unexpected Bark resolution: %#v", resolved)
+	}
+}

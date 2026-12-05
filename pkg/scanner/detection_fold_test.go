@@ -153,6 +153,48 @@ func TestScanPodLogsIgnoresMissingPreviousContainerBadRequestAndHistoryResolvesV
 	}
 }
 
+func TestScanPodsIgnoresWaitingAndMissingPreviousContainerLogErrors(t *testing.T) {
+	waitingPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-7d9c8f7b5f-abc12", Namespace: "apps", UID: "uid-waiting"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "app",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason:  "ImagePullBackOff",
+					Message: "Back-off pulling image",
+				}},
+			}},
+		},
+	}
+	base, _ := url.Parse("http://logs.invalid")
+	k8sClient := fake.NewSimpleClientset(waitingPod)
+	client := logErrorClient{
+		Interface: k8sClient,
+		base:      base,
+		httpClient: &http.Client{Transport: coverageRoundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Query().Get("previous") == "true" {
+				status := apierrors.NewBadRequest(`previous terminated container "app" in pod "web-7d9c8f7b5f-abc12" not found`).Status()
+				return nil, &apierrors.StatusError{ErrStatus: status}
+			}
+			status := apierrors.NewBadRequest(`container "app" in pod "web-7d9c8f7b5f-abc12" is waiting to start: image can't be pulled`).Status()
+			return nil, &apierrors.StatusError{ErrStatus: status}
+		})},
+	}
+
+	sc := NewClusterScanner(client)
+	report, err := sc.ScanWithPlan(context.Background(), scanPlanForAnalyzer("PodAnalyzer"))
+	if err != nil {
+		t.Fatalf("ScanWithPlan() error = %v", err)
+	}
+	if len(report.Analyzers) != 1 || report.Analyzers[0].Error != "" {
+		t.Fatalf("PodAnalyzer reported noisy container waiting/previous log error: %#v", report.Analyzers)
+	}
+	if len(report.Issues) != 1 || report.Issues[0].Category != CategoryImagePull {
+		t.Fatalf("expected ImagePull issue, got %#v", report.Issues)
+	}
+}
+
 func TestScanServicesDetectsCiliumHealthCheckNodePortMismatchAndLBPending(t *testing.T) {
 	ciliumDisabled := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "cilium-config", Namespace: "kube-system"},

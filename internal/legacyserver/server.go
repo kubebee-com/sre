@@ -30,28 +30,38 @@ import (
 var staticFS embed.FS
 
 type ServerOptions struct {
-	Playbooks             *playbook.Service
-	AgentSolver           agentharness.Runner
-	APIToken              string
-	RequireAPIToken       bool
-	AllowedOrigins        []string
-	MaxBodyBytes          int64
-	MaxResponseBytes      int64
-	RequestsPerMinute     int
-	RequestBurst          int
-	TrustedClientIPHeader string
-	TrustedProxyCIDRs     []string
-	RedactionSecrets      []string
-	Readiness             func() bool
-	Metrics               *metrics.Registry
-	Alertmanager          *notifier.AlertmanagerNotifier
-	Runtime               RuntimeSettings
-	OIDCIssuer            string
-	OIDCClientID          string
-	OIDCClientSecret      string
-	OIDCScopes            []string
-	OIDCAllowedGroups     []string
-	PublicURL             string
+	Playbooks                *playbook.Service
+	AgentSolver              agentharness.Runner
+	APIToken                 string
+	RequireAPIToken          bool
+	AllowedOrigins           []string
+	MaxBodyBytes             int64
+	MaxResponseBytes         int64
+	RequestsPerMinute        int
+	RequestBurst             int
+	TrustedClientIPHeader    string
+	TrustedProxyCIDRs        []string
+	RedactionSecrets         []string
+	Readiness                func() bool
+	Metrics                  *metrics.Registry
+	Alertmanager             *notifier.AlertmanagerNotifier
+	Bark                     *notifier.BarkNotifier
+	BarkURL                  string
+	BarkDeviceKeys           []string
+	BarkGroup                string
+	BarkSound                string
+	BarkEncryptionKey        string
+	BarkEncryptionIV         string
+	BarkAllowedHTTPSHosts    []string
+	BarkAllowedInternalHosts []string
+	ReSolveProposal          func(ctx context.Context, proposalID, guidance, harness, actor string) error
+	Runtime                  RuntimeSettings
+	OIDCIssuer               string
+	OIDCClientID             string
+	OIDCClientSecret         string
+	OIDCScopes               []string
+	OIDCAllowedGroups        []string
+	PublicURL                string
 }
 
 const (
@@ -80,6 +90,14 @@ type StatusSettings struct {
 	CacheEnabled              bool     `json:"cache_enabled"`
 	CacheConfigured           bool     `json:"cache_configured"`
 	WebhookConfigured         bool     `json:"webhook_configured"`
+	BarkConfigured            bool     `json:"bark_configured"`
+	BarkURLDisplay            string   `json:"bark_url_display,omitempty"`
+	BarkTargets               []string `json:"bark_targets,omitempty"`
+	BarkGroup                 string   `json:"bark_group,omitempty"`
+	BarkSound                 string   `json:"bark_sound,omitempty"`
+	BarkEncrypted             bool     `json:"bark_encrypted"`
+	BarkAllowedHTTPSHosts     []string `json:"bark_allowed_https_hosts,omitempty"`
+	BarkAllowedInternalHosts  []string `json:"bark_allowed_internal_hosts,omitempty"`
 	AlertmanagerConfigured    bool     `json:"alertmanager_configured"`
 	AgentSolverEnabled        bool     `json:"agent_solver_enabled"`
 	AgentSolverDefaultHarness string   `json:"agent_solver_default_harness,omitempty"`
@@ -143,6 +161,8 @@ type Server struct {
 	engine                *remediation.Engine
 	notifier              *notifier.WebhookNotifier
 	alertmanager          *notifier.AlertmanagerNotifier
+	bark                  *notifier.BarkNotifier
+	reSolveProposal       func(ctx context.Context, proposalID, guidance, harness, actor string) error
 	authenticator         *tokenAuthenticator
 	oidcAuth              *oidcAuthenticator
 	publicURL             string
@@ -273,7 +293,7 @@ func NewServer(
 	scanner Scanner,
 	triage triagepkg.TriageProvider,
 	engine *remediation.Engine,
-	notifier *notifier.WebhookNotifier,
+	webhookNotifier *notifier.WebhookNotifier,
 	options ...ServerOptions,
 ) *Server {
 	var opts ServerOptions
@@ -305,7 +325,13 @@ func NewServer(
 		}
 	}
 	trustedProxyNetworks := parseTrustedProxyCIDRs(opts.TrustedProxyCIDRs)
-	sanitizer.ConfigureDefaultRedactor(opts.RedactionSecrets...)
+	allSecrets := append([]string(nil), opts.RedactionSecrets...)
+	for _, secret := range append([]string{opts.BarkURL, opts.BarkEncryptionKey, opts.BarkEncryptionIV}, opts.BarkDeviceKeys...) {
+		if strings.TrimSpace(secret) != "" {
+			allSecrets = append(allSecrets, secret)
+		}
+	}
+	sanitizer.ConfigureDefaultRedactor(allSecrets...)
 	metricsRegistry := opts.Metrics
 	if metricsRegistry == nil {
 		metricsRegistry = metrics.NewRegistry()
@@ -313,7 +339,22 @@ func NewServer(
 	if configurable, ok := scanner.(metricsScanner); ok {
 		configurable.SetMetricsObserver(metricsRegistry)
 	}
-	redactor := sanitizer.RedactorForSecrets(opts.RedactionSecrets...)
+	redactor := sanitizer.RedactorForSecrets(allSecrets...)
+	barkNotifier := opts.Bark
+	if barkNotifier == nil {
+		barkNotifier = notifier.NewBarkNotifier(notifier.BarkOptions{
+			URL:                  opts.BarkURL,
+			DeviceKeys:           opts.BarkDeviceKeys,
+			Group:                opts.BarkGroup,
+			Sound:                opts.BarkSound,
+			PublicURL:            opts.PublicURL,
+			EncryptionKey:        opts.BarkEncryptionKey,
+			EncryptionIV:         opts.BarkEncryptionIV,
+			AllowedHTTPSHosts:    opts.BarkAllowedHTTPSHosts,
+			AllowedInternalHosts: opts.BarkAllowedInternalHosts,
+			SecretValues:         allSecrets,
+		})
+	}
 	chatSessions := triagepkg.NewChatSessionManager(triage, triagepkg.WithChatSessionSecrets(opts.RedactionSecrets...))
 	_ = chatSessions.RegisterReadOnlyTool(scannerReadOnlyTool{scanner: scanner, redactor: redactor})
 
@@ -343,8 +384,10 @@ func NewServer(
 		scanner:               scanner,
 		triage:                triage,
 		engine:                engine,
-		notifier:              notifier,
+		notifier:              webhookNotifier,
 		alertmanager:          opts.Alertmanager,
+		bark:                  barkNotifier,
+		reSolveProposal:       opts.ReSolveProposal,
 		authenticator:         newTokenAuthenticator(opts.APIToken),
 		oidcAuth:              oidcAuth,
 		publicURL:             opts.PublicURL,
@@ -360,7 +403,7 @@ func NewServer(
 		trustedProxyNetworks:  trustedProxyNetworks,
 		readiness:             opts.Readiness,
 		redactor:              redactor,
-		redactionSecrets:      append([]string(nil), opts.RedactionSecrets...),
+		redactionSecrets:      allSecrets,
 		metrics:               metricsRegistry,
 		runtime:               opts.Runtime,
 		chatSessions:          chatSessions,
@@ -713,6 +756,8 @@ func (s *Server) newHandler() (http.Handler, error) {
 	mux.HandleFunc("/api/issues/", s.handleIssueAction)
 	mux.HandleFunc("/api/proposals", s.handleListProposals)
 	mux.HandleFunc("/api/proposals/", s.handleProposalAction)
+	mux.HandleFunc("/api/suppressions", s.handleSuppressions)
+	mux.HandleFunc("/api/suppressions/", s.handleSuppressionAction)
 	mux.HandleFunc("/api/audit", s.handleAudit)
 	mux.HandleFunc("/api/scan", s.handleTriggerScan)
 	mux.HandleFunc("/api/analyzers", s.handleListAnalyzers)
@@ -775,7 +820,8 @@ func (s *Server) newHandler() (http.Handler, error) {
 	})
 	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticContent))))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
+		_, isProposalDeepLink := isProposalDeepLinkPath(r.URL.Path)
+		if r.URL.Path != "/" && (!isProposalDeepLink || (r.Method != http.MethodGet && r.Method != http.MethodHead)) {
 			http.NotFound(w, r)
 			return
 		}
@@ -808,6 +854,10 @@ type apiErrorCaptureWriter struct {
 	status  int
 	capture bool
 	body    []byte
+}
+
+func (w *apiErrorCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (w *apiErrorCaptureWriter) WriteHeader(status int) {

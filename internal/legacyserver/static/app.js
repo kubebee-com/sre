@@ -3,10 +3,41 @@
 let currentTab = 'anomalies';
 let activeIssues = [];
 let cleanablePods = [];
+let activeProposalID = '';
+let activeProposalDetail = null;
 let agentSolverState = { enabled: false, defaultHarness: 'codex', harnesses: ['codex', 'agy'], runtimeClass: 'gvisor', mode: 'k8s-job' };
 const API_TOKEN_STORAGE_KEY = 'sre-agent-api-token';
 const THEME_STORAGE_KEY = 'sre-dashboard-theme';
 const THEME_VALUES = ['system', 'light', 'dark'];
+
+function parseDeepLinkProposalID() {
+  if (typeof window === 'undefined' || !window.location) return '';
+  const pathname = String(window.location.pathname || '');
+  const pathMatch = pathname.match(/^\/proposals\/([^/]+)$/);
+  if (pathMatch && pathMatch[1]) {
+    try { return decodeURIComponent(pathMatch[1]); } catch (err) { return pathMatch[1]; }
+  }
+  const hash = String(window.location.hash || '');
+  const queryHashMatch = hash.match(/^#proposal=([^&]+)$/);
+  if (queryHashMatch && queryHashMatch[1]) {
+    try { return decodeURIComponent(queryHashMatch[1]); } catch (err) { return queryHashMatch[1]; }
+  }
+  const dashHashMatch = hash.match(/^#proposal-([^&]+)$/);
+  if (dashHashMatch && dashHashMatch[1]) {
+    try { return decodeURIComponent(dashHashMatch[1]); } catch (err) { return dashHashMatch[1]; }
+  }
+  return '';
+}
+
+function syncProposalRoute(id) {
+  if (typeof window === 'undefined' || !window.history || typeof window.history.replaceState !== 'function') return;
+  const targetPath = id ? `/proposals/${encodeURIComponent(id)}` : '/';
+  if (window.location && window.location.pathname !== targetPath) {
+    try {
+      window.history.replaceState(null, '', targetPath);
+    } catch (err) {}
+  }
+}
 
 function initializeDashboard() {
   initializeTheme();
@@ -20,8 +51,23 @@ function initializeDashboard() {
   document.addEventListener('input', handleDashboardInput);
   document.addEventListener('keydown', handleDashboardKeydown);
   document.addEventListener('submit', handlePlaybookSubmit);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('hashchange', () => {
+      const targetID = parseDeepLinkProposalID();
+      if (targetID) {
+        switchTab('approvals');
+        openProposalDetail(targetID, { syncURL: false });
+      }
+    });
+  }
 
-  switchTab('anomalies');
+  const deepLinkID = parseDeepLinkProposalID();
+  if (deepLinkID) {
+    switchTab('approvals');
+    openProposalDetail(deepLinkID, { syncURL: false });
+  } else {
+    switchTab('anomalies');
+  }
   loadStatus();
   loadProposals();
   loadIssues();
@@ -67,6 +113,27 @@ function handleDashboardClick(event) {
       break;
     case 'reject-proposal':
       rejectProposal(target.dataset.proposalId);
+      break;
+    case 'inspect-proposal':
+      openProposalDetail(target.dataset.proposalId);
+      break;
+    case 'close-proposal-detail':
+      closeProposalDetail();
+      break;
+    case 'suggest-proposal':
+      openProposalDetail(target.dataset.proposalId, { focusSuggest: true });
+      break;
+    case 'submit-suggest-proposal':
+      submitSuggestProposal(target.dataset.proposalId);
+      break;
+    case 'ignore-proposal':
+      openProposalDetail(target.dataset.proposalId, { focusIgnore: true });
+      break;
+    case 'submit-ignore-proposal':
+      submitIgnoreProposal(target.dataset.proposalId);
+      break;
+    case 'delete-suppression':
+      deleteSuppressionRule(target.dataset.suppressionId);
       break;
     case 'show-logs':
     case 'resource-logs': {
@@ -119,6 +186,12 @@ function handleDashboardClick(event) {
       break;
     case 'test-alert':
       testWebhookAlert();
+      break;
+    case 'save-bark':
+      saveBarkConfig();
+      break;
+    case 'test-bark':
+      testBarkNotification();
       break;
     default:
       break;
@@ -375,6 +448,21 @@ function updateRuntimeSettings(data) {
   setDashboardText('settings-cache', cacheEnabled === true ? 'Enabled' : cacheEnabled === false ? 'Disabled' : undefined);
   const webhookConfigured = settings.webhook_configured ?? data.webhook_configured;
   setDashboardText('settings-webhook-status', webhookConfigured === true ? 'Configured' : webhookConfigured === false ? 'Not configured' : undefined);
+  const barkConfigured = settings.bark_configured ?? data.bark_configured;
+  const barkPreview = value('bark_url_display') || (barkConfigured ? 'Configured' : 'Not configured');
+  const barkEncrypted = settings.bark_encrypted ?? data.bark_encrypted;
+  setDashboardText('settings-bark-status', barkConfigured === true ? (barkEncrypted ? 'Configured (Encrypted)' : 'Configured') : barkConfigured === false ? 'Not configured' : undefined);
+  setDashboardText('settings-bark-preview', barkPreview, 'Not configured');
+  const barkGroupEl = document.getElementById('settings-bark-group');
+  if (barkGroupEl && !barkGroupEl.value && value('bark_group')) barkGroupEl.value = value('bark_group');
+  const barkSoundEl = document.getElementById('settings-bark-sound');
+  if (barkSoundEl && !barkSoundEl.value && value('bark_sound')) barkSoundEl.value = value('bark_sound');
+  const barkHTTPSEl = document.getElementById('settings-bark-allowed-https');
+  const allowedHTTPS = value('bark_allowed_https_hosts');
+  if (barkHTTPSEl && !barkHTTPSEl.value && Array.isArray(allowedHTTPS)) barkHTTPSEl.value = allowedHTTPS.join(', ');
+  const barkInternalEl = document.getElementById('settings-bark-allowed-internal');
+  const allowedInternal = value('bark_allowed_internal_hosts');
+  if (barkInternalEl && !barkInternalEl.value && Array.isArray(allowedInternal)) barkInternalEl.value = allowedInternal.join(', ');
   agentSolverState = {
     enabled: Boolean(settings.agent_solver_enabled),
     defaultHarness: settings.agent_solver_default_harness || 'codex',
@@ -521,27 +609,276 @@ async function loadProposals() {
           ${p.diagnosis.rollback_plan ? `<div class="text-xs text-gray-400"><span class="text-gray-300 font-semibold">Rollback:</span> ${escapeHtml(p.diagnosis.rollback_plan)}</div>` : ''}
         </div>
 
-        <div class="flex items-center justify-between pt-2 border-t border-[#30363d]">
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#30363d]">
           <span class="text-xs text-amber-400 flex items-center gap-1.5">
             <i class="fa-solid fa-lock"></i>
             <span>${p.status === 'PENDING_APPROVAL' ? 'Permission Required' : escapeHtml(p.status)}</span>
           </span>
-          ${p.status === 'PENDING_APPROVAL' ? `<div class="flex items-center gap-2">
-            <button type="button" data-action="reject-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-3 py-1.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs font-semibold transition">
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" data-action="inspect-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-3 py-1.5 rounded bg-[#21262d] hover:bg-[#30363d] text-gray-200 text-xs font-semibold transition">
+              Inspect Details
+            </button>
+            ${(p.status === 'PENDING_APPROVAL' || p.status === 'REJECTED') ? `<button type="button" data-action="suggest-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-3 py-1.5 rounded bg-blue-600/30 hover:bg-blue-600/50 text-blue-400 text-xs font-semibold transition">Suggest Action</button>` : ''}
+            ${(p.status !== 'EXECUTING' && p.status !== 'IGNORED') ? `<button type="button" data-action="ignore-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-3 py-1.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs font-semibold transition">Ignore</button>` : ''}
+            ${p.status === 'PENDING_APPROVAL' ? `<button type="button" data-action="reject-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-3 py-1.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs font-semibold transition">
               Reject
             </button>
             <button type="button" data-action="approve-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition">
               <i class="fa-solid fa-play"></i>
               <span>Approve & Execute</span>
-            </button>
-          </div>` : `<div class="text-xs text-gray-400">${escapeHtml(p.rejection_reason || p.execution_error || p.execution_result || (['REJECTED', 'EXPIRED', 'STALE'].includes(p.status) ? 'No action executed' : 'Awaiting execution result'))}<br>Operation check: ${escapeHtml(p.verification_status || 'Not verified')}${p.verification_error ? '<br>' + escapeHtml(p.verification_error) : ''}</div>`}
+            </button>` : `<div class="text-xs text-gray-400">${escapeHtml(p.ignore_reason || p.rejection_reason || p.execution_error || p.execution_result || (['REJECTED', 'EXPIRED', 'STALE', 'IGNORED'].includes(p.status) ? 'No action executed' : p.status === 'SUGGESTED' ? 'AI re-investigation in progress' : 'Awaiting execution result'))}<br>Operation check: ${escapeHtml(p.verification_status || 'Not verified')}${p.verification_error ? '<br>' + escapeHtml(p.verification_error) : ''}</div>`}
+          </div>
         </div>
       </div>
     `).join('');
+    if (document.getElementById('suppressions-container')) {
+      loadSuppressions();
+    }
   } catch (err) {
     console.error('Failed to load proposals:', err);
     document.getElementById('proposals-container').innerHTML = '<div role="status" class="card p-4">Proposal data is unavailable. Previous results may be stale; refresh before acting.</div>';
   }
+}
+
+function closeProposalDetail() {
+  activeProposalID = '';
+  activeProposalDetail = null;
+  const panel = document.getElementById('proposal-detail-panel');
+  if (panel) {
+    panel.classList.add('hidden');
+    panel.innerHTML = '';
+  }
+  syncProposalRoute('');
+}
+
+async function openProposalDetail(id, options = {}) {
+  const panel = document.getElementById('proposal-detail-panel');
+  if (!panel || !id) return;
+  activeProposalID = id;
+  if (options.syncURL !== false) syncProposalRoute(id);
+  panel.classList.remove('hidden');
+  panel.innerHTML = '<div class="text-xs text-gray-400">Loading proposal investigation details...</div>';
+
+  try {
+    const res = await apiFetch(`/api/proposals/${encodeURIComponent(id)}`);
+    const data = await res.json();
+    if (!res.ok) {
+      panel.innerHTML = `
+        <div class="flex items-center justify-between gap-2">
+          <div role="status" class="text-xs text-red-400">${escapeHtml(data.error || 'Proposal unavailable')}</div>
+          <button type="button" data-action="close-proposal-detail" class="px-3 py-1.5 rounded bg-[#21262d] hover:bg-[#30363d] text-gray-200 text-xs font-semibold">Close</button>
+        </div>
+      `;
+      return;
+    }
+    activeProposalDetail = data;
+    renderProposalDetail(data, options);
+  } catch (err) {
+    panel.innerHTML = `<div role="status" class="text-xs text-red-400">Failed to load proposal details: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderProposalDetail(data, options = {}) {
+  const panel = document.getElementById('proposal-detail-panel');
+  if (!panel || !data || !data.proposal) return;
+  const p = data.proposal;
+  const d = p.diagnosis || {};
+  const ev = data.evidence || {};
+  const dp = data.diff_plan || {};
+  const actions = data.actions || {};
+  const audit = Array.isArray(data.audit_events) ? data.audit_events : [];
+  const revisions = Array.isArray(p.revisions) ? p.revisions : [];
+  const commands = Array.isArray(dp.proposed_commands) && dp.proposed_commands.length
+    ? dp.proposed_commands.join('\n')
+    : (dp.proposed_command || d.proposed_command || '');
+
+  panel.classList.remove('hidden');
+  panel.innerHTML = `
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#30363d] pb-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="text-xs px-2 py-0.5 rounded font-mono ${getSeverityBadge(d.severity)}">${escapeHtml(d.severity || 'INFO')}</span>
+        <span class="text-xs px-2 py-0.5 rounded bg-gray-800 text-gray-200 font-mono">${escapeHtml(p.status)}</span>
+        <span class="text-sm font-bold text-white">${escapeHtml(p.namespace || 'cluster')}/${escapeHtml(p.kind)}/${escapeHtml(p.name)}</span>
+        <span class="text-xs text-gray-400 font-mono">Proposal ${escapeHtml(p.id)} · Rev ${escapeHtml(p.solution_revision || 1)}</span>
+      </div>
+      <button type="button" data-action="close-proposal-detail" class="px-3 py-1.5 rounded bg-[#21262d] hover:bg-[#30363d] text-gray-200 text-xs font-semibold">Back to list</button>
+    </div>
+
+    <div class="space-y-2">
+      <div class="text-xs text-gray-400 uppercase font-semibold">AI Root Cause & Summary</div>
+      <div class="text-sm font-semibold text-white">${escapeHtml(d.summary || '')}</div>
+      <div class="text-xs text-gray-300 leading-relaxed whitespace-pre-wrap">${escapeHtml(d.root_cause || '')}</div>
+      <div class="flex flex-wrap gap-2 text-xs text-gray-400">
+        <span>Provider: <strong class="text-gray-200">${escapeHtml(d.provider_name || 'Unknown')}</strong></span>
+        ${d.agent_harness ? `<span>Harness: <strong class="text-gray-200">${escapeHtml(d.agent_harness)}</strong></span>` : ''}
+        ${d.sandbox_runtime ? `<span>Runtime: <strong class="text-gray-200">${escapeHtml(d.sandbox_runtime)}</strong></span>` : ''}
+        <span>Investigation: <strong class="text-gray-200">${p.investigation_complete ? 'Complete' : 'Pending'}</strong></span>
+      </div>
+      ${p.user_guidance ? `<div class="p-3 bg-[#0d1117] border border-[#30363d] rounded text-xs text-blue-400">User Guidance (${escapeHtml(p.suggested_by || 'operator')}): ${escapeHtml(p.user_guidance)}</div>` : ''}
+    </div>
+
+    <div class="space-y-2 p-3 bg-[#0d1117] border border-[#30363d] rounded-md">
+      <div class="text-xs text-gray-400 uppercase font-semibold">Evidence</div>
+      ${ev.details ? `<div class="text-xs text-gray-300 whitespace-pre-wrap">${escapeHtml(ev.details)}</div>` : '<div class="text-xs text-gray-500">No additional issue details recorded.</div>'}
+      ${Array.isArray(ev.affected_resources) && ev.affected_resources.length ? `<div class="text-xs text-gray-400">Affected: <span class="text-gray-200 font-mono">${escapeHtml(ev.affected_resources.join(', '))}</span></div>` : ''}
+      ${Array.isArray(ev.events) && ev.events.length ? `<div><div class="text-xs text-gray-400 font-semibold">Events</div><pre class="mt-1 p-2 rounded text-xs overflow-x-auto whitespace-pre-wrap">${escapeHtml(ev.events.join('\n'))}</pre></div>` : ''}
+      ${ev.logs_snippet ? `<div><div class="text-xs text-gray-400 font-semibold">Logs Snippet</div><pre class="mt-1 p-2 rounded text-xs overflow-x-auto whitespace-pre-wrap">${escapeHtml(ev.logs_snippet)}</pre></div>` : ''}
+      ${ev.spec_snippet ? `<div><div class="text-xs text-gray-400 font-semibold">Spec Snippet</div><pre class="mt-1 p-2 rounded text-xs overflow-x-auto whitespace-pre-wrap">${escapeHtml(ev.spec_snippet)}</pre></div>` : ''}
+    </div>
+
+    <div class="space-y-2 p-3 bg-[#0d1117] border border-[#30363d] rounded-md">
+      <div class="text-xs text-gray-400 uppercase font-semibold">Proposed Diff & Execution Plan (${escapeHtml(d.action_type || 'Manual')})</div>
+      ${dp.remediation_plan ? `<div class="text-xs text-gray-200 whitespace-pre-wrap">${escapeHtml(dp.remediation_plan)}</div>` : ''}
+      ${commands ? `<pre class="p-2 rounded text-xs text-emerald-400 font-mono overflow-x-auto whitespace-pre-wrap">${escapeHtml(commands)}</pre>` : ''}
+      ${dp.gitops_patch ? `<div><div class="text-xs text-amber-300 font-semibold">GitOps Diff / Patch</div><pre class="mt-1 p-2 rounded text-xs overflow-x-auto whitespace-pre-wrap">${escapeHtml(dp.gitops_patch)}</pre></div>` : ''}
+      ${dp.verification_plan ? `<div class="text-xs text-gray-400"><strong class="text-gray-300">Verify:</strong> ${escapeHtml(dp.verification_plan)}</div>` : ''}
+      ${dp.rollback_plan ? `<div class="text-xs text-gray-400"><strong class="text-gray-300">Rollback:</strong> ${escapeHtml(dp.rollback_plan)}</div>` : ''}
+    </div>
+
+    ${revisions.length ? `<div class="space-y-2 p-3 bg-[#0d1117] border border-[#30363d] rounded-md">
+      <div class="text-xs text-gray-400 uppercase font-semibold">Prior Revisions (${revisions.length})</div>
+      ${revisions.map(rev => `<div class="text-xs text-gray-300 border-t border-[#30363d] pt-2">Rev ${escapeHtml(rev.solution_revision)}: ${escapeHtml(rev.diagnosis?.summary || '')} ${rev.user_guidance ? `— Guidance: "${escapeHtml(rev.user_guidance)}"` : ''}</div>`).join('')}
+    </div>` : ''}
+
+    <div class="space-y-3 pt-2 border-t border-[#30363d]">
+      <div class="flex flex-wrap items-center gap-2">
+        ${actions.can_approve ? `<button type="button" data-action="approve-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-4 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold">Approve & Execute</button>` : ''}
+        ${actions.can_reject ? `<button type="button" data-action="reject-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-3 py-1.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs font-semibold">Reject</button>` : ''}
+      </div>
+
+      ${actions.can_suggest ? `<div class="p-3 bg-[#0d1117] border border-[#30363d] rounded-md space-y-2">
+        <div class="text-xs font-semibold text-white">Suggest Different Action (AI Re-investigation)</div>
+        <textarea id="suggest-guidance-input" rows="2" placeholder="Describe what the AI should investigate or do instead (e.g., check upstream ConfigMap before restarting pods)..." class="w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200"></textarea>
+        <div class="flex flex-wrap items-center gap-2">
+          <select id="suggest-harness-select" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200">
+            <option value="">Default Harness (${escapeHtml(agentSolverState.defaultHarness || 'codex')})</option>
+            ${(agentSolverState.harnesses || ['codex', 'agy']).map(h => `<option value="${escapeHtml(h)}">${escapeHtml(h)}</option>`).join('')}
+          </select>
+          <button type="button" data-action="submit-suggest-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-3 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold">Re-investigate with Guidance</button>
+        </div>
+        <div id="suggest-proposal-status" class="text-xs text-gray-400"></div>
+      </div>` : ''}
+
+      ${actions.can_ignore ? `<div class="p-3 bg-[#0d1117] border border-[#30363d] rounded-md space-y-2">
+        <div class="text-xs font-semibold text-white">Ignore & Suppress Future Alerts</div>
+        <div class="flex flex-wrap items-center gap-2">
+          <input type="text" id="ignore-reason-input" placeholder="Optional reason (e.g., expected maintenance or known safe noise)" class="flex-1 px-3 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200">
+          <select id="ignore-ttl-select" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200">
+            <option value="">Permanent</option>
+            <option value="1h">1 hour</option>
+            <option value="24h">24 hours</option>
+            <option value="168h">7 days</option>
+          </select>
+          <button type="button" data-action="submit-ignore-proposal" data-proposal-id="${escapeHtml(p.id)}" class="px-3 py-1.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-semibold">Ignore & Suppress</button>
+        </div>
+        <div id="ignore-proposal-status" class="text-xs text-gray-400"></div>
+      </div>` : ''}
+    </div>
+
+    ${audit.length ? `<div class="space-y-1 pt-2 border-t border-[#30363d]">
+      <div class="text-xs text-gray-400 uppercase font-semibold">Audit Trail</div>
+      ${audit.map(evItem => `<div class="text-xs text-gray-400">${escapeHtml(evItem.type)} by <span class="text-gray-200">${escapeHtml(evItem.actor || 'system')}</span>${evItem.reason ? ` — ${escapeHtml(evItem.reason)}` : ''}${evItem.message ? ` (${escapeHtml(evItem.message)})` : ''}</div>`).join('')}
+    </div>` : ''}
+  `;
+
+  if (options.focusSuggest) {
+    const input = document.getElementById('suggest-guidance-input');
+    if (input && typeof input.focus === 'function') input.focus();
+  } else if (options.focusIgnore) {
+    const input = document.getElementById('ignore-reason-input');
+    if (input && typeof input.focus === 'function') input.focus();
+  }
+}
+
+async function submitSuggestProposal(id) {
+  const input = document.getElementById('suggest-guidance-input');
+  const harnessEl = document.getElementById('suggest-harness-select');
+  const statusEl = document.getElementById('suggest-proposal-status');
+  const guidance = input ? input.value.trim() : '';
+  if (!guidance) {
+    if (statusEl) statusEl.textContent = 'Please enter guidance before submitting.';
+    return;
+  }
+  const harness = harnessEl ? harnessEl.value : '';
+  if (statusEl) statusEl.textContent = 'Submitting suggestion and triggering AI re-investigation...';
+  try {
+    const res = await apiFetch(`/api/proposals/${encodeURIComponent(id)}/suggest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guidance, harness })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (statusEl) statusEl.textContent = `Suggestion failed: ${data.error || res.statusText}`;
+      return;
+    }
+    if (statusEl) statusEl.textContent = data.message || 'Suggestion recorded.';
+    await loadProposals();
+    await loadStatus();
+    await openProposalDetail(id);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Request failed: ${err.message}`;
+  }
+}
+
+async function submitIgnoreProposal(id) {
+  const reasonEl = document.getElementById('ignore-reason-input');
+  const ttlEl = document.getElementById('ignore-ttl-select');
+  const statusEl = document.getElementById('ignore-proposal-status');
+  const reason = reasonEl ? reasonEl.value.trim() : '';
+  const ttl = ttlEl ? ttlEl.value : '';
+  if (statusEl) statusEl.textContent = 'Recording suppression rule...';
+  try {
+    const res = await apiFetch(`/api/proposals/${encodeURIComponent(id)}/ignore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason, ttl })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (statusEl) statusEl.textContent = `Ignore failed: ${data.error || res.statusText}`;
+      return;
+    }
+    await loadProposals();
+    await loadStatus();
+    await openProposalDetail(id);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Request failed: ${err.message}`;
+  }
+}
+
+async function loadSuppressions() {
+  const container = document.getElementById('suppressions-container');
+  if (!container) return;
+  try {
+    const res = await apiFetch('/api/suppressions');
+    if (!res.ok) return;
+    const rules = await res.json();
+    if (!Array.isArray(rules) || rules.length === 0) {
+      container.innerHTML = '<div class="text-xs text-gray-500">No active suppression rules.</div>';
+      return;
+    }
+    container.innerHTML = rules.map(rule => `
+      <div class="flex flex-wrap items-center justify-between gap-2 p-2 bg-[#0d1117] border border-[#30363d] rounded">
+        <div>
+          <span class="font-mono text-gray-200">${escapeHtml(rule.controller_key || `${rule.namespace}/${rule.kind}/${rule.name}`)}</span>
+          ${rule.category ? `<span class="text-gray-400"> (${escapeHtml(rule.category)})</span>` : ''}
+          ${rule.reason ? `<div class="text-gray-400">${escapeHtml(rule.reason)}</div>` : ''}
+        </div>
+        <button type="button" data-action="delete-suppression" data-suppression-id="${escapeHtml(rule.id)}" class="px-2 py-1 bg-gray-800 hover:bg-gray-700 text-gray-200 rounded text-xs">Un-ignore</button>
+      </div>
+    `).join('');
+  } catch (err) {}
+}
+
+async function deleteSuppressionRule(id) {
+  if (!id) return;
+  try {
+    const res = await apiFetch(`/api/suppressions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      loadSuppressions();
+    }
+  } catch (err) {}
 }
 
 async function approveProposal(id) {
@@ -554,6 +891,7 @@ async function approveProposal(id) {
       alert(`Remediation proposal approved and queued for execution!`);
       loadProposals();
       loadStatus();
+      if (activeProposalID === id) openProposalDetail(id);
     } else {
       alert(`Approval error: ${data.error}`);
     }
@@ -1038,6 +1376,102 @@ async function testWebhookAlert() {
   } catch (err) {
     statusEl.textContent = `❌ Error: ${err.message}`;
     statusEl.className = 'mt-2 text-xs text-red-400';
+  }
+}
+
+async function saveBarkConfig() {
+  const splitCSV = raw => String(raw || '').split(',').map(v => v.trim()).filter(Boolean);
+  const url = document.getElementById('settings-bark-url')?.value.trim() || '';
+  const clearURL = Boolean(document.getElementById('settings-bark-clear-url')?.checked);
+  const keysRaw = document.getElementById('settings-bark-device-keys')?.value.trim() || '';
+  const clearKeys = Boolean(document.getElementById('settings-bark-clear-keys')?.checked);
+  const group = document.getElementById('settings-bark-group')?.value.trim() || '';
+  const sound = document.getElementById('settings-bark-sound')?.value.trim() || '';
+  const encKey = document.getElementById('settings-bark-enc-key')?.value || '';
+  const encIV = document.getElementById('settings-bark-enc-iv')?.value || '';
+  const clearEnc = Boolean(document.getElementById('settings-bark-clear-enc')?.checked);
+  const allowedHTTPS = splitCSV(document.getElementById('settings-bark-allowed-https')?.value || '');
+  const allowedInternal = splitCSV(document.getElementById('settings-bark-allowed-internal')?.value || '');
+  const statusEl = document.getElementById('test-bark-status');
+
+  const payload = {
+    clear_bark_url: clearURL,
+    clear_bark_device_keys: clearKeys,
+    clear_bark_encryption: clearEnc,
+    bark_group: group,
+    bark_sound: sound,
+    bark_allowed_https_hosts: allowedHTTPS,
+    bark_allowed_internal_hosts: allowedInternal
+  };
+  if (url) payload.bark_url = url;
+  if (keysRaw) payload.bark_device_keys = splitCSV(keysRaw);
+  if (encKey) payload.bark_encryption_key = encKey;
+  if (encIV) payload.bark_encryption_iv = encIV;
+
+  try {
+    const res = await apiFetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      if (statusEl) {
+        statusEl.textContent = `Bark config error: ${data.error || res.statusText}`;
+        statusEl.className = 'text-xs text-red-400';
+      }
+      return;
+    }
+    ['settings-bark-url', 'settings-bark-device-keys', 'settings-bark-enc-key', 'settings-bark-enc-iv'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.value = '';
+    });
+    ['settings-bark-clear-url', 'settings-bark-clear-keys', 'settings-bark-clear-enc'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.checked = false;
+    });
+    if (statusEl) {
+      statusEl.textContent = 'Bark notification settings saved.';
+      statusEl.className = 'text-xs text-emerald-400';
+    }
+    loadConfig();
+    loadStatus();
+  } catch (err) {
+    if (statusEl) {
+      statusEl.textContent = `Bark save error: ${err.message}`;
+      statusEl.className = 'text-xs text-red-400';
+    }
+  }
+}
+
+async function testBarkNotification() {
+  const url = document.getElementById('settings-bark-url')?.value.trim() || '';
+  const statusEl = document.getElementById('test-bark-status');
+  if (statusEl) {
+    statusEl.textContent = 'Dispatching Bark test push...';
+    statusEl.className = 'text-xs text-blue-400';
+  }
+  try {
+    const res = await apiFetch('/api/notify/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'bark', bark_url: url })
+    });
+    const data = await res.json();
+    if (res.ok) {
+      if (statusEl) {
+        statusEl.textContent = 'Bark test notification sent!';
+        statusEl.className = 'text-xs text-emerald-400';
+      }
+    } else if (statusEl) {
+      statusEl.textContent = `Bark delivery failed: ${data.error || res.statusText}`;
+      statusEl.className = 'text-xs text-red-400';
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.textContent = `Error: ${err.message}`;
+      statusEl.className = 'text-xs text-red-400';
+    }
   }
 }
 

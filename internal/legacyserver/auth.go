@@ -233,7 +233,7 @@ func (s *Server) authenticateRequest(r *http.Request) (string, bool) {
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isPublicEndpoint(r.URL.Path) {
+		if isPublicEndpoint(r.URL.Path) || wantsProposalBootstrapHTML(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -266,6 +266,42 @@ func isPublicEndpoint(path string) bool {
 		path == "/api/auth/logout" ||
 		path == "/api/webhooks/falco" ||
 		path == "/api/v1/webhooks/falco"
+}
+
+func isProposalDeepLinkPath(path string) (string, bool) {
+	trimmed := strings.TrimPrefix(path, "/")
+	if !strings.HasPrefix(trimmed, "proposals/") {
+		return "", false
+	}
+	id := strings.TrimPrefix(trimmed, "proposals/")
+	if id == "" || id == "." || id == ".." || len(id) > 128 || strings.ContainsRune(id, '/') {
+		return "", false
+	}
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return "", false
+	}
+	return id, true
+}
+
+func wantsProposalBootstrapHTML(r *http.Request) bool {
+	if r == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+		return false
+	}
+	if _, ok := isProposalDeepLinkPath(r.URL.Path); !ok {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+		return false
+	}
+	return !acceptsJSONOnly(r.Header.Get("Accept"))
+}
+
+func acceptsJSONOnly(accept string) bool {
+	lower := strings.ToLower(accept)
+	return strings.Contains(lower, "application/json") && !strings.Contains(lower, "text/html")
 }
 
 func rejectLegacyIdentityMiddleware(next http.Handler) http.Handler {

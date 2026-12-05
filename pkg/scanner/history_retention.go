@@ -29,12 +29,12 @@ func markHistoryResolved(entry HistoryEntry, now time.Time) HistoryEntry {
 // Legacy resolved rows receive a full grace period rather than immediate expiry.
 func pruneHistory(entries map[string]HistoryEntry, now time.Time) (int, bool, error) {
 	type candidate struct {
-		key  string
-		at   time.Time
-		size int
+		key     string
+		at      time.Time
+		estSize int
 	}
 	candidates := make([]candidate, 0)
-	removed, bytes, changed := 0, 0, false
+	removed, estBytes, changed := 0, 0, false
 	for key, entry := range entries {
 		if !entry.Resolved {
 			continue
@@ -53,14 +53,12 @@ func pruneHistory(entries map[string]HistoryEntry, now time.Time) (int, bool, er
 			changed = true
 			continue
 		}
-		data, err := json.MarshalIndent(entry, "    ", "  ")
-		if err != nil {
-			return 0, false, fmt.Errorf("measure inactive history: %w", err)
-		}
-		encodedKey, _ := json.Marshal(key)
-		size := len(data) + len(encodedKey) + 12
-		candidates = append(candidates, candidate{key, entry.ResolvedAt, size})
-		bytes += size
+		estSize := estimateHistoryEntryMaxBytes(key, entry)
+		candidates = append(candidates, candidate{key: key, at: entry.ResolvedAt, estSize: estSize})
+		estBytes += estSize
+	}
+	if len(candidates) <= maxInactiveHistoryEntries && estBytes <= maxInactiveHistoryBytes {
+		return removed, changed, nil
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].at.Equal(candidates[j].at) {
@@ -69,17 +67,78 @@ func pruneHistory(entries map[string]HistoryEntry, now time.Time) (int, bool, er
 		return candidates[i].at.Before(candidates[j].at)
 	})
 	remaining := len(candidates)
-	for _, c := range candidates {
-		if remaining <= maxInactiveHistoryEntries && bytes <= maxInactiveHistoryBytes {
-			break
-		}
+	keepStart := 0
+	for keepStart < len(candidates) && remaining > maxInactiveHistoryEntries {
+		c := candidates[keepStart]
 		delete(entries, c.key)
 		removed++
 		remaining--
-		bytes -= c.size
+		estBytes -= c.estSize
+		changed = true
+		keepStart++
+	}
+	if estBytes <= maxInactiveHistoryBytes {
+		return removed, changed, nil
+	}
+	exactBytes := 0
+	exactSizes := make([]int, len(candidates))
+	for i := keepStart; i < len(candidates); i++ {
+		c := candidates[i]
+		size, err := measureHistoryEntryBytes(c.key, entries[c.key])
+		if err != nil {
+			return 0, false, err
+		}
+		exactSizes[i] = size
+		exactBytes += size
+	}
+	for i := keepStart; i < len(candidates); i++ {
+		if exactBytes <= maxInactiveHistoryBytes {
+			break
+		}
+		delete(entries, candidates[i].key)
+		removed++
+		exactBytes -= exactSizes[i]
 		changed = true
 	}
 	return removed, changed, nil
+}
+
+func estimateHistoryEntryMaxBytes(key string, entry HistoryEntry) int {
+	// Conservative upper bound of indented JSON size without running redactor regexes.
+	// Worst-case JSON string escaping is bounded safely by 2x raw string byte lengths plus wrapper.
+	strBytes := len(key) + len(entry.Fingerprint) + len(entry.SchemaVersion)
+	if entry.Issue != nil {
+		issue := entry.Issue
+		strBytes += len(issue.ID) + len(issue.Namespace) + len(issue.Kind) + len(issue.Name) +
+			len(issue.TargetUID) + len(issue.TargetResourceVersion) + len(issue.Severity) +
+			len(issue.Category) + len(issue.Group) + len(issue.Summary) + len(issue.Details) +
+			len(issue.LogsSnippet) + len(issue.SpecSnippet) + len(issue.DocsURL) + len(issue.FoldKey)
+		if issue.Parent != nil {
+			strBytes += len(issue.Parent.Namespace) + len(issue.Parent.Kind) + len(issue.Parent.Name) + len(issue.Parent.UID)
+		}
+		for _, analyzer := range issue.AnalyzerNames {
+			strBytes += len(analyzer) + 12
+		}
+		for _, ev := range issue.Events {
+			strBytes += len(ev) + 16
+		}
+		for _, res := range issue.AffectedResources {
+			strBytes += len(res) + 16
+		}
+		for _, f := range issue.Report.Fields {
+			strBytes += len(f) + 12
+		}
+	}
+	return 1536 + strBytes*2
+}
+
+func measureHistoryEntryBytes(key string, entry HistoryEntry) (int, error) {
+	data, err := json.MarshalIndent(entry, "    ", "  ")
+	if err != nil {
+		return 0, fmt.Errorf("measure inactive history: %w", err)
+	}
+	encodedKey, _ := json.Marshal(key)
+	return len(data) + len(encodedKey) + 12, nil
 }
 
 func coverageHasError(c HistoryCoverage) bool {

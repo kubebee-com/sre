@@ -549,7 +549,7 @@ func (s *ClusterScanner) scanIngressSemantics(ctx context.Context, namespace str
 		}
 	}
 	if needsTLSSecretList {
-		if _, err := s.client.CoreV1().Secrets(namespace).List(ctx, ingressDependencyListOptions(ctx)); err != nil {
+		if _, err := s.client.CoreV1().Secrets(namespace).List(ctx, ingressDependencyListOptions(ctx)); err != nil && !apierrors.IsForbidden(err) {
 			return nil, fmt.Errorf("list ingress TLS Secrets: %w", err)
 		}
 	}

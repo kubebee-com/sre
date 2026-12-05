@@ -42,7 +42,8 @@ func TestParseHarnessKindDefaultsToCodex(t *testing.T) {
 func TestBuildCommandSpecCodexAndAgy(t *testing.T) {
 	cfg := Config{
 		Enabled:         true,
-		Model:           "gpt-6-luna",
+		SandboxMode:     SandboxModeLocal,
+		Model:           "gpt-test-model",
 		ReasoningEffort: "high",
 	}
 
@@ -54,7 +55,7 @@ func TestBuildCommandSpecCodexAndAgy(t *testing.T) {
 		t.Fatalf("codex binary = %q, want codex", codexPlan.Binary)
 	}
 	joined := strings.Join(codexPlan.Args, " ")
-	for _, want := range []string{"exec", "--sandbox read-only", "--model gpt-6-luna", `model_reasoning_effort="high"`} {
+	for _, want := range []string{"exec", "--skip-git-repo-check", "--sandbox read-only", "--model gpt-test-model", `model_reasoning_effort="high"`} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("codex plan args %q missing %q", joined, want)
 		}
@@ -68,6 +69,20 @@ func TestBuildCommandSpecCodexAndAgy(t *testing.T) {
 		t.Errorf("codex apply args %q missing workspace-write sandbox", strings.Join(codexApply.Args, " "))
 	}
 
+	k8sCfg := Config{
+		Enabled:         true,
+		SandboxMode:     SandboxModeK8sJob,
+		Model:           "gpt-test-model",
+		ReasoningEffort: "high",
+	}
+	codexK8s, err := BuildCommandSpec(k8sCfg, HarnessCodex, PhasePlan, "diagnose")
+	if err != nil {
+		t.Fatalf("codex k8s-job error = %v", err)
+	}
+	if !strings.Contains(strings.Join(codexK8s.Args, " "), "--sandbox danger-full-access") {
+		t.Errorf("codex k8s-job args %q missing danger-full-access", strings.Join(codexK8s.Args, " "))
+	}
+
 	agyPlan, err := BuildCommandSpec(cfg, HarnessAgy, PhasePlan, "diagnose")
 	if err != nil {
 		t.Fatalf("agy plan error = %v", err)
@@ -76,7 +91,7 @@ func TestBuildCommandSpecCodexAndAgy(t *testing.T) {
 		t.Fatalf("agy binary = %q, want agy", agyPlan.Binary)
 	}
 	agyJoined := strings.Join(agyPlan.Args, " ")
-	for _, want := range []string{"--print", "--mode plan", "--sandbox", "--output-format json", "--json-schema", "--model gpt-6-luna", "--effort high"} {
+	for _, want := range []string{"--print", "--mode plan", "--sandbox", "--output-format json", "--json-schema", "--model gpt-test-model", "--effort high"} {
 		if !strings.Contains(agyJoined, want) {
 			t.Errorf("agy plan args %q missing %q", agyJoined, want)
 		}
@@ -115,6 +130,12 @@ func TestBuildJobSpecSecurityAndRuntimeClass(t *testing.T) {
 		t.Fatal("expected pod RunAsNonRoot=true")
 	}
 	c := spec.Containers[0]
+	if spec.AutomountServiceAccountToken == nil || *spec.AutomountServiceAccountToken {
+		t.Fatal("expected AutomountServiceAccountToken=false when guardrail proxy is enabled")
+	}
+	if spec.EnableServiceLinks == nil || *spec.EnableServiceLinks {
+		t.Fatal("expected EnableServiceLinks=false when guardrail proxy is enabled")
+	}
 	if c.SecurityContext == nil || c.SecurityContext.ReadOnlyRootFilesystem == nil || !*c.SecurityContext.ReadOnlyRootFilesystem {
 		t.Fatal("expected container ReadOnlyRootFilesystem=true")
 	}
@@ -123,7 +144,22 @@ func TestBuildJobSpecSecurityAndRuntimeClass(t *testing.T) {
 	}
 	for _, env := range c.Env {
 		if env.Name == "GITOPS_TOKEN" {
-			t.Fatal("plan phase job must NOT mount GITOPS_TOKEN")
+			t.Fatal("untrusted agent container must NEVER mount GITOPS_TOKEN")
+		}
+		if env.Name == "OPENAI_API_KEY" && env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+			t.Fatal("untrusted agent container must NOT mount real OPENAI_API_KEY secret when proxy is enabled")
+		}
+	}
+	if len(spec.InitContainers) == 0 || spec.InitContainers[0].Name != "guardrail-proxy" {
+		t.Fatalf("expected guardrail-proxy native sidecar in InitContainers, got %+v", spec.InitContainers)
+	}
+	proxyContainer := spec.InitContainers[0]
+	if proxyContainer.RestartPolicy == nil || *proxyContainer.RestartPolicy != corev1.ContainerRestartPolicyAlways {
+		t.Fatal("expected guardrail-proxy to have RestartPolicy=Always native sidecar")
+	}
+	for _, env := range proxyContainer.Env {
+		if env.Name == "GITOPS_TOKEN" {
+			t.Fatal("plan phase guardrail-proxy must NOT mount GITOPS_TOKEN")
 		}
 	}
 
@@ -134,14 +170,19 @@ func TestBuildJobSpecSecurityAndRuntimeClass(t *testing.T) {
 	if applyJob.Spec.Template.Spec.ServiceAccountName != DefaultApplyServiceAccount {
 		t.Fatalf("apply ServiceAccountName = %q, want %q", applyJob.Spec.Template.Spec.ServiceAccountName, DefaultApplyServiceAccount)
 	}
-	foundGitOps := false
 	for _, env := range applyJob.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "GITOPS_TOKEN" {
+			t.Fatal("apply phase agent container must NOT receive GITOPS_TOKEN directly")
+		}
+	}
+	foundGitOps := false
+	for _, env := range applyJob.Spec.Template.Spec.InitContainers[0].Env {
 		if env.Name == "GITOPS_TOKEN" {
 			foundGitOps = true
 		}
 	}
 	if !foundGitOps {
-		t.Fatal("apply phase job should mount configured GITOPS_TOKEN secret")
+		t.Fatal("apply phase guardrail-proxy sidecar should mount configured GITOPS_TOKEN secret")
 	}
 }
 

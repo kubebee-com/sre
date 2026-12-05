@@ -9,6 +9,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 )
@@ -61,9 +62,14 @@ func (s *ClusterScanner) scanIngresses(ctx context.Context, namespace string) ([
 	}
 
 	// Fetch secrets in this namespace to cross-check TLS secrets.
+	secretAccessDenied := false
 	secrets, err := s.client.CoreV1().Secrets(namespace).List(ctx, ingressDependencyListOptions(ctx))
 	if err != nil {
-		return nil, fmt.Errorf("list Ingress TLS Secrets in namespace %q: %w", namespace, err)
+		if apierrors.IsForbidden(err) {
+			secretAccessDenied = true
+		} else {
+			return nil, fmt.Errorf("list Ingress TLS Secrets in namespace %q: %w", namespace, err)
+		}
 	}
 	secretMap := make(map[string]bool)
 	if secrets != nil {
@@ -103,22 +109,24 @@ func (s *ClusterScanner) scanIngresses(ctx context.Context, namespace string) ([
 			}
 		}
 
-		// 2. Check TLS Secrets
-		for _, tls := range ing.Spec.TLS {
-			if tls.SecretName != "" && !secretMap[tls.SecretName] {
-				issues = append(issues, &Issue{
-					ID:        generateIssueID(ing.Namespace, "Ingress", ing.Name, "TLSSecretMissing-"+tls.SecretName),
-					Namespace: ing.Namespace,
-					Kind:      "Ingress",
-					Name:      ing.Name,
-					Severity:  SeverityMedium,
-					Category:  CategoryIngressTLSSecretMissing,
-					Summary:   fmt.Sprintf("Ingress TLS secret '%s' not found", tls.SecretName),
-					Details: fmt.Sprintf("Ingress '%s' specifies TLS secret '%s' for hosts %v, but secret does not exist (cert-manager may be pending).",
-						ing.Name, tls.SecretName, tls.Hosts),
-					FirstObserved: ing.CreationTimestamp.Time,
-					LastObserved:  ing.CreationTimestamp.Time,
-				})
+		// 2. Check TLS Secrets (skip when cluster RBAC forbids Secrets access).
+		if !secretAccessDenied {
+			for _, tls := range ing.Spec.TLS {
+				if tls.SecretName != "" && !secretMap[tls.SecretName] {
+					issues = append(issues, &Issue{
+						ID:        generateIssueID(ing.Namespace, "Ingress", ing.Name, "TLSSecretMissing-"+tls.SecretName),
+						Namespace: ing.Namespace,
+						Kind:      "Ingress",
+						Name:      ing.Name,
+						Severity:  SeverityMedium,
+						Category:  CategoryIngressTLSSecretMissing,
+						Summary:   fmt.Sprintf("Ingress TLS secret '%s' not found", tls.SecretName),
+						Details: fmt.Sprintf("Ingress '%s' specifies TLS secret '%s' for hosts %v, but secret does not exist (cert-manager may be pending).",
+							ing.Name, tls.SecretName, tls.Hosts),
+						FirstObserved: ing.CreationTimestamp.Time,
+						LastObserved:  ing.CreationTimestamp.Time,
+					})
+				}
 			}
 		}
 	}

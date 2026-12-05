@@ -281,3 +281,154 @@ func TestHistoryRetentionPrunesStaleAndBloatedCoverageWhileKeepingNewestSuccessf
 		t.Fatal("pruning coverage allowed stale older report to resurrect finding")
 	}
 }
+
+func TestFileHistoryStoreList10kResolvedEntriesFastPath(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileHistoryStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileHistoryStore() error = %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC()
+	entries := make(map[string]HistoryEntry, 10000)
+	for i := 0; i < 10000; i++ {
+		key := fmt.Sprintf("fp-%05d", i)
+		entries[key] = HistoryEntry{
+			SchemaVersion: historySchemaVersion,
+			Fingerprint:   key,
+			FirstSeen:     now.Add(-2 * time.Hour),
+			LastSeen:      now.Add(-time.Hour),
+			Resolved:      true,
+			ResolvedAt:    now.Add(-30 * time.Minute),
+			Occurrences:   3,
+			Issue: &SanitizedIssue{
+				ID:        fmt.Sprintf("issue-%05d", i),
+				Namespace: "default",
+				Kind:      "Pod",
+				Name:      fmt.Sprintf("worker-%05d", i),
+				Severity:  SeverityMedium,
+				Category:  CategoryCrashLoop,
+				Group:     GroupFailures,
+				Summary:   "Container 'app' is in CrashLoopBackOff",
+				Details:   "Container exited with code 1; retrying after backoff",
+			},
+		}
+	}
+	store.mu.Lock()
+	store.entries = entries
+	store.mu.Unlock()
+
+	start := time.Now()
+	got, err := store.ListLimit(100)
+	listElapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ListLimit(100) error = %v", err)
+	}
+	if len(got) != 100 {
+		t.Fatalf("ListLimit(100) len = %d, want 100", len(got))
+	}
+	if listElapsed > 500*time.Millisecond {
+		t.Fatalf("ListLimit(100) over 10k resolved entries took %s, want < 500ms", listElapsed)
+	}
+
+	fullStart := time.Now()
+	all, err := store.List()
+	fullElapsed := time.Since(fullStart)
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(all) != 10000 {
+		t.Fatalf("List() len = %d, want 10000", len(all))
+	}
+	if fullElapsed > 500*time.Millisecond {
+		t.Fatalf("List() over 10k resolved entries took %s, want < 500ms", fullElapsed)
+	}
+
+	pruneStart := time.Now()
+	removed, err := store.PruneRetention(now)
+	pruneElapsed := time.Since(pruneStart)
+	if err != nil {
+		t.Fatalf("PruneRetention() error = %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("PruneRetention() removed = %d, want 0 within 10k/128MiB budget", removed)
+	}
+	if pruneElapsed > 500*time.Millisecond {
+		t.Fatalf("PruneRetention() over 10k resolved entries took %s, want < 500ms", pruneElapsed)
+	}
+}
+
+func TestControllerKeyAndIssueSignatureDeduplicateAcrossEphemeralPodsAndRollouts(t *testing.T) {
+	podRS1A := &Issue{
+		ID:        "pod-1",
+		Namespace: "prod",
+		Kind:      "Pod",
+		Name:      "payments-7d9c8f7b5f-abc12",
+		Category:  CategoryCrashLoop,
+		Summary:   "Container 'api' in pod payments-7d9c8f7b5f-abc12 is in CrashLoopBackOff",
+		Parent:    &ResourceRef{Namespace: "prod", Kind: "ReplicaSet", Name: "payments-7d9c8f7b5f"},
+	}
+	podRS2B := &Issue{
+		ID:        "pod-2",
+		Namespace: "prod",
+		Kind:      "Pod",
+		Name:      "payments-6b5d4c3b2a-xyz89",
+		Category:  CategoryCrashLoop,
+		Summary:   "Container 'api' in pod payments-6b5d4c3b2a-xyz89 is in CrashLoopBackOff",
+		Parent:    &ResourceRef{Namespace: "prod", Kind: "ReplicaSet", Name: "payments-6b5d4c3b2a"},
+	}
+	folded := FoldIssues([]*Issue{podRS1A, podRS2B})
+	if len(folded) != 1 {
+		t.Fatalf("FoldIssues() across ReplicaSet rollout len = %d, want 1", len(folded))
+	}
+	if got := ControllerKey(podRS1A); got != "prod/Deployment/payments" {
+		t.Fatalf("ControllerKey(podRS1A) = %q, want prod/Deployment/payments", got)
+	}
+	if ControllerKey(podRS2B) != ControllerKey(podRS1A) || ControllerKey(folded[0]) != ControllerKey(podRS1A) {
+		t.Fatalf("controller keys differed: %q vs %q vs folded %q", ControllerKey(podRS1A), ControllerKey(podRS2B), ControllerKey(folded[0]))
+	}
+	if IssueSignature(podRS1A) != IssueSignature(podRS2B) || IssueSignature(podRS1A) != IssueSignature(folded[0]) {
+		t.Fatalf("issue signatures differed across rollout/folding: %q vs %q vs %q", IssueSignature(podRS1A), IssueSignature(podRS2B), IssueSignature(folded[0]))
+	}
+}
+
+func TestControllerRefCronJobAndWarningEventNormalization(t *testing.T) {
+	jobPod1 := &Issue{
+		ID:        "job-pod-1",
+		Namespace: "ops",
+		Kind:      "Pod",
+		Name:      "nightly-backup-29384711-abc12",
+		Category:  CategoryWarningEvent,
+		Summary:   "Warning event BackOff for Pod nightly-backup-29384711-abc12",
+	}
+	jobPod2 := &Issue{
+		ID:        "job-pod-2",
+		Namespace: "ops",
+		Kind:      "Pod",
+		Name:      "nightly-backup-29384712-xyz89",
+		Category:  CategoryWarningEvent,
+		Summary:   "Warning event BackOff for Pod nightly-backup-29384712-xyz89",
+	}
+	if got := ControllerKey(jobPod1); got != "ops/CronJob/nightly-backup" {
+		t.Fatalf("ControllerKey(jobPod1) = %q, want ops/CronJob/nightly-backup", got)
+	}
+	if ControllerKey(jobPod2) != ControllerKey(jobPod1) {
+		t.Fatalf("CronJob pod controller keys differed: %q vs %q", ControllerKey(jobPod1), ControllerKey(jobPod2))
+	}
+	if IssueSignature(jobPod1) != IssueSignature(jobPod2) {
+		t.Fatalf("CronJob pod warning signatures differed: %q vs %q", IssueSignature(jobPod1), IssueSignature(jobPod2))
+	}
+}
+
+func TestIsIgnorableContainerLogErrorCoversWaitingAndMissingPrevious(t *testing.T) {
+	if !isIgnorableContainerLogError(fmt.Errorf("container \"app\" in pod \"web\" is waiting to start: ContainerCreating")) {
+		t.Fatal("expected ContainerCreating waiting error to be ignorable")
+	}
+	if !isIgnorableContainerLogError(fmt.Errorf("previous terminated container \"app\" in pod \"web\" not found")) {
+		t.Fatal("expected missing previous container error to be ignorable")
+	}
+	if isIgnorableContainerLogError(fmt.Errorf("apiserver internal error 500")) {
+		t.Fatal("did not expect 500 error to be ignorable")
+	}
+}

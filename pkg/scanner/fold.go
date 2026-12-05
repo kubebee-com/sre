@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -200,17 +201,12 @@ func issueFoldKeyAndPattern(issue *Issue) (string, string) {
 
 	var scope string
 	switch {
-	case issue.Parent != nil && strings.TrimSpace(issue.Parent.Name) != "":
-		parentNS := strings.TrimSpace(issue.Parent.Namespace)
-		if parentNS == "" {
-			parentNS = ns
-		}
-		parentKind := strings.TrimSpace(issue.Parent.Kind)
-		parentName := strings.TrimSpace(issue.Parent.Name)
+	case ControllerRef(issue) != nil && (issue.Parent != nil && strings.TrimSpace(issue.Parent.Name) != ""):
+		ctrl := ControllerRef(issue)
 		if issue.Category == CategorySecurityPrivilege {
 			pattern = "security-privilege"
 		}
-		scope = fmt.Sprintf("owner:%s:%s/%s:%s", parentNS, parentKind, parentName, pattern)
+		scope = fmt.Sprintf("owner:%s:%s/%s:%s", normalizeScopeNS(ctrl.Namespace, ns), ctrl.Kind, ctrl.Name, normalizeSignaturePattern(issue))
 	case categoryFoldsAcrossNamespace(issue.Category):
 		scopePattern := pattern
 		if issue.Category == CategoryWarningEvent {
@@ -376,4 +372,142 @@ func formatAffectedResource(issue *Issue) string {
 		return issue.Namespace + "/" + issue.Name
 	}
 	return issue.Name
+}
+
+var (
+	foldedSummaryPrefixPattern = regexp.MustCompile(`^[^:]+ \(\d+ similar [^)]+ findings\): `)
+	foldedPeerPrefixPattern    = regexp.MustCompile(`^\d+ [A-Za-z0-9]+ resources \([^)]+\): `)
+	restartedCountPattern      = regexp.MustCompile(`\brestarted \d+ times\b`)
+	cronJobSuffixPattern       = regexp.MustCompile(`^(.+)-[0-9]{7,10}$`)
+	podTemplateHashPattern     = regexp.MustCompile(`^(.+)-([a-z0-9]{6,10})$`)
+	podHashSuffixPattern       = regexp.MustCompile(`^(.+)-([a-z0-9]{6,10})-[a-z0-9]{5}$`)
+	cronPodSuffixPattern       = regexp.MustCompile(`^(.+)-[0-9]{7,10}-[a-z0-9]{5}$`)
+)
+
+func normalizeScopeNS(preferred, fallback string) string {
+	preferred = strings.TrimSpace(preferred)
+	if preferred != "" {
+		return preferred
+	}
+	return fallback
+}
+
+func looksLikeK8sHash(token string) bool {
+	digits := 0
+	for i := 0; i < len(token); i++ {
+		if token[i] >= '0' && token[i] <= '9' {
+			digits++
+		}
+	}
+	return digits >= 2
+}
+
+// ControllerRef resolves the owning workload controller for an issue when
+// available (canonicalizing Deployment-owned ReplicaSets and CronJob-owned Jobs)
+// or falls back to the target resource itself.
+func ControllerRef(issue *Issue) *ResourceRef {
+	if issue == nil {
+		return nil
+	}
+	ns := strings.TrimSpace(issue.Namespace)
+	if issue.Parent != nil && strings.TrimSpace(issue.Parent.Name) != "" {
+		parentNS := normalizeScopeNS(issue.Parent.Namespace, ns)
+		kind := strings.TrimSpace(issue.Parent.Kind)
+		name := strings.TrimSpace(issue.Parent.Name)
+		switch kind {
+		case "ReplicaSet":
+			if m := podTemplateHashPattern.FindStringSubmatch(name); len(m) == 3 && looksLikeK8sHash(m[2]) {
+				return &ResourceRef{Namespace: parentNS, Kind: "Deployment", Name: m[1]}
+			}
+		case "Job":
+			if m := cronJobSuffixPattern.FindStringSubmatch(name); len(m) == 2 {
+				return &ResourceRef{Namespace: parentNS, Kind: "CronJob", Name: m[1]}
+			}
+		}
+		return &ResourceRef{
+			Namespace: parentNS,
+			Kind:      kind,
+			Name:      name,
+			UID:       strings.TrimSpace(issue.Parent.UID),
+		}
+	}
+	kind := strings.TrimSpace(issue.Kind)
+	name := strings.TrimSpace(issue.Name)
+	if kind == "ReplicaSet" {
+		if m := podTemplateHashPattern.FindStringSubmatch(name); len(m) == 3 && looksLikeK8sHash(m[2]) {
+			return &ResourceRef{Namespace: ns, Kind: "Deployment", Name: m[1]}
+		}
+	}
+	if kind == "Job" {
+		if m := cronJobSuffixPattern.FindStringSubmatch(name); len(m) == 2 {
+			return &ResourceRef{Namespace: ns, Kind: "CronJob", Name: m[1]}
+		}
+	}
+	if kind == "Pod" {
+		if m := cronPodSuffixPattern.FindStringSubmatch(name); len(m) == 2 {
+			return &ResourceRef{Namespace: ns, Kind: "CronJob", Name: m[1]}
+		}
+		if m := podHashSuffixPattern.FindStringSubmatch(name); len(m) == 3 && looksLikeK8sHash(m[2]) {
+			return &ResourceRef{Namespace: ns, Kind: "Deployment", Name: m[1]}
+		}
+	}
+	if kind == "" && name == "" {
+		return nil
+	}
+	return &ResourceRef{
+		Namespace: ns,
+		Kind:      kind,
+		Name:      name,
+		UID:       strings.TrimSpace(issue.TargetUID),
+	}
+}
+
+// ControllerKey returns a canonical controller/resource identity string suitable
+// for deduplicating proposals and matching persistent suppressions across pod
+// restarts or ReplicaSet rollouts.
+func ControllerKey(issue *Issue) string {
+	ref := ControllerRef(issue)
+	if ref == nil {
+		return ""
+	}
+	ns := strings.TrimSpace(ref.Namespace)
+	if ns == "" {
+		ns = "_cluster"
+	}
+	return fmt.Sprintf("%s/%s/%s", ns, strings.TrimSpace(ref.Kind), strings.TrimSpace(ref.Name))
+}
+
+func normalizeSignaturePattern(issue *Issue) string {
+	if issue == nil {
+		return ""
+	}
+	if issue.Category == CategoryWarningEvent {
+		if reason := extractWarningEventReason(issue); reason != "" {
+			return "WarningEvent:" + reason
+		}
+	}
+	if issue.Category == CategorySecurityPrivilege {
+		return "security-privilege"
+	}
+	pattern := normalizeFoldPattern(issue)
+	pattern = foldedSummaryPrefixPattern.ReplaceAllString(pattern, "")
+	pattern = foldedPeerPrefixPattern.ReplaceAllString(pattern, "")
+	if issue.Parent != nil && strings.TrimSpace(issue.Parent.Name) != "" {
+		pattern = strings.ReplaceAll(pattern, issue.Parent.Name, "<parent>")
+	}
+	pattern = restartedCountPattern.ReplaceAllString(pattern, "restarted <n> times")
+	return strings.TrimSpace(pattern)
+}
+
+// IssueSignature computes a stable deduplication and suppression signature for
+// an issue across ephemeral pod recreations, rollouts, and issue folding.
+func IssueSignature(issue *Issue) string {
+	if issue == nil {
+		return ""
+	}
+	ctrlKey := ControllerKey(issue)
+	pattern := normalizeSignaturePattern(issue)
+	raw := fmt.Sprintf("sig/v1|%s|%s|%s", ctrlKey, strings.TrimSpace(string(issue.Category)), pattern)
+	sum := sha256.Sum256([]byte(raw))
+	return fmt.Sprintf("%s|%s|%s", ctrlKey, strings.TrimSpace(string(issue.Category)), hex.EncodeToString(sum[:8]))
 }

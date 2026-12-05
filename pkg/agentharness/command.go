@@ -38,7 +38,15 @@ func BuildCommandSpec(cfg Config, harness HarnessKind, phase Phase, prompt strin
 		if phase == PhaseApply {
 			sandboxFlag = "workspace-write"
 		}
-		args := []string{"exec", "--sandbox", sandboxFlag}
+		if norm.SandboxMode == SandboxModeK8sJob {
+			// Inside hardened Kubernetes sandbox Jobs (gVisor/microVM +
+			// ReadOnlyRootFilesystem + AutomountServiceAccountToken=false +
+			// LD_PRELOAD + guardrail-proxy + CiliumNetPol + RBAC), Codex's
+			// inner Landlock/bwrap sandbox cannot reach loopback 127.0.0.1
+			// guardrail proxies and fails under unprivileged drop-ALL caps.
+			sandboxFlag = "danger-full-access"
+		}
+		args := []string{"exec", "--skip-git-repo-check", "--sandbox", sandboxFlag}
 		if model := strings.TrimSpace(norm.Model); model != "" {
 			args = append(args, "--model", model)
 		}
@@ -91,29 +99,39 @@ func BuildContainerCommand(cfg Config, harness HarnessKind, phase Phase, promptF
 	if strings.TrimSpace(promptFilePath) == "" {
 		promptFilePath = "/etc/sre-solver/prompt.txt"
 	}
-	if harness == HarnessAgy {
-		// `agy --print` reads its prompt from positional text or stdin; pass
-		// file content via shell redirection so nothing leaks in argv.
-		quotedArgs := shellJoin(append([]string{spec.Binary}, spec.Args...))
-		return []string{"/bin/sh", "-ec", fmt.Sprintf("exec %s < %s", quotedArgs, shellQuote(promptFilePath))}, nil
-	}
-	// `codex exec ... -` reads prompt directly from stdin.
+	// Source /usr/local/bin/sre-sandbox-init when present so the agent
+	// container configures its loopback proxy kubeconfig, git credentials, and
+	// MCP definitions without needing root or secret mounts.
 	quotedArgs := shellJoin(append([]string{spec.Binary}, spec.Args...))
-	return []string{"/bin/sh", "-ec", fmt.Sprintf("exec %s < %s", quotedArgs, shellQuote(promptFilePath))}, nil
+	script := fmt.Sprintf(
+		"if [ -x /usr/local/bin/sre-sandbox-init ]; then . /usr/local/bin/sre-sandbox-init; fi; exec %s < %s",
+		quotedArgs,
+		shellQuote(promptFilePath),
+	)
+	return []string{"/bin/sh", "-ec", script}, nil
 }
 
 // BuildPlanPrompt builds the read-only investigation & solution-creation prompt
 // for Phase 1.
 func BuildPlanPrompt(issue *scanner.Issue, gitopsRepo string, secretValues ...string) string {
+	return BuildPlanPromptWithRequest(SolutionRequest{Issue: issue}, gitopsRepo, secretValues...)
+}
+
+// BuildPlanPromptWithRequest builds the Phase 1 read-only investigation prompt,
+// optionally including prior proposal context and human guidance ("Suggest
+// different action").
+func BuildPlanPromptWithRequest(req SolutionRequest, gitopsRepo string, secretValues ...string) string {
 	redactor := sanitizer.RedactorForSecrets(secretValues...)
 	var b strings.Builder
 	b.WriteString("You are Kubebee SRE's autonomous investigation agent running in READ-ONLY planning mode.\n")
-	b.WriteString("DO NOT mutate the Kubernetes cluster, delete resources, or push commits.\n")
-	b.WriteString("Inspect the cluster using read-only kubectl commands (get, describe, logs, events) to find the verified root cause and produce a concrete, minimal, safe remediation solution for human approval.\n\n")
+	b.WriteString("DO NOT mutate the Kubernetes cluster, delete resources, read Secrets/exec/portforward, or push Git commits.\n")
+	b.WriteString("Inspect the cluster using read-only kubectl commands (get, describe, logs, events) and any mounted SRE skills/MCPs (/usr/local/share/sre-skills/) to find the verified root cause and produce a concrete, minimal, safe remediation solution for human approval.\n\n")
 	if strings.TrimSpace(gitopsRepo) != "" {
-		b.WriteString("GitOps repository: " + redactor.SanitizeText(gitopsRepo) + "\n\n")
+		b.WriteString("GitOps repository (read-only checkout at /workspace/gitops when mounted): " + redactor.SanitizeText(gitopsRepo) + "\n")
+		b.WriteString("Inspect manifests under /workspace/gitops (or read-only remote) when proposing GitOps changes.\n\n")
 	}
-	if issue != nil {
+	if req.Issue != nil {
+		issue := req.Issue
 		b.WriteString("=== ISSUE CONTEXT ===\n")
 		b.WriteString(fmt.Sprintf("ID: %s\n", redactor.SanitizeText(issue.ID)))
 		b.WriteString(fmt.Sprintf("Namespace: %s\n", redactor.SanitizeText(issue.Namespace)))
@@ -134,9 +152,38 @@ func BuildPlanPrompt(issue *scanner.Issue, gitopsRepo string, secretValues ...st
 		}
 		b.WriteString("=====================\n\n")
 	}
+	if strings.TrimSpace(req.UserGuidance) != "" || strings.TrimSpace(req.PreviousPlan) != "" || strings.TrimSpace(req.PreviousSummary) != "" {
+		b.WriteString("=== PREVIOUS PROPOSAL & OPERATOR GUIDANCE ===\n")
+		if req.Revision > 0 {
+			b.WriteString(fmt.Sprintf("Revision Attempt: %d\n", req.Revision))
+		}
+		if strings.TrimSpace(req.PreviousSummary) != "" {
+			b.WriteString("Previous Summary: " + redactor.SanitizeText(req.PreviousSummary) + "\n")
+		}
+		if strings.TrimSpace(req.PreviousRootCause) != "" {
+			b.WriteString("Previous Root Cause: " + redactor.SanitizeText(req.PreviousRootCause) + "\n")
+		}
+		if strings.TrimSpace(req.PreviousPlan) != "" {
+			b.WriteString("Previous Remediation Plan:\n" + redactor.SanitizeText(req.PreviousPlan) + "\n")
+		}
+		if len(req.PreviousCommands) > 0 {
+			b.WriteString("Previous Proposed Commands:\n")
+			for _, cmd := range req.PreviousCommands {
+				b.WriteString("- " + redactor.SanitizeText(cmd) + "\n")
+			}
+		}
+		if strings.TrimSpace(req.PreviousPatch) != "" {
+			b.WriteString("Previous GitOps Patch:\n" + redactor.SanitizeText(req.PreviousPatch) + "\n")
+		}
+		if strings.TrimSpace(req.UserGuidance) != "" {
+			b.WriteString("\nHuman Operator Guidance ('Suggest different action'):\n" + redactor.SanitizeText(req.UserGuidance) + "\n")
+		}
+		b.WriteString("Revise the investigation cleanly according to the operator's guidance and propose an alternative concrete solution.\n")
+		b.WriteString("=============================================\n\n")
+	}
 	b.WriteString("Return ONLY a single valid JSON object matching this schema:\n")
 	b.WriteString(solutionJSONSchema + "\n")
-	b.WriteString("Use action_type=\"AgentRemediation\" when executing the proposed_commands/gitops_patch requires agent execution upon human approval.\n")
+	b.WriteString("Use action_type=\"AgentRemediation\" when executing the proposed_commands requires agent execution upon human approval, or action_type=\"GitOpsPR\" when submitting a GitOps PR upon human approval is sufficient.\n")
 	return b.String()
 }
 
@@ -145,7 +192,7 @@ func BuildApplyPrompt(req ApplyRequest, gitopsRepo string, secretValues ...strin
 	redactor := sanitizer.RedactorForSecrets(secretValues...)
 	var b strings.Builder
 	b.WriteString("You are Kubebee SRE's execution agent running an EXPLICITLY HUMAN-APPROVED remediation.\n")
-	b.WriteString("Execute ONLY the approved plan and commands below. Do not expand scope, force-delete namespaces/PVCs, or touch unrelated workloads.\n\n")
+	b.WriteString("Execute ONLY the approved plan and commands below. Do not expand scope, read Secrets, exec into pods, force-delete resources, push directly to main/master, or touch unrelated workloads.\n\n")
 	b.WriteString(fmt.Sprintf("Proposal ID: %s\n", redactor.SanitizeText(req.ProposalID)))
 	b.WriteString(fmt.Sprintf("Approved By: %s\n", redactor.SanitizeText(req.ApprovedBy)))
 	b.WriteString(fmt.Sprintf("Target: %s %s/%s\n", redactor.SanitizeText(req.Kind), redactor.SanitizeText(req.Namespace), redactor.SanitizeText(req.Name)))
@@ -165,6 +212,10 @@ func BuildApplyPrompt(req ApplyRequest, gitopsRepo string, secretValues ...strin
 	}
 	if strings.TrimSpace(req.GitOpsPatch) != "" {
 		b.WriteString(fmt.Sprintf("\nApproved GitOps Patch:\n%s\n", redactor.SanitizeText(req.GitOpsPatch)))
+		b.WriteString("\nGitOps PR Workflow Rules:\n")
+		b.WriteString("- Use the GitOps working copy at /workspace/gitops.\n")
+		b.WriteString("- Create a dedicated branch prefixed with sre-fix/ (never commit or push directly to main/master).\n")
+		b.WriteString("- Commit the approved change, push the branch via the guardrail GitOps remote, and open a PR using `/usr/local/bin/sre-gitops-pr` or `POST ${SRE_GITOPS_PROXY_URL}/gitops/pr`.\n")
 	}
 	if strings.TrimSpace(req.VerificationPlan) != "" {
 		b.WriteString(fmt.Sprintf("\nVerification Steps:\n%s\n", redactor.SanitizeText(req.VerificationPlan)))
@@ -172,7 +223,7 @@ func BuildApplyPrompt(req ApplyRequest, gitopsRepo string, secretValues ...strin
 	if strings.TrimSpace(req.RollbackPlan) != "" {
 		b.WriteString(fmt.Sprintf("\nRollback Plan (if verification fails):\n%s\n", redactor.SanitizeText(req.RollbackPlan)))
 	}
-	b.WriteString("\nAfter executing and verifying, output a concise summary of actions taken and verification results.\n")
+	b.WriteString("\nVerify target workload health after remediation (e.g. kubectl get/rollout status/events) and output a concise summary of actions taken, PR URL (if any), and live verification results.\n")
 	return b.String()
 }
 

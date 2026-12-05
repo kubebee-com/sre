@@ -76,9 +76,11 @@ func TestAgentSolverSolveApproveAndRejectFlow(t *testing.T) {
 
 	k8sClient := fake.NewSimpleClientset()
 	executor := remediation.NewExecutorWithAgent(k8sClient, runner)
-	engine := remediation.NewEngineWithOptions(k8sClient, remediation.EngineOptions{
+	engine := remediation.NewEngineWithVerificationOptions(k8sClient, remediation.EngineOptions{
 		Store:    remediation.NewMemoryProposalStore(),
 		Executor: executor,
+	}, remediation.EngineVerificationOptions{
+		VerificationTimeout: 100 * time.Millisecond,
 	})
 	defer func() { _ = engine.Close() }()
 
@@ -137,7 +139,8 @@ func TestAgentSolverSolveApproveAndRejectFlow(t *testing.T) {
 		runner.mu.Lock()
 		n := len(runner.applyCalls)
 		runner.mu.Unlock()
-		if n > 0 {
+		current, ok := engine.GetProposal(prop1.ID)
+		if n > 0 && ok && current.Status == remediation.StatusCompleted {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)

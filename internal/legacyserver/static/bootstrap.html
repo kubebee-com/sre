@@ -101,6 +101,11 @@
         if (res.ok) {
           const cfg = await res.json();
           if (cfg.oidc_enabled) {
+            const ssoBtn = document.getElementById('sso-button');
+            const nextTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
+            if (ssoBtn && nextTarget && nextTarget !== '/') {
+              ssoBtn.href = `/auth/login?next=${encodeURIComponent(nextTarget)}`;
+            }
             document.getElementById('sso-container').classList.remove('hidden');
             if (cfg.provider_name) {
               document.getElementById('sso-btn-text').textContent = `Sign in with ${cfg.provider_name} SSO`;

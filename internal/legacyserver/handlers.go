@@ -18,6 +18,7 @@ import (
 	"github.com/kubebee-com/sre/pkg/agentharness"
 	"github.com/kubebee-com/sre/pkg/buildinfo"
 	"github.com/kubebee-com/sre/pkg/falco"
+	"github.com/kubebee-com/sre/pkg/notifier"
 	"github.com/kubebee-com/sre/pkg/remediation"
 	"github.com/kubebee-com/sre/pkg/sanitizer"
 	"github.com/kubebee-com/sre/pkg/scanner"
@@ -270,6 +271,17 @@ func (s *Server) statusSettings() StatusSettings {
 	if s.notifier != nil {
 		settings.WebhookConfigured = s.notifier.HasWebhookURL()
 	}
+	if s.bark != nil {
+		settings.BarkConfigured = s.bark.HasBarkConfig()
+		settings.BarkURLDisplay = s.bark.MaskedURL()
+		settings.BarkTargets = s.bark.MaskedTargets()
+		group, sound, encrypted, allowedHTTPS, allowedInternal := s.bark.Settings()
+		settings.BarkGroup = group
+		settings.BarkSound = sound
+		settings.BarkEncrypted = encrypted
+		settings.BarkAllowedHTTPSHosts = allowedHTTPS
+		settings.BarkAllowedInternalHosts = allowedInternal
+	}
 	return settings
 }
 
@@ -480,6 +492,7 @@ func (s *Server) handleIssueAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	extendAgentWriteDeadline(w, s.agentSolver)
 	solution, err := s.agentSolver.CreateSolution(r.Context(), issue, harness)
 	if err != nil {
 		s.writeError(w, http.StatusBadGateway, s.redactor.SanitizeText(err.Error()))
@@ -519,8 +532,16 @@ func (s *Server) handleProposalAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	// Expected: /api/proposals/{id}/{action}
-	if len(parts) < 4 {
+	// Expected: /api/proposals/{id} or /api/proposals/{id}/{action}
+	if len(parts) == 3 {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.handleGetProposalDetail(w, r, parts[2])
+		return
+	}
+	if len(parts) != 4 {
 		http.NotFound(w, r)
 		return
 	}
@@ -578,9 +599,321 @@ func (s *Server) handleProposalAction(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeJSON(w, http.StatusOK, s.sanitizeProposalResponse(proposal))
 
+	case "suggest":
+		s.handleSuggestProposal(w, r, id)
+
+	case "ignore":
+		s.handleIgnoreProposal(w, r, id)
+
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *Server) handleGetProposalDetail(w http.ResponseWriter, r *http.Request, id string) {
+	proposal, ok := s.engine.GetProposal(id)
+	if !ok || proposal == nil {
+		s.writeError(w, http.StatusNotFound, "proposal not found")
+		return
+	}
+
+	sanitizedProposal := s.sanitizeProposalResponse(proposal)
+	matchedIssue := s.findIssueForProposal(proposal)
+	var sanitizedIssue *scanner.SanitizedIssue
+	if matchedIssue != nil {
+		sanitizedIssue = scanner.SanitizeIssueWithRedactor(matchedIssue, s.redactor)
+	}
+
+	evidence := map[string]interface{}{
+		"target": fmt.Sprintf("%s/%s/%s", proposal.Namespace, proposal.Kind, proposal.Name),
+	}
+	if sanitizedIssue != nil {
+		evidence["details"] = sanitizedIssue.Details
+		evidence["logs_snippet"] = sanitizedIssue.LogsSnippet
+		evidence["events"] = sanitizedIssue.Events
+		evidence["spec_snippet"] = sanitizedIssue.SpecSnippet
+		evidence["affected_resources"] = sanitizedIssue.AffectedResources
+		evidence["occurrence_count"] = sanitizedIssue.OccurrenceCount
+		evidence["docs_url"] = sanitizedIssue.DocsURL
+		evidence["analyzer_names"] = sanitizedIssue.AnalyzerNames
+		evidence["first_observed"] = sanitizedIssue.FirstObserved
+		evidence["last_observed"] = sanitizedIssue.LastObserved
+		evidence["fold_key"] = sanitizedIssue.FoldKey
+	}
+
+	diffPlan := map[string]interface{}{}
+	if sanitizedProposal.Diagnosis != nil {
+		d := sanitizedProposal.Diagnosis
+		diffPlan["summary"] = d.Summary
+		diffPlan["root_cause"] = d.RootCause
+		diffPlan["severity"] = d.Severity
+		diffPlan["action_type"] = d.ActionType
+		diffPlan["remediation_plan"] = d.RemediationPlan
+		diffPlan["proposed_command"] = d.ProposedCommand
+		diffPlan["proposed_commands"] = d.ProposedCommands
+		diffPlan["gitops_patch"] = d.GitOpsPatch
+		diffPlan["target_image"] = d.TargetImage
+		diffPlan["target_version"] = d.TargetVersion
+		diffPlan["target_replicas"] = d.TargetReplicas
+		diffPlan["verification_plan"] = d.VerificationPlan
+		diffPlan["rollback_plan"] = d.RollbackPlan
+		diffPlan["agent_harness"] = d.AgentHarness
+		diffPlan["sandbox_runtime"] = d.SandboxRuntime
+		diffPlan["provider_name"] = d.ProviderName
+		diffPlan["confidence_score"] = d.ConfidenceScore
+		diffPlan["agent_job_name"] = d.AgentJobName
+	}
+
+	auditEvents, _ := s.engine.ListAuditEvents(proposal.ID)
+	redactedAudit := make([]remediation.AuditEvent, 0, len(auditEvents))
+	for _, ev := range auditEvents {
+		ev.Actor = s.redactor.SanitizeText(ev.Actor)
+		ev.Reason = s.redactor.SanitizeText(ev.Reason)
+		ev.Message = s.redactor.SanitizeText(ev.Message)
+		redactedAudit = append(redactedAudit, ev)
+	}
+
+	actions := map[string]bool{
+		"can_approve": proposal.Status == remediation.StatusPending,
+		"can_suggest": proposal.Status == remediation.StatusPending || proposal.Status == remediation.StatusRejected,
+		"can_ignore":  proposal.Status != remediation.StatusExecuting && proposal.Status != remediation.StatusIgnored,
+		"can_reject":  proposal.Status == remediation.StatusPending,
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"proposal":     sanitizedProposal,
+		"issue":        sanitizedIssue,
+		"evidence":     evidence,
+		"diff_plan":    diffPlan,
+		"audit_events": redactedAudit,
+		"actions":      actions,
+	})
+}
+
+func (s *Server) findIssueForProposal(proposal *remediation.Proposal) *scanner.Issue {
+	if proposal == nil {
+		return nil
+	}
+	if issue := s.findActiveIssueByID(proposal.IssueID); issue != nil {
+		return issue
+	}
+	for _, issue := range s.issueSnapshot() {
+		if issue == nil {
+			continue
+		}
+		if issue.Namespace == proposal.Namespace && issue.Kind == proposal.Kind && issue.Name == proposal.Name {
+			if proposal.Category == "" || string(issue.Category) == proposal.Category {
+				return issue
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleSuggestProposal(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !requireJSONContentType(w, r) {
+		return
+	}
+	var req struct {
+		Guidance string `json:"guidance"`
+		Harness  string `json:"harness"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	guidance := strings.TrimSpace(req.Guidance)
+	if guidance == "" {
+		s.writeError(w, http.StatusBadRequest, "suggestion guidance is required")
+		return
+	}
+	if utf8.RuneCountInString(guidance) > 4096 {
+		s.writeError(w, http.StatusBadRequest, "suggestion guidance exceeds maximum length")
+		return
+	}
+	resolvedHarness := strings.TrimSpace(req.Harness)
+	if resolvedHarness != "" && s.agentSolver != nil {
+		h, err := s.agentSolver.Config().ResolveHarness(resolvedHarness)
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		resolvedHarness = string(h)
+	}
+	actor := requestActor(s, r)
+	if actor == "" {
+		s.writeError(w, http.StatusUnauthorized, "authenticated actor is required")
+		return
+	}
+
+	proposal, err := s.engine.SuggestAction(id, actor, guidance)
+	if err != nil {
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, remediation.ErrActorRequired):
+			status = http.StatusUnauthorized
+		case errors.Is(err, remediation.ErrProposalNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, remediation.ErrProposalExpired), errors.Is(err, remediation.ErrInvalidTransition), errors.Is(err, remediation.ErrStalePrecondition):
+			status = http.StatusConflict
+		}
+		s.writeError(w, status, s.redactor.SanitizeText(err.Error()))
+		return
+	}
+
+	reInvestigated := false
+	if s.reSolveProposal != nil {
+		extendAgentWriteDeadline(w, s.agentSolver)
+		if err := s.reSolveProposal(r.Context(), id, guidance, resolvedHarness, actor); err != nil {
+			s.writeOperationError(w, r, http.StatusBadGateway, s.redactor.SanitizeText(err.Error()), err)
+			return
+		}
+		reInvestigated = true
+		if latest, ok := s.engine.GetProposal(id); ok && latest != nil {
+			proposal = latest
+		}
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"proposal":                   s.sanitizeProposalResponse(proposal),
+		"re_investigation_triggered": reInvestigated,
+		"message":                    "Suggestion captured and AI re-investigation queued",
+	})
+}
+
+func (s *Server) handleIgnoreProposal(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Reason     string `json:"reason"`
+		TTL        string `json:"ttl"`
+		TTLSeconds int64  `json:"ttl_seconds"`
+	}
+	if r.ContentLength != 0 {
+		if !requireJSONContentType(w, r) {
+			return
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+	}
+	var ttlDuration time.Duration
+	if strings.TrimSpace(req.TTL) != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(req.TTL))
+		if err != nil || parsed < 0 {
+			s.writeError(w, http.StatusBadRequest, "invalid ignore ttl duration")
+			return
+		}
+		ttlDuration = parsed
+	} else if req.TTLSeconds < 0 {
+		s.writeError(w, http.StatusBadRequest, "ignore ttl_seconds must not be negative")
+		return
+	} else if req.TTLSeconds > 0 {
+		ttlDuration = time.Duration(req.TTLSeconds) * time.Second
+	}
+
+	reason := strings.TrimSpace(req.Reason)
+	if utf8.RuneCountInString(reason) > 1024 {
+		s.writeError(w, http.StatusBadRequest, "ignore reason exceeds maximum length")
+		return
+	}
+	actor := requestActor(s, r)
+	if actor == "" {
+		s.writeError(w, http.StatusUnauthorized, "authenticated actor is required")
+		return
+	}
+
+	proposal, err := s.engine.Ignore(id, actor, reason, ttlDuration)
+	if err != nil {
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, remediation.ErrActorRequired):
+			status = http.StatusUnauthorized
+		case errors.Is(err, remediation.ErrProposalNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, remediation.ErrInvalidTransition), errors.Is(err, remediation.ErrStalePrecondition):
+			status = http.StatusConflict
+		}
+		s.writeError(w, status, s.redactor.SanitizeText(err.Error()))
+		return
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"proposal":            s.sanitizeProposalResponse(proposal),
+		"suppressed":          true,
+		"suppression_rule_id": proposal.SuppressionRuleID,
+	})
+}
+
+func (s *Server) handleSuppressions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.engine == nil {
+		s.writeError(w, http.StatusServiceUnavailable, "remediation engine unavailable")
+		return
+	}
+	rules, err := s.engine.ListSuppressions()
+	if err != nil {
+		s.writeError(w, http.StatusServiceUnavailable, "suppression storage unavailable")
+		return
+	}
+	sanitized := make([]*remediation.SuppressionRule, 0, len(rules))
+	for _, rule := range rules {
+		if rule == nil {
+			continue
+		}
+		copyRule := *rule
+		copyRule.ControllerKey = s.redactor.SanitizeText(copyRule.ControllerKey)
+		copyRule.Namespace = s.redactor.SanitizeText(copyRule.Namespace)
+		copyRule.Name = s.redactor.SanitizeText(copyRule.Name)
+		copyRule.Reason = s.redactor.SanitizeText(copyRule.Reason)
+		copyRule.CreatedBy = s.redactor.SanitizeText(copyRule.CreatedBy)
+		sanitized = append(sanitized, &copyRule)
+	}
+	s.writeJSON(w, http.StatusOK, sanitized)
+}
+
+func (s *Server) handleSuppressionAction(w http.ResponseWriter, r *http.Request) {
+	if s.engine == nil {
+		s.writeError(w, http.StatusServiceUnavailable, "remediation engine unavailable")
+		return
+	}
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	if len(parts) != 3 || parts[2] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodDelete {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	actor := requestActor(s, r)
+	if actor == "" {
+		s.writeError(w, http.StatusUnauthorized, "authenticated actor is required")
+		return
+	}
+	id := parts[2]
+	if err := s.engine.DeleteSuppression(id, actor); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, remediation.ErrSuppressionNotFound) {
+			status = http.StatusNotFound
+		} else if errors.Is(err, remediation.ErrActorRequired) {
+			status = http.StatusUnauthorized
+		}
+		s.writeError(w, status, s.redactor.SanitizeText(err.Error()))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status": "deleted",
+		"id":     id,
+	})
 }
 
 func (s *Server) handleTriggerScan(w http.ResponseWriter, r *http.Request) {
@@ -1028,8 +1361,29 @@ func (s *Server) handleTestNotification(w http.ResponseWriter, r *http.Request) 
 
 	var req struct {
 		WebhookURL string `json:"webhook_url,omitempty"`
+		BarkURL    string `json:"bark_url,omitempty"`
+		Channel    string `json:"channel,omitempty"`
 	}
 	if r.ContentLength != 0 && !decodeJSON(w, r, &req) {
+		return
+	}
+
+	useBark := strings.EqualFold(strings.TrimSpace(req.Channel), "bark") ||
+		(strings.TrimSpace(req.Channel) == "" && strings.TrimSpace(req.BarkURL) != "")
+	if useBark {
+		if s.bark == nil {
+			s.writeError(w, http.StatusInternalServerError, "bark notifier service not available")
+			return
+		}
+		if err := s.bark.SendTestNotification(r.Context(), req.BarkURL); err != nil {
+			s.writeError(w, http.StatusBadRequest, fmt.Sprintf("bark notification delivery failed: %s", s.redactor.SanitizeText(err.Error())))
+			return
+		}
+		s.writeJSON(w, http.StatusOK, map[string]interface{}{
+			"status":  "success",
+			"channel": "bark",
+			"message": "Bark test notification delivered successfully",
+		})
 		return
 	}
 
@@ -1046,6 +1400,7 @@ func (s *Server) handleTestNotification(w http.ResponseWriter, r *http.Request) 
 
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":  "success",
+		"channel": "webhook",
 		"message": "Test notification delivered successfully",
 	})
 }
@@ -1070,6 +1425,14 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"scan_jitter":                 settings.ScanJitter,
 			"cache_enabled":               settings.CacheEnabled,
 			"webhook_configured":          settings.WebhookConfigured,
+			"bark_configured":             settings.BarkConfigured,
+			"bark_url_display":            settings.BarkURLDisplay,
+			"bark_targets":                settings.BarkTargets,
+			"bark_group":                  settings.BarkGroup,
+			"bark_sound":                  settings.BarkSound,
+			"bark_encrypted":              settings.BarkEncrypted,
+			"bark_allowed_https_hosts":    settings.BarkAllowedHTTPSHosts,
+			"bark_allowed_internal_hosts": settings.BarkAllowedInternalHosts,
 			"alertmanager_configured":     settings.AlertmanagerConfigured,
 		})
 
@@ -1078,7 +1441,18 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req struct {
-			WebhookURL *string `json:"webhook_url"`
+			WebhookURL               *string   `json:"webhook_url"`
+			BarkURL                  *string   `json:"bark_url"`
+			ClearBarkURL             bool      `json:"clear_bark_url"`
+			BarkDeviceKeys           *[]string `json:"bark_device_keys"`
+			ClearBarkDeviceKeys      bool      `json:"clear_bark_device_keys"`
+			BarkGroup                *string   `json:"bark_group"`
+			BarkSound                *string   `json:"bark_sound"`
+			BarkEncryptionKey        *string   `json:"bark_encryption_key"`
+			BarkEncryptionIV         *string   `json:"bark_encryption_iv"`
+			ClearBarkEncryption      bool      `json:"clear_bark_encryption"`
+			BarkAllowedHTTPSHosts    *[]string `json:"bark_allowed_https_hosts"`
+			BarkAllowedInternalHosts *[]string `json:"bark_allowed_internal_hosts"`
 		}
 		if !decodeJSON(w, r, &req) {
 			return
@@ -1089,9 +1463,37 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		hasBarkUpdate := req.BarkURL != nil || req.ClearBarkURL ||
+			req.BarkDeviceKeys != nil || req.ClearBarkDeviceKeys ||
+			req.BarkGroup != nil || req.BarkSound != nil ||
+			req.BarkEncryptionKey != nil || req.BarkEncryptionIV != nil || req.ClearBarkEncryption ||
+			req.BarkAllowedHTTPSHosts != nil || req.BarkAllowedInternalHosts != nil
+		if s.bark != nil && hasBarkUpdate {
+			if err := s.bark.UpdateConfig(notifier.BarkConfigPatch{
+				URL:                  req.BarkURL,
+				ClearURL:             req.ClearBarkURL,
+				DeviceKeys:           req.BarkDeviceKeys,
+				ClearDeviceKeys:      req.ClearBarkDeviceKeys,
+				Group:                req.BarkGroup,
+				Sound:                req.BarkSound,
+				EncryptionKey:        req.BarkEncryptionKey,
+				EncryptionIV:         req.BarkEncryptionIV,
+				ClearEncryption:      req.ClearBarkEncryption,
+				AllowedHTTPSHosts:    req.BarkAllowedHTTPSHosts,
+				AllowedInternalHosts: req.BarkAllowedInternalHosts,
+			}); err != nil {
+				s.writeError(w, http.StatusBadRequest, s.redactor.SanitizeText(err.Error()))
+				return
+			}
+		}
+		settings := s.statusSettings()
 		s.writeJSON(w, http.StatusOK, map[string]interface{}{
-			"status":  "success",
-			"message": "Configuration updated",
+			"status":           "success",
+			"message":          "Configuration updated",
+			"bark_configured":  settings.BarkConfigured,
+			"bark_url_display": settings.BarkURLDisplay,
+			"bark_targets":     settings.BarkTargets,
+			"bark_encrypted":   settings.BarkEncrypted,
 		})
 
 	default:
@@ -1239,10 +1641,20 @@ func (s *Server) sanitizeProposalResponse(proposal *remediation.Proposal) *remed
 
 func requestActor(s *Server, r *http.Request) string {
 	actor := actorFromContext(r.Context())
-	if actor == "" && !s.authenticator.enabled {
+	if actor == "" && (s.authenticator == nil || !s.authenticator.enabled) && s.oidcAuth == nil {
 		return localActor
 	}
 	return actor
+}
+
+func extendAgentWriteDeadline(w http.ResponseWriter, solver agentharness.Runner) {
+	timeout := 10 * time.Minute
+	if solver != nil {
+		if cfgTimeout := solver.Config().Timeout; cfgTimeout > 0 {
+			timeout = cfgTimeout
+		}
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + 15*time.Second))
 }
 
 func requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {

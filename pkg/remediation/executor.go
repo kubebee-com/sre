@@ -11,6 +11,7 @@ import (
 	"github.com/kubebee-com/sre/pkg/agentharness"
 	"github.com/kubebee-com/sre/pkg/scanner"
 	"github.com/kubebee-com/sre/pkg/triage"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -263,7 +264,7 @@ func (x *Executor) Execute(ctx context.Context, p *Proposal) (string, error) {
 		})
 
 	case triage.ActionGitOpsPR:
-		if x.agentRunner != nil && strings.TrimSpace(p.Diagnosis.AgentHarness) != "" {
+		if x.agentRunner != nil && (strings.TrimSpace(p.Diagnosis.AgentHarness) != "" || strings.TrimSpace(p.Diagnosis.GitOpsPatch) != "") {
 			harness, err := agentharness.ParseHarnessKind(p.Diagnosis.AgentHarness)
 			if err != nil {
 				harness = agentharness.DefaultHarness
@@ -384,9 +385,15 @@ func (x *Executor) Verify(ctx context.Context, p *Proposal) (VerificationResult,
 		return verifiedResult("version bump action verified"), nil
 
 	case triage.ActionAgentRemediation:
-		return verifiedResult("sandboxed agent remediation completed"), nil
+		return x.verifyAgentRemediation(ctx, p), nil
 
-	case triage.ActionGitOpsPR, triage.ActionManual:
+	case triage.ActionGitOpsPR:
+		if strings.TrimSpace(p.Diagnosis.AgentHarness) != "" || strings.TrimSpace(p.Diagnosis.GitOpsPatch) != "" {
+			return x.verifyAgentRemediation(ctx, p), nil
+		}
+		return VerificationResult{Status: VerificationStatusUnverified}, nil
+
+	case triage.ActionManual:
 		return VerificationResult{Status: VerificationStatusUnverified}, nil
 
 	default:
@@ -623,4 +630,414 @@ func (x *Executor) executeVersionBump(ctx context.Context, p *Proposal) (string,
 	}
 
 	return fmt.Sprintf("Successfully applied version bump for %s %s/%s", p.Kind, p.Namespace, p.Name), nil
+}
+
+func (x *Executor) verifyAgentRemediation(ctx context.Context, p *Proposal) VerificationResult {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 150*time.Millisecond)
+		defer cancel()
+	}
+
+	backoff := verificationInitialBackoff
+	var lastResult VerificationResult
+	for {
+		res, done := x.verifyAgentTargetOnce(ctx, p)
+		if done {
+			return res
+		}
+		lastResult = res
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			if lastResult.Status == VerificationStatusUnavailable {
+				return lastResult
+			}
+			msg := strings.TrimSpace(lastResult.Message)
+			if msg == "" {
+				msg = fmt.Sprintf("target %s %s/%s did not converge before verification timeout", p.Kind, p.Namespace, p.Name)
+			}
+			return failedResult(msg)
+		case <-timer.C:
+		}
+		if backoff < verificationMaximumBackoff {
+			backoff *= 2
+			if backoff > verificationMaximumBackoff {
+				backoff = verificationMaximumBackoff
+			}
+		}
+	}
+}
+
+func (x *Executor) verifyAgentTargetOnce(ctx context.Context, p *Proposal) (VerificationResult, bool) {
+	kind := strings.ToLower(strings.TrimSpace(p.Kind))
+	switch kind {
+	case "pod":
+		return x.verifyLivePod(ctx, p)
+	case "deployment":
+		return x.verifyLiveDeployment(ctx, p.Namespace, p.Name)
+	case "statefulset":
+		return x.verifyLiveStatefulSet(ctx, p.Namespace, p.Name)
+	case "daemonset":
+		return x.verifyLiveDaemonSet(ctx, p.Namespace, p.Name)
+	case "replicaset":
+		return x.verifyLiveReplicaSet(ctx, p.Namespace, p.Name)
+	case "service":
+		return x.verifyLiveService(ctx, p.Namespace, p.Name)
+	case "ingress":
+		return x.verifyLiveIngress(ctx, p.Namespace, p.Name)
+	case "node":
+		return x.verifyLiveNode(ctx, p.Name)
+	case "persistentvolumeclaim":
+		return x.verifyLivePVC(ctx, p.Namespace, p.Name)
+	case "job":
+		return x.verifyLiveJob(ctx, p.Namespace, p.Name)
+	default:
+		if res, handled, done := x.verifyControllerKey(ctx, p.ControllerKey); handled {
+			return res, done
+		}
+		return verifiedResult("sandboxed agent remediation completed"), true
+	}
+}
+
+func (x *Executor) verifyControllerKey(ctx context.Context, controllerKey string) (VerificationResult, bool, bool) {
+	parts := strings.Split(strings.TrimSpace(controllerKey), "/")
+	if len(parts) != 3 {
+		return VerificationResult{}, false, false
+	}
+	ns, kind, name := parts[0], strings.ToLower(strings.TrimSpace(parts[1])), parts[2]
+	if name == "" {
+		return VerificationResult{}, false, false
+	}
+	switch kind {
+	case "deployment":
+		res, done := x.verifyLiveDeployment(ctx, ns, name)
+		return res, true, done
+	case "statefulset":
+		res, done := x.verifyLiveStatefulSet(ctx, ns, name)
+		return res, true, done
+	case "daemonset":
+		res, done := x.verifyLiveDaemonSet(ctx, ns, name)
+		return res, true, done
+	case "replicaset":
+		res, done := x.verifyLiveReplicaSet(ctx, ns, name)
+		return res, true, done
+	default:
+		return VerificationResult{}, false, false
+	}
+}
+
+func (x *Executor) verifyLivePod(ctx context.Context, p *Proposal) (VerificationResult, bool) {
+	pod, err := x.client.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		if res, handled, done := x.verifyControllerKey(ctx, p.ControllerKey); handled {
+			return res, done
+		}
+		return verifiedResult(fmt.Sprintf("pod %s/%s was cleanly removed", p.Namespace, p.Name)), true
+	}
+	if err != nil {
+		return unavailableResult(fmt.Sprintf("verify pod %s/%s failed: %v", p.Namespace, p.Name, err)), false
+	}
+	if pod.DeletionTimestamp != nil {
+		return failedResult(fmt.Sprintf("pod %s/%s is still terminating", p.Namespace, p.Name)), false
+	}
+	if pod.Status.Phase == corev1.PodSucceeded {
+		return verifiedResult(fmt.Sprintf("pod %s/%s completed cleanly", p.Namespace, p.Name)), true
+	}
+	if pod.Status.Phase != corev1.PodRunning {
+		return failedResult(fmt.Sprintf("pod %s/%s phase is %s", p.Namespace, p.Name, pod.Status.Phase)), false
+	}
+	if unhealthy := findUnhealthyContainer(pod); unhealthy != "" {
+		return failedResult(fmt.Sprintf("pod %s/%s unhealthy container: %s", p.Namespace, p.Name, unhealthy)), false
+	}
+	if !isPodReady(pod) {
+		return failedResult(fmt.Sprintf("pod %s/%s containers are not ready yet", p.Namespace, p.Name)), false
+	}
+	return verifiedResult(fmt.Sprintf("pod %s/%s is running and ready", p.Namespace, p.Name)), true
+}
+
+func (x *Executor) verifyLiveDeployment(ctx context.Context, namespace, name string) (VerificationResult, bool) {
+	deploy, err := x.client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return failedResult(fmt.Sprintf("deployment %s/%s not found", namespace, name)), false
+		}
+		return unavailableResult(fmt.Sprintf("verify deployment %s/%s failed: %v", namespace, name, err)), false
+	}
+	desired := int32(1)
+	if deploy.Spec.Replicas != nil {
+		desired = *deploy.Spec.Replicas
+	}
+	if deploy.Status.ObservedGeneration < deploy.Generation {
+		return failedResult(fmt.Sprintf("deployment %s/%s rollout pending (observedGen=%d < gen=%d)", namespace, name, deploy.Status.ObservedGeneration, deploy.Generation)), false
+	}
+	if desired == 0 {
+		if deploy.Status.Replicas == 0 && deploy.Status.ReadyReplicas == 0 {
+			return verifiedResult(fmt.Sprintf("deployment %s/%s scaled to 0 replicas cleanly", namespace, name)), true
+		}
+		return failedResult(fmt.Sprintf("deployment %s/%s still has %d replicas", namespace, name, deploy.Status.Replicas)), false
+	}
+	if deploy.Status.UpdatedReplicas < desired || deploy.Status.ReadyReplicas < desired || deploy.Status.AvailableReplicas < desired {
+		return failedResult(fmt.Sprintf("deployment %s/%s not converged (updated=%d ready=%d available=%d desired=%d)",
+			namespace, name, deploy.Status.UpdatedReplicas, deploy.Status.ReadyReplicas, deploy.Status.AvailableReplicas, desired)), false
+	}
+	if unhealthy := x.findUnhealthySelectorPod(ctx, namespace, deploy.Spec.Selector); unhealthy != "" {
+		return failedResult(fmt.Sprintf("deployment %s/%s has unhealthy pod: %s", namespace, name, unhealthy)), false
+	}
+	return verifiedResult(fmt.Sprintf("deployment %s/%s converged (%d/%d ready)", namespace, name, deploy.Status.ReadyReplicas, desired)), true
+}
+
+func (x *Executor) verifyLiveStatefulSet(ctx context.Context, namespace, name string) (VerificationResult, bool) {
+	sts, err := x.client.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return failedResult(fmt.Sprintf("statefulset %s/%s not found", namespace, name)), false
+		}
+		return unavailableResult(fmt.Sprintf("verify statefulset %s/%s failed: %v", namespace, name, err)), false
+	}
+	desired := int32(1)
+	if sts.Spec.Replicas != nil {
+		desired = *sts.Spec.Replicas
+	}
+	if sts.Status.ObservedGeneration < sts.Generation {
+		return failedResult(fmt.Sprintf("statefulset %s/%s rollout pending", namespace, name)), false
+	}
+	if sts.Status.ReadyReplicas < desired || sts.Status.UpdatedReplicas < desired {
+		return failedResult(fmt.Sprintf("statefulset %s/%s not converged (ready=%d updated=%d desired=%d)",
+			namespace, name, sts.Status.ReadyReplicas, sts.Status.UpdatedReplicas, desired)), false
+	}
+	if unhealthy := x.findUnhealthySelectorPod(ctx, namespace, sts.Spec.Selector); unhealthy != "" {
+		return failedResult(fmt.Sprintf("statefulset %s/%s has unhealthy pod: %s", namespace, name, unhealthy)), false
+	}
+	return verifiedResult(fmt.Sprintf("statefulset %s/%s converged (%d/%d ready)", namespace, name, sts.Status.ReadyReplicas, desired)), true
+}
+
+func (x *Executor) verifyLiveDaemonSet(ctx context.Context, namespace, name string) (VerificationResult, bool) {
+	ds, err := x.client.AppsV1().DaemonSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return failedResult(fmt.Sprintf("daemonset %s/%s not found", namespace, name)), false
+		}
+		return unavailableResult(fmt.Sprintf("verify daemonset %s/%s failed: %v", namespace, name, err)), false
+	}
+	if ds.Status.ObservedGeneration < ds.Generation {
+		return failedResult(fmt.Sprintf("daemonset %s/%s rollout pending", namespace, name)), false
+	}
+	if ds.Status.DesiredNumberScheduled == 0 || ds.Status.NumberReady < ds.Status.DesiredNumberScheduled || ds.Status.UpdatedNumberScheduled < ds.Status.DesiredNumberScheduled || ds.Status.NumberUnavailable > 0 {
+		return failedResult(fmt.Sprintf("daemonset %s/%s not converged (ready=%d updated=%d desired=%d unavailable=%d)",
+			namespace, name, ds.Status.NumberReady, ds.Status.UpdatedNumberScheduled, ds.Status.DesiredNumberScheduled, ds.Status.NumberUnavailable)), false
+	}
+	return verifiedResult(fmt.Sprintf("daemonset %s/%s converged (%d/%d ready)", namespace, name, ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)), true
+}
+
+func (x *Executor) verifyLiveReplicaSet(ctx context.Context, namespace, name string) (VerificationResult, bool) {
+	rs, err := x.client.AppsV1().ReplicaSets(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return failedResult(fmt.Sprintf("replicaset %s/%s not found", namespace, name)), false
+		}
+		return unavailableResult(fmt.Sprintf("verify replicaset %s/%s failed: %v", namespace, name, err)), false
+	}
+	desired := int32(1)
+	if rs.Spec.Replicas != nil {
+		desired = *rs.Spec.Replicas
+	}
+	if rs.Status.ReadyReplicas < desired {
+		return failedResult(fmt.Sprintf("replicaset %s/%s ready=%d < desired=%d", namespace, name, rs.Status.ReadyReplicas, desired)), false
+	}
+	return verifiedResult(fmt.Sprintf("replicaset %s/%s converged (%d/%d ready)", namespace, name, rs.Status.ReadyReplicas, desired)), true
+}
+
+func (x *Executor) verifyLiveService(ctx context.Context, namespace, name string) (VerificationResult, bool) {
+	svc, err := x.client.CoreV1().Services(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return failedResult(fmt.Sprintf("service %s/%s not found", namespace, name)), false
+		}
+		return unavailableResult(fmt.Sprintf("verify service %s/%s failed: %v", namespace, name, err)), false
+	}
+	if svc.Spec.Type == corev1.ServiceTypeExternalName || len(svc.Spec.Selector) == 0 {
+		return verifiedResult(fmt.Sprintf("service %s/%s verified", namespace, name)), true
+	}
+
+	readyCount := 0
+	slices, err := x.client.DiscoveryV1().EndpointSlices(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: "kubernetes.io/service-name=" + name,
+	})
+	if err == nil {
+		for _, slice := range slices.Items {
+			for _, ep := range slice.Endpoints {
+				if (ep.Conditions.Ready == nil || *ep.Conditions.Ready) && len(ep.Addresses) > 0 {
+					readyCount += len(ep.Addresses)
+				}
+			}
+		}
+	}
+	if readyCount == 0 {
+		if endpoints, epErr := x.client.CoreV1().Endpoints(namespace).Get(ctx, name, metav1.GetOptions{}); epErr == nil {
+			for _, subset := range endpoints.Subsets {
+				readyCount += len(subset.Addresses)
+			}
+		}
+	}
+	if readyCount == 0 {
+		return failedResult(fmt.Sprintf("service %s/%s has zero ready endpoints", namespace, name)), false
+	}
+	return verifiedResult(fmt.Sprintf("service %s/%s has %d ready endpoint(s)", namespace, name, readyCount)), true
+}
+
+func (x *Executor) verifyLiveIngress(ctx context.Context, namespace, name string) (VerificationResult, bool) {
+	ing, err := x.client.NetworkingV1().Ingresses(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return failedResult(fmt.Sprintf("ingress %s/%s not found", namespace, name)), false
+		}
+		return unavailableResult(fmt.Sprintf("verify ingress %s/%s failed: %v", namespace, name, err)), false
+	}
+	checked := 0
+	for _, rule := range ing.Spec.Rules {
+		if rule.HTTP == nil {
+			continue
+		}
+		for _, p := range rule.HTTP.Paths {
+			if p.Backend.Service != nil && p.Backend.Service.Name != "" {
+				checked++
+				if res, ok := x.verifyLiveService(ctx, namespace, p.Backend.Service.Name); !ok {
+					return res, false
+				}
+			}
+		}
+	}
+	return verifiedResult(fmt.Sprintf("ingress %s/%s healthy (%d backend service(s) verified)", namespace, name, checked)), true
+}
+
+func (x *Executor) verifyLiveNode(ctx context.Context, name string) (VerificationResult, bool) {
+	node, err := x.client.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return failedResult(fmt.Sprintf("node %s not found", name)), false
+		}
+		return unavailableResult(fmt.Sprintf("verify node %s failed: %v", name, err)), false
+	}
+	ready := false
+	for _, cond := range node.Status.Conditions {
+		switch cond.Type {
+		case corev1.NodeReady:
+			ready = cond.Status == corev1.ConditionTrue
+		case corev1.NodeMemoryPressure, corev1.NodeDiskPressure, corev1.NodePIDPressure:
+			if cond.Status == corev1.ConditionTrue {
+				return failedResult(fmt.Sprintf("node %s has %s=True", name, cond.Type)), false
+			}
+		}
+	}
+	if !ready {
+		return failedResult(fmt.Sprintf("node %s is not Ready", name)), false
+	}
+	return verifiedResult(fmt.Sprintf("node %s is Ready", name)), true
+}
+
+func (x *Executor) verifyLivePVC(ctx context.Context, namespace, name string) (VerificationResult, bool) {
+	pvc, err := x.client.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return failedResult(fmt.Sprintf("pvc %s/%s not found", namespace, name)), false
+		}
+		return unavailableResult(fmt.Sprintf("verify pvc %s/%s failed: %v", namespace, name, err)), false
+	}
+	if pvc.Status.Phase != corev1.ClaimBound {
+		return failedResult(fmt.Sprintf("pvc %s/%s phase is %s (want Bound)", namespace, name, pvc.Status.Phase)), false
+	}
+	return verifiedResult(fmt.Sprintf("pvc %s/%s is Bound", namespace, name)), true
+}
+
+func (x *Executor) verifyLiveJob(ctx context.Context, namespace, name string) (VerificationResult, bool) {
+	job, err := x.client.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return failedResult(fmt.Sprintf("job %s/%s not found", namespace, name)), false
+		}
+		return unavailableResult(fmt.Sprintf("verify job %s/%s failed: %v", namespace, name, err)), false
+	}
+	if job.Status.Failed > 0 {
+		return failedResult(fmt.Sprintf("job %s/%s has %d failed pod(s)", namespace, name, job.Status.Failed)), false
+	}
+	if job.Status.Succeeded == 0 {
+		return failedResult(fmt.Sprintf("job %s/%s has not succeeded yet", namespace, name)), false
+	}
+	return verifiedResult(fmt.Sprintf("job %s/%s succeeded", namespace, name)), true
+}
+
+func (x *Executor) findUnhealthySelectorPod(ctx context.Context, namespace string, selector *metav1.LabelSelector) string {
+	if selector == nil {
+		return ""
+	}
+	sel, err := metav1.LabelSelectorAsSelector(selector)
+	if err != nil || sel == nil || sel.Empty() {
+		return ""
+	}
+	pods, err := x.client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: sel.String()})
+	if err != nil {
+		return ""
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded {
+			continue
+		}
+		if reason := findUnhealthyContainer(pod); reason != "" {
+			return fmt.Sprintf("%s (%s)", pod.Name, reason)
+		}
+	}
+	return ""
+}
+
+func findUnhealthyContainer(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
+	}
+	checkStatuses := func(statuses []corev1.ContainerStatus) string {
+		for _, cs := range statuses {
+			if cs.State.Waiting != nil {
+				switch cs.State.Waiting.Reason {
+				case "CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", "CreateContainerError", "InvalidImageName":
+					return fmt.Sprintf("%s: %s", cs.Name, cs.State.Waiting.Reason)
+				}
+			}
+			if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+				return fmt.Sprintf("%s terminated exitCode=%d (%s)", cs.Name, cs.State.Terminated.ExitCode, cs.State.Terminated.Reason)
+			}
+		}
+		return ""
+	}
+	if reason := checkStatuses(pod.Status.InitContainerStatuses); reason != "" {
+		return reason
+	}
+	return checkStatuses(pod.Status.ContainerStatuses)
+}
+
+func isPodReady(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	if len(pod.Status.ContainerStatuses) == 0 {
+		return false
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if !cs.Ready {
+			return false
+		}
+	}
+	return true
 }
