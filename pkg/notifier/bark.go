@@ -37,10 +37,12 @@ const (
 var (
 	defaultBarkHTTPSHosts = []string{
 		"api.day.app",
-		"bark.phslc.com",
-		"bark-lan.phslc.com",
+		"bark.kubeb.com",
 	}
 	defaultBarkInternalHosts = []string{
+		"bark",
+		"bark.bark",
+		"bark.bark.svc.cluster.local",
 		"bark-server",
 		"quant-bark-server",
 		"bark-server.quantvibe",
@@ -1280,7 +1282,7 @@ func buildBarkProposalBody(p *sanitizedBarkProposal) string {
 }
 
 // ExtractBarkURLSecrets returns credential-bearing components (userinfo and embedded device keys)
-// from Bark URL(s) so non-secret base server URLs (e.g. https://bark-lan.phslc.com) remain visible.
+// from Bark URL(s) so non-secret base server URLs (e.g. https://bark.kubeb.com) remain visible.
 func ExtractBarkURLSecrets(rawURL string) []string {
 	var secrets []string
 	for _, rawItem := range splitBarkCSV(rawURL) {

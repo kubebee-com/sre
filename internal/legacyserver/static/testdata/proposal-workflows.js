@@ -78,11 +78,11 @@ async function main(){
  assert.deepEqual(JSON.parse(ignoreCall.options.body),{reason:'Maintenance window',ttl:'24h'});
  ctx.updateRuntimeSettings({
   bark_configured: false,
-  bark_server_url_display: 'https://bark-lan.phslc.com',
+  bark_server_url_display: 'http://bark.bark.svc.cluster.local:8080',
   bark_proxy_url_display: 'http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888'
  });
  assert.equal(element('settings-bark-status').textContent, 'Awaiting device keys');
- assert.match(element('settings-bark-preview').textContent, /Preconfigured: https:\/\/bark-lan\.phslc\.com \(awaiting device keys\)/);
+ assert.match(element('settings-bark-preview').textContent, /Preconfigured: http:\/\/bark\.bark\.svc\.cluster\.local:8080 \(awaiting device keys\)/);
  assert.equal(element('settings-bark-proxy-preview').textContent, 'Proxy: http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888');
  element('settings-bark-url').value='';
  element('settings-bark-proxy-url').value='';

@@ -845,7 +845,7 @@ func TestResolveConfigBarkAndAgentSolverPrecedence(t *testing.T) {
 		Path: path,
 		Environment: map[string]string{
 			"BARK_URL":                              "https://api.day.app",
-			"SRE_BARK_URL":                          "https://bark.phslc.com",
+			"SRE_BARK_URL":                          "http://bark.bark.svc.cluster.local:8080",
 			"SRE_BARK_DEVICE_KEYS":                  "env-key-1, env-key-2",
 			"SRE_BARK_PROXY_URL":                    "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888",
 			"SRE_BARK_GROUP":                        "EnvGroup",
@@ -877,7 +877,7 @@ func TestResolveConfigBarkAndAgentSolverPrecedence(t *testing.T) {
 		resolved.AgentSolverVerifyTimeout != 2*time.Minute {
 		t.Fatalf("ResolveConfig() unexpected AgentSolver resolution: %#v", resolved)
 	}
-	if resolved.BarkURL != "https://bark.phslc.com" ||
+	if resolved.BarkURL != "http://bark.bark.svc.cluster.local:8080" ||
 		!reflect.DeepEqual(resolved.BarkDeviceKeys, []string{"env-key-1", "env-key-2"}) ||
 		resolved.BarkProxyURL != "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888" ||
 		resolved.BarkGroup != "FlagGroup" ||

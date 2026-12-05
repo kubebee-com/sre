@@ -1091,7 +1091,7 @@
         <div class="space-y-3 text-xs">
           <div>
             <label for="settings-bark-url" class="text-gray-300 font-semibold">Bark Server / Device URL (leave blank to keep existing)</label>
-            <input type="password" id="settings-bark-url" autocomplete="off" placeholder="https://bark-lan.phslc.com or https://bark.phslc.com/&lt;device_key&gt;" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            <input type="password" id="settings-bark-url" autocomplete="off" placeholder="http://bark.bark.svc.cluster.local:8080 or https://bark.kubeb.com/&lt;device_key&gt;" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
             <label class="mt-1 flex items-center gap-2 text-gray-400"><input type="checkbox" id="settings-bark-clear-url"> Clear saved Bark URL</label>
           </div>
           <div>
@@ -1131,11 +1131,11 @@
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label for="settings-bark-allowed-https" class="text-gray-300 font-semibold">Allowed HTTPS Hosts CSV</label>
-              <input type="text" id="settings-bark-allowed-https" placeholder="api.day.app, bark.phslc.com, bark-lan.phslc.com" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+              <input type="text" id="settings-bark-allowed-https" placeholder="api.day.app, bark.kubeb.com" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
             </div>
             <div>
               <label for="settings-bark-allowed-internal" class="text-gray-300 font-semibold">Allowed Internal Hosts CSV</label>
-              <input type="text" id="settings-bark-allowed-internal" placeholder="bark-server, quant-bark-server" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+              <input type="text" id="settings-bark-allowed-internal" placeholder="bark.bark.svc.cluster.local, bark-server" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
             </div>
           </div>
         </div>

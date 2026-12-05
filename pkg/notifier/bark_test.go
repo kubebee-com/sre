@@ -228,13 +228,13 @@ func TestBarkNotifierAESCBCPayloadEncryption(t *testing.T) {
 	var outer map[string]string
 
 	bn := NewBarkNotifier(BarkOptions{
-		URL:           "https://bark.phslc.com",
+		URL:           "http://bark.bark.svc.cluster.local:8080",
 		DeviceKeys:    []string{"device-key-e2e-4321"},
 		PublicURL:     "https://sre.kubeb.com",
 		EncryptionKey: encKey,
 		EncryptionIV:  encIV,
 		HTTPTransport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if r.URL.String() != "https://bark.phslc.com/push" {
+			if r.URL.String() != "http://bark.bark.svc.cluster.local:8080/push" {
 				t.Fatalf("unexpected Bark endpoint URL: %s", r.URL.String())
 			}
 			raw, err := io.ReadAll(r.Body)
@@ -298,7 +298,7 @@ func TestBarkNotifierSSRFAllowlistAndRedirectBlocking(t *testing.T) {
 		"https://127.0.0.1/key-1234",
 		"http://localhost:8080/key-1234",
 		"https://evil.example.com/key-1234",
-		"https://bark.phslc.com.evil.com/key-1234",
+		"https://bark.kubeb.com.evil.com/key-1234",
 		"https://user:pass@api.day.app/key-1234",
 		"https://0x7f000001/key-1234",
 		"https://2130706433/key-1234",
@@ -362,22 +362,33 @@ func TestBarkNotifierSSRFAllowlistAndRedirectBlocking(t *testing.T) {
 }
 
 func TestBarkNotifierBaseServerWithoutKeysGracefulPreconfigAndProxyURL(t *testing.T) {
-	// Preconfiguring https://bark-lan.phslc.com without device keys yet stays error-free and non-delivering.
+	// Preconfiguring https://bark.kubeb.com (or in-cluster http://bark.bark.svc.cluster.local:8080) without device keys yet stays error-free and non-delivering.
+	preconfInternal := NewBarkNotifier(BarkOptions{
+		URL:       "http://bark.bark.svc.cluster.local:8080",
+		PublicURL: "https://sre.kubeb.com",
+	})
+	if preconfInternal.HasBarkConfig() {
+		t.Fatal("HasBarkConfig() = true for in-cluster Bark without keys")
+	}
+	if preconfInternal.PreconfiguredServerURL() != "http://bark.bark.svc.cluster.local:8080" {
+		t.Fatalf("PreconfiguredServerURL() = %q, want http://bark.bark.svc.cluster.local:8080", preconfInternal.PreconfiguredServerURL())
+	}
+
 	preconf := NewBarkNotifier(BarkOptions{
-		URL:       "https://bark-lan.phslc.com",
+		URL:       "https://bark.kubeb.com",
 		ProxyURL:  "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888",
 		PublicURL: "https://sre.kubeb.com",
 	})
 	if preconf.HasBarkConfig() {
 		t.Fatal("HasBarkConfig() = true when no device keys are configured yet")
 	}
-	if preconf.PreconfiguredServerURL() != "https://bark-lan.phslc.com" {
-		t.Fatalf("PreconfiguredServerURL() = %q, want https://bark-lan.phslc.com", preconf.PreconfiguredServerURL())
+	if preconf.PreconfiguredServerURL() != "https://bark.kubeb.com" {
+		t.Fatalf("PreconfiguredServerURL() = %q, want https://bark.kubeb.com", preconf.PreconfiguredServerURL())
 	}
 	if preconf.MaskedURL() != "" || len(preconf.MaskedTargets()) != 0 {
 		t.Fatalf("awaiting-keys preconfigured notifier should not report active MaskedTargets/MaskedURL, got %q / %v", preconf.MaskedURL(), preconf.MaskedTargets())
 	}
-	if secrets := ExtractBarkURLSecrets("https://bark-lan.phslc.com, https://bark.phslc.com/secret-device-key-77"); len(secrets) != 1 || secrets[0] != "secret-device-key-77" {
+	if secrets := ExtractBarkURLSecrets("https://bark.kubeb.com, http://bark.bark.svc.cluster.local:8080/secret-device-key-77"); len(secrets) != 1 || secrets[0] != "secret-device-key-77" {
 		t.Fatalf("ExtractBarkURLSecrets = %v, want [secret-device-key-77]", secrets)
 	}
 	if preconf.MaskedProxyURL() != "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888" {
@@ -394,7 +405,7 @@ func TestBarkNotifierBaseServerWithoutKeysGracefulPreconfigAndProxyURL(t *testin
 	// Adding device keys via UpdateConfig activates delivery while keeping preconfigured server URL and proxy URL.
 	var pushedURL string
 	preconfWithTransport := NewBarkNotifier(BarkOptions{
-		URL:       "https://bark-lan.phslc.com",
+		URL:       "https://bark.kubeb.com",
 		ProxyURL:  "http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888",
 		PublicURL: "https://sre.kubeb.com",
 		HTTPTransport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -413,8 +424,8 @@ func TestBarkNotifierBaseServerWithoutKeysGracefulPreconfigAndProxyURL(t *testin
 	if err := preconfWithTransport.NotifyProposalCreated(context.Background(), makeInvestigatedProposal("prop-home-lan")); err != nil {
 		t.Fatalf("NotifyProposalCreated() after UpdateConfig error = %v", err)
 	}
-	if pushedURL != "https://bark-lan.phslc.com/push" {
-		t.Fatalf("pushed URL = %q, want https://bark-lan.phslc.com/push", pushedURL)
+	if pushedURL != "https://bark.kubeb.com/push" {
+		t.Fatalf("pushed URL = %q, want https://bark.kubeb.com/push", pushedURL)
 	}
 
 	// Explicit HTTP proxy routing test against a local CONNECT/HTTP proxy server.
@@ -428,14 +439,14 @@ func TestBarkNotifierBaseServerWithoutKeysGracefulPreconfigAndProxyURL(t *testin
 	defer proxyServer.Close()
 
 	proxied := NewBarkNotifier(BarkOptions{
-		URL:                  "https://bark-lan.phslc.com/device-proxy-9999",
+		URL:                  "https://bark.kubeb.com/device-proxy-9999",
 		ProxyURL:             proxyServer.URL,
 		PublicURL:            "https://sre.kubeb.com",
 		allowLoopbackForTest: true,
 	})
 	_ = proxied.SendTestNotification(context.Background(), "")
-	if connectHost != "bark-lan.phslc.com:443" {
-		t.Fatalf("proxy CONNECT host = %q, want bark-lan.phslc.com:443", connectHost)
+	if connectHost != "bark.kubeb.com:443" {
+		t.Fatalf("proxy CONNECT host = %q, want bark.kubeb.com:443", connectHost)
 	}
 
 	// Cluster service proxy variants (.svc.cluster.local, .svc, short service name) must succeed.
@@ -445,10 +456,10 @@ func TestBarkNotifierBaseServerWithoutKeysGracefulPreconfigAndProxyURL(t *testin
 		"http://vpn-gateway-home:8888",
 	} {
 		n := NewBarkNotifier(BarkOptions{
-			URL:      "https://bark-lan.phslc.com",
+			URL:      "https://bark.kubeb.com",
 			ProxyURL: okProxy,
 		})
-		if n.PreconfiguredServerURL() != "https://bark-lan.phslc.com" {
+		if n.PreconfiguredServerURL() != "https://bark.kubeb.com" {
 			t.Fatalf("ProxyURL %q rejected preconfigured server: PreconfiguredServerURL() = %q", okProxy, n.PreconfiguredServerURL())
 		}
 		if n.MaskedProxyURL() != okProxy {
@@ -468,7 +479,7 @@ func TestBarkNotifierBaseServerWithoutKeysGracefulPreconfigAndProxyURL(t *testin
 		"socks5://vpn-gateway-home.home-egress-gateway.svc.cluster.local:1080",
 	} {
 		badNotifier := NewBarkNotifier(BarkOptions{
-			URL:      "https://bark-lan.phslc.com/device-key-9999",
+			URL:      "https://bark.kubeb.com/device-key-9999",
 			ProxyURL: badProxy,
 		})
 		if err := badNotifier.NotifyProposalCreated(context.Background(), makeInvestigatedProposal("prop-bad-proxy")); !errors.Is(err, ErrInvalidBarkProxyURL) {

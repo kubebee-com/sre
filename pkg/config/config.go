@@ -30,8 +30,8 @@ const (
 	DefaultPlaybookMaxTotalTextBytes           = 256 << 10
 	DefaultBarkGroup                           = "Kubebee SRE"
 	DefaultBarkSound                           = "minuet"
-	DefaultBarkAllowedHTTPSHosts               = "api.day.app,bark.phslc.com,bark-lan.phslc.com"
-	DefaultBarkAllowedInternalHosts            = "bark-server,quant-bark-server,bark-server.quantvibe,bark-server.quantvibe.svc.cluster.local"
+	DefaultBarkAllowedHTTPSHosts               = "api.day.app,bark.kubeb.com"
+	DefaultBarkAllowedInternalHosts            = "bark,bark.bark,bark.bark.svc.cluster.local,bark-server,quant-bark-server,bark-server.quantvibe,bark-server.quantvibe.svc.cluster.local"
 	DefaultAgentSolverHarness                  = "codex"
 	DefaultAgentSolverMode                     = "k8s-job"
 	DefaultAgentSolverRuntimeClass             = "gvisor"

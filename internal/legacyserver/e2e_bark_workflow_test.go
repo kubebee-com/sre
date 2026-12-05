@@ -108,7 +108,7 @@ func TestE2EBarkWorkflowUninvestigatedGatedInvestigatedPushedAndAuthenticatedFlo
 	barkSecretKey := "bark-e2e-device-key-9999"
 	canarySecret := "sk-live-canary-secret-7777"
 	barkNotifier := notifier.NewBarkNotifier(notifier.BarkOptions{
-		URL:          "https://bark.phslc.com/" + barkSecretKey,
+		URL:          "https://bark.kubeb.com/" + barkSecretKey,
 		Group:        "E2E SRE",
 		Sound:        "alarm",
 		PublicURL:    "https://sre.kubeb.com",
@@ -243,8 +243,8 @@ func TestE2EBarkWorkflowUninvestigatedGatedInvestigatedPushedAndAuthenticatedFlo
 	}
 	firstPush := barkPushes[0]
 	barkMu.Unlock()
-	if firstPush.URL != "https://bark.phslc.com/push" {
-		t.Fatalf("first Bark URL = %q, want https://bark.phslc.com/push", firstPush.URL)
+	if firstPush.URL != "https://bark.kubeb.com/push" {
+		t.Fatalf("first Bark URL = %q, want https://bark.kubeb.com/push", firstPush.URL)
 	}
 	if firstPush.Payload["device_key"] != barkSecretKey {
 		t.Fatalf("Bark device_key = %v, want %q", firstPush.Payload["device_key"], barkSecretKey)
@@ -568,7 +568,7 @@ func TestBarkRuntimeConfigAPIAndSSRFRejection(t *testing.T) {
 	h := testHandler(t, srv)
 
 	// Save valid HTTPS Bark URL.
-	rr := serveJSONAuthRequest(h, http.MethodPost, "/api/config", `{"bark_url":"https://bark.phslc.com/device-token-secret-4321","bark_group":"Cluster Alerts"}`, "config-token")
+	rr := serveJSONAuthRequest(h, http.MethodPost, "/api/config", `{"bark_url":"https://bark.kubeb.com/device-token-secret-4321","bark_group":"Cluster Alerts"}`, "config-token")
 	if rr.Code != http.StatusOK {
 		t.Fatalf("POST valid bark config status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -780,7 +780,7 @@ func TestConfigPreconfiguredBarkLanAndProxyActivation(t *testing.T) {
 	srv := NewServer(0, nil, nil, engine, nil, ServerOptions{
 		APIToken:        "config-token",
 		RequireAPIToken: true,
-		BarkURL:         "https://bark-lan.phslc.com",
+		BarkURL:         "http://bark.bark.svc.cluster.local:8080",
 		BarkProxyURL:    proxyURL,
 		BarkGroup:       "Kubebee SRE",
 	})
@@ -809,8 +809,8 @@ func TestConfigPreconfiguredBarkLanAndProxyActivation(t *testing.T) {
 	if initial.BarkURLDisplay != "" || len(initial.BarkTargets) != 0 {
 		t.Fatalf("expected empty bark_url_display/bark_targets before keys are added, got %q / %v", initial.BarkURLDisplay, initial.BarkTargets)
 	}
-	if initial.BarkServerURLDisplay != "https://bark-lan.phslc.com" {
-		t.Fatalf("bark_server_url_display = %q, want https://bark-lan.phslc.com", initial.BarkServerURLDisplay)
+	if initial.BarkServerURLDisplay != "http://bark.bark.svc.cluster.local:8080" {
+		t.Fatalf("bark_server_url_display = %q, want http://bark.bark.svc.cluster.local:8080", initial.BarkServerURLDisplay)
 	}
 	if initial.BarkProxyURLDisplay != proxyURL {
 		t.Fatalf("bark_proxy_url_display = %q, want %q", initial.BarkProxyURLDisplay, proxyURL)
@@ -843,7 +843,7 @@ func TestConfigPreconfiguredBarkLanAndProxyActivation(t *testing.T) {
 	if updated.BarkProxyURLDisplay != proxyURL {
 		t.Fatalf("bark_proxy_url_display = %q after key update, want %q", updated.BarkProxyURLDisplay, proxyURL)
 	}
-	if len(updated.BarkTargets) != 1 || !strings.HasPrefix(updated.BarkTargets[0], "https://bark-lan.phslc.com/") {
+	if len(updated.BarkTargets) != 1 || !strings.HasPrefix(updated.BarkTargets[0], "http://bark.bark.svc.cluster.local:8080/") {
 		t.Fatalf("unexpected bark_targets = %v", updated.BarkTargets)
 	}
 
