@@ -482,6 +482,7 @@ func (p *GuardrailProxy) GitOpsHandler() http.Handler {
 			return
 		}
 		if !p.authorizeGitOpsRequest(r) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="kubebee-gitops"`)
 			writeProxyError(w, http.StatusUnauthorized, "unauthorized GitOps proxy caller")
 			return
 		}

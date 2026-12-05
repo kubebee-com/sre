@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cgi"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -685,6 +686,180 @@ func TestE2E_GuardrailProxyGitOpsAndPRWorkflow(t *testing.T) {
 	if lastAuth != "Bearer "+gitopsToken {
 		t.Fatalf("PR upstream Authorization = %q, want Bearer %s", lastAuth, gitopsToken)
 	}
+}
+
+func TestE2E_GuardrailProxyGitCLICloneAndPush(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	execPathOut, err := exec.Command("git", "--exec-path").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git --exec-path failed: %v (%s)", err, string(execPathOut))
+	}
+	httpBackend := filepath.Join(strings.TrimSpace(string(execPathOut)), "git-http-backend")
+	if _, err := os.Stat(httpBackend); err != nil {
+		t.Skipf("git-http-backend not present at %s: %v", httpBackend, err)
+	}
+
+	const (
+		proxyToken = "loopback-git-cli-token"
+		roToken    = "ghp-private-ro-token"
+		rwToken    = "ghp-private-rw-token"
+	)
+
+	tmp := t.TempDir()
+	upstreamRoot := filepath.Join(tmp, "upstream")
+	repoDir := filepath.Join(upstreamRoot, "acme", "infra.git")
+	if err := os.MkdirAll(filepath.Dir(repoDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+			"GIT_TERMINAL_PROMPT=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+		return string(out)
+	}
+
+	runGit(tmp, "init", "--bare", "--initial-branch=main", repoDir)
+	runGit(repoDir, "config", "http.receivepack", "true")
+	seedDir := filepath.Join(tmp, "seed")
+	runGit(tmp, "clone", repoDir, seedDir)
+	runGit(seedDir, "checkout", "-B", "main")
+	if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("hello myk3s\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(seedDir, "add", "README.md")
+	runGit(seedDir, "commit", "-m", "init main")
+	runGit(seedDir, "push", "origin", "main")
+
+	var mu sync.Mutex
+	var seenUploadAuth []string
+	var seenReceiveAuth []string
+	cgiHandler := &cgi.Handler{
+		Path: httpBackend,
+		Dir:  upstreamRoot,
+		Env: []string{
+			"GIT_PROJECT_ROOT=" + upstreamRoot,
+			"GIT_HTTP_EXPORT_ALL=1",
+		},
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, pass, ok := r.BasicAuth()
+		isReceive := strings.Contains(r.URL.Path, "git-receive-pack") || r.URL.Query().Get("service") == "git-receive-pack"
+		if !ok || (pass != roToken && pass != rwToken) || (isReceive && pass != rwToken) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="upstream"`)
+			http.Error(w, "unauthorized upstream", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		if isReceive {
+			seenReceiveAuth = append(seenReceiveAuth, pass)
+		} else {
+			seenUploadAuth = append(seenUploadAuth, pass)
+		}
+		mu.Unlock()
+		cgiHandler.ServeHTTP(w, r)
+	}))
+	defer upstream.Close()
+
+	// Phase 1: real `git clone` against guardrail-proxy using only ProxyToken in URL.
+	planProxy, err := NewGuardrailProxy(GuardrailProxyConfig{
+		Phase:              PhasePlan,
+		ProxyToken:         proxyToken,
+		KubeAPIServerURL:   "https://127.0.0.1:6443",
+		GitOpsRepoURL:      upstream.URL + "/acme/infra.git",
+		GitOpsAPIBaseURL:   upstream.URL,
+		GitOpsBaseBranch:   "main",
+		GitOpsBranchPrefix: "sre-fix/",
+		GitOpsROToken:      roToken,
+		GitOpsToken:        rwToken,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planSrv := httptest.NewServer(planProxy.GitOpsHandler())
+	defer planSrv.Close()
+
+	// Pre-create an empty directory to mirror Kubernetes emptyDir mount at /workspace/gitops.
+	cloneDir := filepath.Join(tmp, "workspace-gitops")
+	if err := os.MkdirAll(cloneDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	planRemoteURL := strings.Replace(planSrv.URL, "http://", fmt.Sprintf("http://x-access-token:%s@", proxyToken), 1) + "/git/"
+	runGit(tmp, "clone", "--depth=1", "--branch", "main", planRemoteURL, cloneDir)
+	gotReadme, err := os.ReadFile(filepath.Join(cloneDir, "README.md"))
+	if err != nil || string(gotReadme) != "hello myk3s\n" {
+		t.Fatalf("cloned README.md = %q, err=%v", string(gotReadme), err)
+	}
+
+	mu.Lock()
+	if len(seenUploadAuth) == 0 {
+		mu.Unlock()
+		t.Fatal("expected Phase 1 clone to authenticate upstream with GITOPS_RO_TOKEN")
+	}
+	for _, tok := range seenUploadAuth {
+		if tok != roToken {
+			mu.Unlock()
+			t.Fatalf("Phase 1 upstream token = %q, want %q", tok, roToken)
+		}
+	}
+	mu.Unlock()
+
+	// Phase 2: `git push` to sre-fix/ branch succeeds via proxy challenge/auth, while main is blocked.
+	applyProxy, err := NewGuardrailProxy(GuardrailProxyConfig{
+		Phase:              PhaseApply,
+		ProxyToken:         proxyToken,
+		KubeAPIServerURL:   "https://127.0.0.1:6443",
+		GitOpsRepoURL:      upstream.URL + "/acme/infra.git",
+		GitOpsAPIBaseURL:   upstream.URL,
+		GitOpsBaseBranch:   "main",
+		GitOpsBranchPrefix: "sre-fix/",
+		GitOpsROToken:      roToken,
+		GitOpsToken:        rwToken,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applySrv := httptest.NewServer(applyProxy.GitOpsHandler())
+	defer applySrv.Close()
+
+	applyRemoteURL := strings.Replace(applySrv.URL, "http://", fmt.Sprintf("http://x-access-token:%s@", proxyToken), 1) + "/git/"
+	runGit(cloneDir, "checkout", "-b", "sre-fix/test-git-cli")
+	if err := os.WriteFile(filepath.Join(cloneDir, "FIX.md"), []byte("patched\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(cloneDir, "add", "FIX.md")
+	runGit(cloneDir, "commit", "-m", "sre fix commit")
+
+	mainPushCmd := exec.Command("git", "push", applyRemoteURL, "HEAD:refs/heads/main")
+	mainPushCmd.Dir = cloneDir
+	mainPushCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if out, err := mainPushCmd.CombinedOutput(); err == nil {
+		t.Fatalf("push to protected main branch unexpectedly succeeded: %s", string(out))
+	}
+
+	runGit(cloneDir, "push", applyRemoteURL, "HEAD:refs/heads/sre-fix/test-git-cli")
+	branchCheck := runGit(repoDir, "rev-parse", "--verify", "refs/heads/sre-fix/test-git-cli")
+	if strings.TrimSpace(branchCheck) == "" {
+		t.Fatal("expected pushed branch sre-fix/test-git-cli in upstream bare repo")
+	}
+	mu.Lock()
+	if len(seenReceiveAuth) == 0 || seenReceiveAuth[0] != rwToken {
+		mu.Unlock()
+		t.Fatalf("Phase 2 receive-pack upstream auth = %v, want [%s]", seenReceiveAuth, rwToken)
+	}
+	mu.Unlock()
 }
 
 func TestE2E_CreateSolutionWithGuidance(t *testing.T) {
