@@ -127,6 +127,21 @@ def handle_tool(name, arguments):
     return f"unknown tool: {name}", False
 
 
+def write_json_line(obj):
+    try:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+        return True
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        return False
+
+
 def main():
     for raw in sys.stdin:
         line = raw.strip()
@@ -159,14 +174,13 @@ def main():
         else:
             if req_id is None:
                 continue
-            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "method not found"}}
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            if not write_json_line({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "method not found"}}):
+                return
             continue
 
         if req_id is not None:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": res}) + "\n")
-            sys.stdout.flush()
+            if not write_json_line({"jsonrpc": "2.0", "id": req_id, "result": res}):
+                return
 
 
 if __name__ == "__main__":

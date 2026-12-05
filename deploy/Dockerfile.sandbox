@@ -34,7 +34,7 @@ ARG TARGETARCH
 ARG KUBECTL_VERSION=v1.35.0
 ARG HELM_VERSION=v3.17.3
 ARG FLUX_VERSION=2.5.1
-ARG CODEX_VERSION=latest
+ARG CODEX_VERSION=0.174.0
 ARG AGY_INSTALL_CMD=""
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

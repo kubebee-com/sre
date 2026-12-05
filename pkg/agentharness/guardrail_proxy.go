@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -349,6 +350,8 @@ func (p *GuardrailProxy) Start(ctx context.Context) error {
 			}
 		}(spec.name, srv, serveLn)
 	}
+	log.Printf("guardrail-proxy listening phase=%s kube=%s llm=%s gitops=%s egress=%s",
+		p.cfg.Phase, p.cfg.KubeBindAddr, p.cfg.LLMBindAddr, p.cfg.GitOpsBindAddr, p.cfg.EgressBindAddr)
 
 	var runErr error
 	select {
@@ -405,9 +408,7 @@ func (p *GuardrailProxy) KubeHandler() http.Handler {
 			ModifyResponse: func(resp *http.Response) error {
 				return p.sanitizeHTTPResponse(resp)
 			},
-			ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
-				writeProxyError(rw, http.StatusBadGateway, p.redactor.SanitizeText(err.Error()))
-			},
+			ErrorHandler: p.proxyErrorHandler("kube"),
 		}
 		proxy.ServeHTTP(w, r)
 	})
@@ -453,9 +454,7 @@ func (p *GuardrailProxy) LLMHandler() http.Handler {
 					req.Header.Set("Authorization", "Bearer "+key)
 				}
 			},
-			ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
-				writeProxyError(rw, http.StatusBadGateway, p.redactor.SanitizeText(err.Error()))
-			},
+			ErrorHandler: p.proxyErrorHandler("llm"),
 		}
 		proxy.ServeHTTP(w, r)
 	})
@@ -538,9 +537,7 @@ func (p *GuardrailProxy) GitOpsHandler() http.Handler {
 					req.SetBasicAuth("x-access-token", roTok)
 				}
 			},
-			ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
-				writeProxyError(rw, http.StatusBadGateway, p.redactor.SanitizeText(err.Error()))
-			},
+			ErrorHandler: p.proxyErrorHandler("gitops"),
 		}
 		proxy.ServeHTTP(w, r)
 	})
@@ -724,7 +721,9 @@ func (p *GuardrailProxy) handleConnectTunnel(w http.ResponseWriter, r *http.Requ
 
 	targetConn, err := p.guardedDialContext(r.Context(), "tcp", net.JoinHostPort(host, port))
 	if err != nil {
-		writeProxyError(w, http.StatusBadGateway, p.redactor.SanitizeText(err.Error()))
+		safeErr := p.redactor.SanitizeText(err.Error())
+		log.Printf("guardrail-proxy egress CONNECT error port=%s: %s", port, safeErr)
+		writeProxyError(w, http.StatusBadGateway, safeErr)
 		return
 	}
 
@@ -1242,6 +1241,18 @@ func singleJoiningSlash(a, b string) string {
 		return a + "/" + b
 	}
 	return a + b
+}
+
+func (p *GuardrailProxy) proxyErrorHandler(component string) func(http.ResponseWriter, *http.Request, error) {
+	return func(rw http.ResponseWriter, req *http.Request, err error) {
+		safeErr := p.redactor.SanitizeText(err.Error())
+		method := ""
+		if req != nil {
+			method = req.Method
+		}
+		log.Printf("guardrail-proxy %s upstream error method=%s: %s", component, method, safeErr)
+		writeProxyError(rw, http.StatusBadGateway, safeErr)
+	}
 }
 
 func writeProxyError(w http.ResponseWriter, status int, msg string) {

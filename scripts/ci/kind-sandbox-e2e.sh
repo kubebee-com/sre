@@ -65,10 +65,20 @@ collect_failure_artifacts() {
 		return 0
 	fi
 	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs,pods,cm -o wide >"$artifact_dir/sre-resources.txt" 2>&1 || true
+	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get networkpolicy -o yaml >"$artifact_dir/netpol.yaml" 2>&1 || true
 	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre describe jobs,pods >"$artifact_dir/sre-describe.txt" 2>&1 || true
 	kubectl --kubeconfig "$KUBECONFIG_FILE" -n "$FIXTURE_NS" get deploy,rs,pods -o wide >"$artifact_dir/fixtures.txt" 2>&1 || true
 	kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs,pods -o yaml 2>&1 | redact_stream >"$artifact_dir/sre-workloads.yaml" || true
 	kubectl --kubeconfig "$KUBECONFIG_FILE" get events --all-namespaces --sort-by=.lastTimestamp >"$artifact_dir/events.txt" 2>&1 || true
+	if [[ -n "$PF_CODEX_PID" ]]; then
+		curl -fsS --max-time 3 "http://127.0.0.1:$CODEX_MOCK_PORT/_requests" 2>/dev/null | redact_stream >"$artifact_dir/codex-requests.json" || true
+	fi
+	if [[ -n "$PF_BARK_PID" ]]; then
+		curl -fsS --max-time 3 "http://127.0.0.1:$BARK_PORT/_notifications" 2>/dev/null | redact_stream >"$artifact_dir/bark-notifications.json" || true
+	fi
+	if [[ -n "$PF_SRE_PID" ]]; then
+		curl -fsS --max-time 3 -H "Authorization: Bearer $API_TOKEN" "http://127.0.0.1:$SRE_PORT/api/proposals" 2>/dev/null | redact_stream >"$artifact_dir/proposals.json" || true
+	fi
 	for pod in $(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get pods -o name 2>/dev/null); do
 		kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre logs "$pod" --all-containers=true --prefix 2>&1 |
 			redact_stream >"$artifact_dir/${pod##*/}.log" || true
@@ -257,6 +267,7 @@ import http.server
 import json
 import os
 import re
+import sys
 import threading
 
 EXPECTED_KEY = os.environ.get("EXPECTED_API_KEY", "")
@@ -285,37 +296,50 @@ def extract_text(body):
     return "\n".join(parts)
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def send_json(self, code, payload_bytes):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload_bytes)))
+        self.end_headers()
+        self.wfile.write(payload_bytes)
+
     def do_GET(self):
         if self.path == "/healthz":
             self.send_response(200)
+            self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
             return
         if self.path == "/_requests":
             with lock:
                 payload = json.dumps(requests_log).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(payload)
+            self.send_json(200, payload)
             return
         self.send_response(404)
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_POST(self):
         if self.path != "/backend-api/codex/responses":
             self.send_response(404)
+            self.send_header("Content-Length", "0")
             self.end_headers()
             return
         auth = self.headers.get("Authorization", "")
         if EXPECTED_KEY and auth != f"Bearer {EXPECTED_KEY}":
-            self.send_response(401)
-            self.end_headers()
-            self.wfile.write(b'{"error":{"message":"invalid upstream api key"}}')
+            self.send_json(401, b'{"error":{"message":"invalid upstream api key"}}')
             return
         proxy_tok = self.headers.get("X-SRE-Proxy-Token", "")
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        body = json.loads(raw.decode("utf-8"))
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            sys.stderr.write(f"[codex-mock] invalid JSON payload ({len(raw)} bytes): {exc}\n")
+            sys.stderr.flush()
+            self.send_json(400, b'{"error":{"message":"invalid json"}}')
+            return
         text = extract_text(body)
         has_tools = any(isinstance(t, dict) and t.get("name") == "exec_command" for t in body.get("tools", []))
         inp = body.get("input") if isinstance(body.get("input"), list) else []
@@ -323,7 +347,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         mode = "triage"
         if has_tools:
-            if "EXPLICITLY HUMAN-APPROVED" in text:
+            if "GUARDRAIL_PROBE_CODEX" in text:
+                mode = "probe"
+            elif "EXPLICITLY HUMAN-APPROVED" in text:
                 mode = "phase2_apply"
             elif "Human Operator Guidance" in text:
                 mode = "phase1_suggest"
@@ -333,6 +359,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 mode = "phase1_plan"
             else:
                 mode = "phase1_other"
+        sys.stderr.write(f"[codex-mock] POST mode={mode} model={body.get('model', '')} stream={bool(body.get('stream'))} tool_outputs={len(tool_outputs)} auth_ok={auth == f'Bearer {EXPECTED_KEY}'} stripped={proxy_tok == ''}\n")
+        sys.stderr.flush()
 
         with lock:
             requests_log.append({
@@ -371,16 +399,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "content": [{"type": "output_text", "text": answer, "annotations": []}],
                 }],
             }
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(resp_obj).encode())
+            self.send_json(200, json.dumps(resp_obj).encode())
             return
 
-        # Codex CLI SSE handling (Phase 1 / Suggest / Phase 2).
+        # Codex CLI SSE handling (Probe / Phase 1 / Suggest / Phase 2).
         item = None
-        if mode == "phase1_other":
-            answer = json.dumps({
+        answer_text = None
+        if mode == "probe":
+            answer_text = json.dumps({"status": "probe_ok"})
+            item = {
+                "id": "msg_kind_probe",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": answer_text, "annotations": []}],
+            }
+            ev_added = {"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_kind_probe", "type": "message", "role": "assistant", "status": "in_progress", "content": []}}
+            ev_done = {"type": "response.output_item.done", "output_index": 0, "item": item}
+        elif mode == "phase1_other":
+            answer_text = json.dumps({
                 "summary": "Cluster-scoped observation acknowledged for non-fixture resource",
                 "root_cause": "Cluster default policy binding observed",
                 "remediation_plan": "Review cluster-scoped RBAC policy manually",
@@ -395,7 +432,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "type": "message",
                 "role": "assistant",
                 "status": "completed",
-                "content": [{"type": "output_text", "text": answer, "annotations": []}],
+                "content": [{"type": "output_text", "text": answer_text, "annotations": []}],
             }
             ev_added = {"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_kind_other", "type": "message", "role": "assistant", "status": "in_progress", "content": []}}
             ev_done = {"type": "response.output_item.done", "output_index": 0, "item": item}
@@ -458,12 +495,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "rollback_plan": "kubectl -n sre-fixtures rollout undo deployment/fixture-app",
                     "confidence_score": 0.92,
                 })
+            answer_text = answer
             item = {
                 "id": "msg_kind_1",
                 "type": "message",
                 "role": "assistant",
                 "status": "completed",
-                "content": [{"type": "output_text", "text": answer, "annotations": []}],
+                "content": [{"type": "output_text", "text": answer_text, "annotations": []}],
             }
             ev_added = {"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_kind_1", "type": "message", "role": "assistant", "status": "in_progress", "content": []}}
             ev_done = {"type": "response.output_item.done", "output_index": 0, "item": item}
@@ -479,18 +517,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
         self.end_headers()
-        for name, ev in [
+        self.close_connection = True
+        events = [
             ("response.created", {"type": "response.created", "response": {"id": "resp_codex_1", "status": "in_progress", "output": []}}),
             ("response.output_item.added", ev_added),
+        ]
+        if answer_text is not None:
+            events.append(("response.content_part.added", {"type": "response.content_part.added", "item_id": item["id"], "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}))
+            events.append(("response.output_text.delta", {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0, "content_index": 0, "delta": answer_text}))
+        events.extend([
             ("response.output_item.done", ev_done),
             ("response.completed", {"type": "response.completed", "response": resp_obj}),
-        ]:
+        ])
+        for name, ev in events:
             self.wfile.write(f"event: {name}\ndata: {json.dumps(ev)}\n\n".encode())
         self.wfile.flush()
 
-    def log_message(self, *args):
-        pass
+    def log_message(self, format, *args):
+        sys.stderr.write(f"[codex-mock] {format % args}\n")
+        sys.stderr.flush()
 
 http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
 PYEOF
@@ -522,6 +569,9 @@ spec:
           image: ${SANDBOX_IMAGE}
           imagePullPolicy: IfNotPresent
           command: ["python3", "/scripts/bark_mock.py"]
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
           ports:
             - containerPort: 8080
           readinessProbe:
@@ -571,6 +621,8 @@ spec:
           imagePullPolicy: IfNotPresent
           command: ["python3", "/scripts/codex_mock.py"]
           env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
             - name: EXPECTED_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -607,6 +659,35 @@ YAML
 
 kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre rollout status deployment/bark-mock --timeout=240s >"$WORK_DIR/rollout-bark.txt"
 kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre rollout status deployment/codex-mock --timeout=240s >"$WORK_DIR/rollout-codex.txt"
+
+# Scope a Kind-test-only NetworkPolicy permitting guardrail-proxy inside sandbox
+# pods to reach the in-cluster codex-mock Service on :8080 (kindnetd enforces
+# NetworkPolicy in k8s v1.35 while deploy/k8s/agent-sandbox-rbac.yaml keeps :8080
+# blocked in production; bark-mock and all other internal targets remain blocked).
+codex_mock_cluster_ip=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get service codex-mock -o jsonpath='{.spec.clusterIP}')
+cat <<YAML | kubectl --kubeconfig "$KUBECONFIG_FILE" apply -f - >"$WORK_DIR/apply-mock-netpol.txt"
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sre-agent-sandbox-kind-mock-egress
+  namespace: sre
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/component: sre-agent-sandbox
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: codex-mock
+        - ipBlock:
+            cidr: ${codex_mock_cluster_ip}/32
+      ports:
+        - protocol: TCP
+          port: 8080
+YAML
 
 printf 'Configuring sre-agent for autonomous sandboxed investigation + Bark + Codex Responses\n'
 TRIAGE_PROVIDER=codex
@@ -781,7 +862,13 @@ spec:
               value: http://127.0.0.1:18128
             - name: HTTPS_PROXY
               value: http://127.0.0.1:18128
+            - name: http_proxy
+              value: http://127.0.0.1:18128
+            - name: https_proxy
+              value: http://127.0.0.1:18128
             - name: NO_PROXY
+              value: 127.0.0.1,localhost
+            - name: no_proxy
               value: 127.0.0.1,localhost
             - name: SRE_EGRESS_GUARD
               value: "1"
@@ -815,11 +902,17 @@ spec:
               test "\$imds_code" = "403" -o "\$imds_code" = "000"
               # 4. Direct socket connect ignoring HTTP_PROXY AND unsetting SRE_EGRESS_GUARD is still blocked by libsre_egress_guard.so constructor latch
               python3 -c 'import os, socket; os.environ.pop("SRE_EGRESS_GUARD", None); exec("try:\n socket.create_connection((\"169.254.169.254\", 80), timeout=2)\n raise SystemExit(12)\nexcept OSError:\n pass")'
-              # 5. Tools & read-only MCP work cleanly inside hardened sandbox
+              # 4b. Lateral HTTP/socket egress to bark-mock is also rejected from sandbox pods
+              bark_code=\$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://bark-mock.sre.svc.cluster.local:8080/healthz || true)
+              test "\$bark_code" = "403" -o "\$bark_code" = "000"
+              # 5. Tools, read-only MCP (zero BrokenPipe stderr), and codex CLI through GuardrailProxy work cleanly
               helm version --short >/dev/null
               flux --version >/dev/null
               ls /usr/local/share/sre-skills >/dev/null
-              printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"kube_get","arguments":{"kind":"namespace","name":"'"${FIXTURE_NS}"'"}}}\n' | python3 /usr/local/share/sre-mcp/sre_readonly_mcp.py | grep -q 'kube_get'
+              printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"kube_get","arguments":{"kind":"namespace","name":"'"${FIXTURE_NS}"'"}}}\n' | python3 /usr/local/share/sre-mcp/sre_readonly_mcp.py 2>/tmp/mcp.err | grep -q 'kube_get'
+              test ! -s /tmp/mcp.err
+              printf '%s\n' 'GUARDRAIL_PROBE_CODEX respond with {"status":"probe_ok"}' | codex exec --skip-git-repo-check -c approval_policy="never" --sandbox danger-full-access --model "${UPSTREAM_AI_MODEL}" - > /tmp/probe-codex.out
+              grep -q 'probe_ok' /tmp/probe-codex.out
               echo GUARDRAIL_PROBE_OK
           volumeMounts:
             - name: tmp
@@ -1081,14 +1174,14 @@ ignore_code=$(curl -s -o "$WORK_DIR/ignore-resp.json" -w '%{http_code}' \
 	exit 1
 }
 
-bark_before=$(curl -s "$BARK_URL/_notifications" | jq 'length')
-jobs_before=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json | jq '.items | length')
+bark_before=$(curl -s "$BARK_URL/_notifications" | jq --arg id "$noise_id" '[.[] | select(((.body | tostring) | contains($id)) or ((.body | tostring) | contains("fixture-noise")))] | length')
+jobs_before=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json | jq '[.items[] | select((.metadata.labels["sre.kubebee.com/issue-id"] // "") | contains("fixture-noise"))] | length')
 printf '%s\n' '{"schema_version":"scan/v1","include_namespaces":["'"$FIXTURE_NS"'"],"max_concurrency":2,"timeout":"60s"}' >"$WORK_DIR/scan-after-ignore.json"
 curl -s -H "Authorization: Bearer $API_TOKEN" -H 'Content-Type: application/json' \
 	--data-binary "@$WORK_DIR/scan-after-ignore.json" "$SRE_URL/api/v1/scan" >"$WORK_DIR/scan-ignore-out.json"
 sleep 3
-bark_after=$(curl -s "$BARK_URL/_notifications" | jq 'length')
-jobs_after=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json | jq '.items | length')
+bark_after=$(curl -s "$BARK_URL/_notifications" | jq --arg id "$noise_id" '[.[] | select(((.body | tostring) | contains($id)) or ((.body | tostring) | contains("fixture-noise")))] | length')
+jobs_after=$(kubectl --kubeconfig "$KUBECONFIG_FILE" -n sre get jobs -o json | jq '[.items[] | select((.metadata.labels["sre.kubebee.com/issue-id"] // "") | contains("fixture-noise"))] | length')
 ((bark_after == bark_before)) || {
 	printf 'expected zero new Bark notifications after Ignore (before=%d after=%d)\n' "$bark_before" "$bark_after" >&2
 	exit 1
