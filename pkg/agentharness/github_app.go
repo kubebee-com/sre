@@ -236,3 +236,132 @@ func CloseGitHubPullRequest(ctx context.Context, client *http.Client, apiBaseURL
 	}
 	return nil
 }
+
+// LookupGitHubBranchPR checks GitHub for an existing open or closed-without-merge
+// pull request matching either the exact deterministic head branch or an open PR
+// sharing the same controller/category branchStem.
+func LookupGitHubBranchPR(ctx context.Context, client *http.Client, apiBaseURL, repoURL, token, branch, branchStem string) (*PRLookupResult, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return &PRLookupResult{}, nil
+	}
+	parsedRepo, err := url.Parse(strings.TrimSpace(repoURL))
+	if err != nil || parsedRepo.Host == "" {
+		return nil, fmt.Errorf("invalid repo URL %q", repoURL)
+	}
+	owner, repo, err := parseOwnerRepo(parsedRepo.Path)
+	if err != nil {
+		return nil, err
+	}
+	apiBase := strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	if apiBase == "" {
+		if derived := deriveGitOpsAPIBase(parsedRepo); derived != nil {
+			apiBase = strings.TrimRight(derived.String(), "/")
+		}
+	}
+	if apiBase == "" {
+		return nil, errors.New("unable to derive gitops API base URL")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+
+	type ghPR struct {
+		Number   int        `json:"number"`
+		State    string     `json:"state"`
+		HTMLURL  string     `json:"html_url"`
+		Draft    bool       `json:"draft"`
+		MergedAt *time.Time `json:"merged_at"`
+		Head     struct {
+			Ref string `json:"ref"`
+		} `json:"head"`
+	}
+	fetch := func(endpoint string) ([]ghPR, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("User-Agent", "kubebee-sre")
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			return nil, doErr
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return nil, fmt.Errorf("github pulls lookup HTTP %d", resp.StatusCode)
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		var prs []ghPR
+		if decErr := json.Unmarshal(raw, &prs); decErr != nil {
+			return nil, decErr
+		}
+		return prs, nil
+	}
+
+	// 1. Exact deterministic branch match (both open and closed-without-merge).
+	if b := strings.TrimSpace(branch); b != "" {
+		exactURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=all&head=%s&per_page=10",
+			apiBase, url.PathEscape(owner), url.PathEscape(repo), url.QueryEscape(owner+":"+b))
+		prs, fetchErr := fetch(exactURL)
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		var closedUnmerged *ghPR
+		for i := range prs {
+			pr := &prs[i]
+			if strings.EqualFold(pr.State, "open") {
+				return &PRLookupResult{
+					Found:    true,
+					State:    "open",
+					PRURL:    pr.HTMLURL,
+					PRNumber: pr.Number,
+					Branch:   pr.Head.Ref,
+					Draft:    pr.Draft,
+				}, nil
+			}
+			if strings.EqualFold(pr.State, "closed") && pr.MergedAt == nil && closedUnmerged == nil {
+				closedUnmerged = pr
+			}
+		}
+		if closedUnmerged != nil {
+			return &PRLookupResult{
+				Found:    true,
+				State:    "closed",
+				Merged:   false,
+				PRURL:    closedUnmerged.HTMLURL,
+				PRNumber: closedUnmerged.Number,
+				Branch:   closedUnmerged.Head.Ref,
+				Draft:    closedUnmerged.Draft,
+			}, nil
+		}
+	}
+
+	// 2. Fallback: match any currently open PR sharing the same controller+category stem
+	// (prevents duplicate PRs alongside legacy pod-hash branch names).
+	if stem := strings.TrimSpace(branchStem); stem != "" {
+		openURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&per_page=100",
+			apiBase, url.PathEscape(owner), url.PathEscape(repo))
+		prs, fetchErr := fetch(openURL)
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		for i := range prs {
+			pr := &prs[i]
+			if strings.HasPrefix(pr.Head.Ref, stem) {
+				return &PRLookupResult{
+					Found:    true,
+					State:    "open",
+					PRURL:    pr.HTMLURL,
+					PRNumber: pr.Number,
+					Branch:   pr.Head.Ref,
+					Draft:    pr.Draft,
+				}, nil
+			}
+		}
+	}
+
+	return &PRLookupResult{}, nil
+}

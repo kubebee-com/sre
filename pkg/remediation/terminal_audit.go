@@ -14,7 +14,7 @@ func (e *Engine) transition(id string, from, to ProposalStatus, mutate func(*Pro
 		e.persistenceErrors.Add(1)
 		log.Printf("Remediation state persistence failed; reconciliation required")
 	}
-	if err == nil && e.terminalObserver != nil {
+	if err == nil && e.terminalObserver != nil && event.Type != AuditEventNotify {
 		switch to {
 		case StatusCompleted, StatusFailed, StatusStale, StatusRejected, StatusExpired:
 			e.scheduleTerminal(p)

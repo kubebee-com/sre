@@ -120,9 +120,27 @@ def run_kubectl(args):
     return out[:MAX_BYTES], proc.returncode == 0
 
 
+def _resolve_proxy_token():
+    token = os.environ.get("SRE_PROXY_TOKEN", "").strip()
+    if token:
+        return token
+    kubeconfig = os.environ.get("KUBECONFIG") or os.path.expanduser("~/.kube/config")
+    try:
+        with open(kubeconfig, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if stripped.startswith("token:"):
+                    val = stripped.split(":", 1)[1].strip().strip("'\"")
+                    if val:
+                        return val
+    except OSError:
+        pass
+    return ""
+
+
 def obs_get(path, params=None):
     base = os.environ.get("SRE_OBS_PROXY_URL", "http://127.0.0.1:18083").rstrip("/")
-    token = os.environ.get("SRE_PROXY_TOKEN", "")
+    token = _resolve_proxy_token()
     url = base + path
     if params:
         qs = urllib.parse.urlencode(params)

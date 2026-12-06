@@ -364,3 +364,193 @@ func TestPhasePRGuardrailsAndObsProxy(t *testing.T) {
 		t.Fatalf("expected 403 for admin prometheus path, got %d", resp.StatusCode)
 	}
 }
+
+func TestDeterministicPRBranchControllerStableAndLegacyStemDedup(t *testing.T) {
+	dsPodA := &scanner.Issue{
+		ID:        "log-falco-a",
+		Namespace: "falco",
+		Kind:      "Pod",
+		Name:      "falco-4q2fp",
+		Parent:    &scanner.ResourceRef{Namespace: "falco", Kind: "DaemonSet", Name: "falco"},
+		Category:  scanner.CategoryPodLogError,
+		Summary:   "Transient error snippet A",
+		Details:   "line 1: timeout connecting to endpoint 10.42.1.5",
+	}
+	dsPodB := &scanner.Issue{
+		ID:        "log-falco-b",
+		Namespace: "falco",
+		Kind:      "Pod",
+		Name:      "falco-9x2ab",
+		Parent:    &scanner.ResourceRef{Namespace: "falco", Kind: "DaemonSet", Name: "falco"},
+		Category:  scanner.CategoryPodLogError,
+		Summary:   "Different log snippet B",
+		Details:   "line 2: connection reset by peer 10.42.6.9",
+	}
+
+	bA := DeterministicPRBranch("sre-fix/", dsPodA)
+	bB := DeterministicPRBranch("sre-fix/", dsPodB)
+	if bA != bB {
+		t.Fatalf("DaemonSet sibling pods must share exact deterministic branch: %q vs %q", bA, bB)
+	}
+	stemA := DeterministicPRBranchStem("sre-fix/", dsPodA)
+	if stemA != "sre-fix/podlogerror-falco-falco-" {
+		t.Fatalf("unexpected DaemonSet stem: %q", stemA)
+	}
+	if !strings.HasPrefix("sre-fix/podlogerror-falco-falco-4q2fp-7875135f", stemA) {
+		t.Fatalf("stem %q must match legacy pod-hash branch", stemA)
+	}
+
+	// Deployment pods without OwnerKind populated still strip pod hash suffixes.
+	depPodA := &scanner.Issue{
+		ID:        "dep-a",
+		Namespace: "apps",
+		Kind:      "Pod",
+		Name:      "payments-api-7c9d8b6f5-abc12",
+		Category:  scanner.CategoryCrashLoop,
+	}
+	depPodB := &scanner.Issue{
+		ID:        "dep-b",
+		Namespace: "apps",
+		Kind:      "Pod",
+		Name:      "payments-api-5f4e3d2c1-xyz99",
+		Category:  scanner.CategoryCrashLoop,
+	}
+	if gotA, gotB := DeterministicPRBranch("sre-fix/", depPodA), DeterministicPRBranch("sre-fix/", depPodB); gotA != gotB {
+		t.Fatalf("Deployment pods after rollout must share branch: %q vs %q", gotA, gotB)
+	}
+
+	// StatefulSet pod stem matches legacy pod-ordinal branch.
+	stsPod := &scanner.Issue{
+		Namespace: "monitoring",
+		Kind:      "Pod",
+		Name:      "fleet-malware-scanner-0",
+		Parent:    &scanner.ResourceRef{Namespace: "monitoring", Kind: "StatefulSet", Name: "fleet-malware-scanner"},
+		Category:  scanner.CategoryPodLogError,
+	}
+	stsStem := DeterministicPRBranchStem("sre-fix/", stsPod)
+	if !strings.HasPrefix("sre-fix/podlogerror-monitoring-fleet-malware-scanner-0-bc8914dc", stsStem) {
+		t.Fatalf("StatefulSet stem %q must match legacy ordinal branch", stsStem)
+	}
+}
+
+func TestLookupGitHubBranchPRAndGuardrailStemReuse(t *testing.T) {
+	var allPRs []map[string]any
+	var openPRs []map[string]any
+	var createdPRs, updatedPRs int
+
+	mockGitHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/compare/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]string{{"filename": "apps/falco/values.yaml", "patch": "+enabled: true"}},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+			if r.URL.Query().Get("state") == "all" {
+				_ = json.NewEncoder(w).Encode(allPRs)
+			} else {
+				_ = json.NewEncoder(w).Encode(openPRs)
+			}
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/pulls/"):
+			updatedPRs++
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+			createdPRs++
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"html_url": "https://github.com/org/myk3s/pull/99",
+				"number":   99,
+				"draft":    true,
+			})
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer mockGitHub.Close()
+
+	repoURL := mockGitHub.URL + "/org/myk3s.git"
+	tok := "test-lookup-token"
+
+	// 1. Exact open branch match.
+	allPRs = []map[string]any{{
+		"number":   10,
+		"state":    "open",
+		"html_url": "https://github.com/org/myk3s/pull/10",
+		"draft":    true,
+		"head":     map[string]string{"ref": "sre-fix/podlogerror-falco-falco-a1b2c3d4"},
+	}}
+	res, err := LookupGitHubBranchPR(context.Background(), mockGitHub.Client(), mockGitHub.URL, repoURL, tok, "sre-fix/podlogerror-falco-falco-a1b2c3d4", "sre-fix/podlogerror-falco-falco-")
+	if err != nil || !res.Found || res.State != "open" || res.PRNumber != 10 {
+		t.Fatalf("expected exact open PR #10, got res=%+v err=%v", res, err)
+	}
+
+	// 2. Closed without merge -> Found=true, State="closed", Merged=false.
+	allPRs = []map[string]any{{
+		"number":    11,
+		"state":     "closed",
+		"merged_at": nil,
+		"html_url":  "https://github.com/org/myk3s/pull/11",
+		"head":      map[string]string{"ref": "sre-fix/podlogerror-falco-falco-a1b2c3d4"},
+	}}
+	res, err = LookupGitHubBranchPR(context.Background(), mockGitHub.Client(), mockGitHub.URL, repoURL, tok, "sre-fix/podlogerror-falco-falco-a1b2c3d4", "sre-fix/podlogerror-falco-falco-")
+	if err != nil || !res.Found || res.State != "closed" || res.Merged || res.PRNumber != 11 {
+		t.Fatalf("expected closed-unmerged PR #11, got res=%+v err=%v", res, err)
+	}
+
+	// 3. Stem fallback matches legacy pod-hash open PR even when exact head differs.
+	allPRs = nil
+	openPRs = []map[string]any{{
+		"number":   1,
+		"state":    "open",
+		"html_url": "https://github.com/org/myk3s/pull/1",
+		"draft":    true,
+		"head":     map[string]string{"ref": "sre-fix/podlogerror-falco-falco-4q2fp-7875135f"},
+	}}
+	res, err = LookupGitHubBranchPR(context.Background(), mockGitHub.Client(), mockGitHub.URL, repoURL, tok, "sre-fix/podlogerror-falco-falco-a1b2c3d4", "sre-fix/podlogerror-falco-falco-")
+	if err != nil || !res.Found || res.State != "open" || res.PRNumber != 1 {
+		t.Fatalf("expected stem fallback open PR #1, got res=%+v err=%v", res, err)
+	}
+
+	// 4. Guardrail proxy stem-level dedup reuses legacy open PR even at MaxOpenPRs cap.
+	const proxyToken = "stem-dedup-proxy-token"
+	proxy, err := NewGuardrailProxy(GuardrailProxyConfig{
+		Phase:            PhasePR,
+		ProxyToken:       proxyToken,
+		KubeAPIServerURL: "https://127.0.0.1:6443",
+		GitOpsAPIBaseURL: mockGitHub.URL,
+		GitOpsToken:      tok,
+		MaxOpenPRs:       1, // already at cap with PR #1
+		Repos: []GitRepoConfig{
+			{Key: "myk3s", URL: repoURL, BaseBranch: "main", BranchPrefix: "sre-fix/", Default: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGuardrailProxy() error = %v", err)
+	}
+	gitSrv := httptest.NewServer(proxy.GitOpsHandler())
+	defer gitSrv.Close()
+
+	raw, _ := json.Marshal(map[string]any{
+		"repo":  "myk3s",
+		"title": "fix(falco): update",
+		"head":  "sre-fix/podlogerror-falco-falco-a1b2c3d4",
+		"base":  "main",
+		"draft": true,
+	})
+	req, _ := http.NewRequest(http.MethodPost, gitSrv.URL+"/gitops/pr", bytes.NewReader(raw))
+	req.Header.Set("X-SRE-Proxy-Token", proxyToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /gitops/pr error = %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"reused":true`) || !strings.Contains(string(body), `"pr_number":1`) {
+		t.Fatalf("expected 200 reused PR #1 via stem dedup, got status=%d body=%s", resp.StatusCode, string(body))
+	}
+	if createdPRs != 0 || updatedPRs != 1 {
+		t.Fatalf("expected createdPRs=0 updatedPRs=1, got created=%d updated=%d", createdPRs, updatedPRs)
+	}
+}

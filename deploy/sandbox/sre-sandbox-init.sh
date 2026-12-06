@@ -84,4 +84,5 @@ cat >> "${CODEX_CFG_PATH}" <<EOF
 [mcp_servers.kubebee_ro]
 command = "python3"
 args = ["${SAFE_MCP_SCRIPT}"]
+env_vars = ["SRE_PROXY_TOKEN", "SRE_OBS_PROXY_URL", "SRE_GITOPS_REPOS", "KUBECONFIG"]
 EOF

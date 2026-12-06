@@ -225,7 +225,7 @@ func (a *AutoInvestigator) ConsiderIssue(
 	if a.eng.IsIssueSuppressed(issue) {
 		return false
 	}
-	if hasCoveringActiveProposal(issue, existingProposals) {
+	if hasCoveringActiveProposal(issue, existingProposals) || hasCoveringActiveProposal(issue, a.eng.ListProposals()) {
 		return false
 	}
 
@@ -345,6 +345,49 @@ func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issu
 	if a.baseCtx.Err() != nil {
 		return
 	}
+	if a.eng.IsIssueSuppressed(issue) || hasCoveringActiveProposal(issue, a.eng.ListProposals()) {
+		return
+	}
+
+	// Pre-flight GitHub PR check BEFORE running Phase 1 AI investigation: if an
+	// open PR or human-closed unmerged PR already exists on GitHub for this
+	// controller+category, skip immediately (zero duplicate PRs, zero duplicate
+	// notifications, zero wasted sandbox tokens).
+	if a.cfg != nil && a.cfg.AgentSolverAutoPREnabled {
+		if checker, ok := a.runner.(agentharness.PRChecker); ok {
+			if repo, hasRepo := agentharness.ResolveRepoForIssue(a.runner.Config().EffectiveRepos(), "", issue); hasRepo {
+				branch := agentharness.DeterministicPRBranch(repo.BranchPrefix, issue)
+				stem := agentharness.DeterministicPRBranchStem(repo.BranchPrefix, issue)
+				chkCtx, chkCancel := context.WithTimeout(a.baseCtx, 15*time.Second)
+				existing, chkErr := checker.CheckExistingPR(chkCtx, repo.Key, branch, stem)
+				chkCancel()
+				if chkErr == nil && existing != nil && existing.Found {
+					if existing.State == "open" {
+						log.Printf("Auto-investigation skipped for %s/%s: open PR #%d (%s) already exists on GitHub",
+							sanitizeLog(a.cfg, issue.Namespace), sanitizeLog(a.cfg, issue.Name), existing.PRNumber, sanitizeLog(a.cfg, existing.PRURL))
+						return
+					}
+					if existing.State == "closed" && !existing.Merged {
+						log.Printf("Auto-investigation skipped for %s/%s: PR #%d was closed without merge by a human reviewer",
+							sanitizeLog(a.cfg, issue.Namespace), sanitizeLog(a.cfg, issue.Name), existing.PRNumber)
+						_, _ = a.eng.AddSuppression(remediation.SuppressionRule{
+							ControllerKey: scanner.ControllerKey(issue),
+							Signature:     scanner.IssueSignature(issue),
+							IssueID:       issue.ID,
+							Namespace:     issue.Namespace,
+							Kind:          issue.Kind,
+							Name:          issue.Name,
+							Category:      issue.Category,
+							Reason:        fmt.Sprintf("PR #%d previously closed without merge by human reviewer", existing.PRNumber),
+							CreatedBy:     "sre-auto-pr",
+						})
+						return
+					}
+				}
+			}
+		}
+	}
+
 	solveCtx, cancel := context.WithTimeout(a.baseCtx, a.solveTimeout)
 	defer cancel()
 
@@ -354,7 +397,7 @@ func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issu
 		log.Printf("Auto-investigation failed for %s/%s: %s", sanitizeLog(a.cfg, issue.Namespace), sanitizeLog(a.cfg, issue.Name), sanitizeLog(a.cfg, err.Error()))
 		return
 	}
-	if a.eng.IsIssueSuppressed(issue) {
+	if a.eng.IsIssueSuppressed(issue) || hasCoveringActiveProposal(issue, a.eng.ListProposals()) {
 		return
 	}
 
@@ -373,18 +416,54 @@ func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issu
 	if proposal == nil || !proposal.InvestigationComplete {
 		return
 	}
+	// If CreateProposalForActor deduplicated against an existing open Auto-PR,
+	// do not launch PhasePR or send a duplicate notification.
+	if proposal.Status == remediation.StatusCompleted && strings.TrimSpace(proposal.PRURL) != "" {
+		return
+	}
 
 	// Dependabot-style PhasePR: when enabled and Phase 1 returned a confident
 	// GitOpsPR diagnosis with a concrete patch in an allowlisted category,
 	// automatically open a branch-scoped PR using the read-only cluster SA and
-	// notify the operator with the direct PR link (human still reviews & merges).
+	// notify the operator ONCE with the direct PR link (human still reviews & merges).
 	if prRunner, ok := a.runner.(agentharness.PRRunner); ok && isAutoPREligible(a.cfg, issue, sol) {
+		targetRepo, hasRepo := agentharness.ResolveRepoForIssue(a.runner.Config().EffectiveRepos(), sol.TargetRepo, sanitizedIssue)
+		var branch, stem string
+		if hasRepo {
+			branch = agentharness.DeterministicPRBranch(targetRepo.BranchPrefix, sanitizedIssue)
+			stem = agentharness.DeterministicPRBranchStem(targetRepo.BranchPrefix, sanitizedIssue)
+		}
+		// Second pre-flight check on the exact Phase-1-selected target repo before launching PhasePR.
+		if hasRepo {
+			if checker, ok := a.runner.(agentharness.PRChecker); ok {
+				chkCtx, chkCancel := context.WithTimeout(a.baseCtx, 15*time.Second)
+				existing, chkErr := checker.CheckExistingPR(chkCtx, targetRepo.Key, branch, stem)
+				chkCancel()
+				if chkErr == nil && existing != nil && existing.Found {
+					if existing.State == "open" && strings.TrimSpace(existing.PRURL) != "" {
+						log.Printf("Auto-PR skipped for %s/%s: reusing already-open PR #%d (%s) silently",
+							sanitizeLog(a.cfg, issue.Namespace), sanitizeLog(a.cfg, issue.Name), existing.PRNumber, sanitizeLog(a.cfg, existing.PRURL))
+						if updated, recErr := a.eng.RecordPROpened(proposal.ID, "sre-auto-pr", targetRepo.Key, existing.Branch, existing.PRURL, existing.PRNumber, existing.Draft, fmt.Sprintf("Linked existing open PR #%d", existing.PRNumber)); recErr == nil && updated != nil {
+							_ = a.eng.MarkNotified(updated.ID)
+						}
+						return
+					}
+					if existing.State == "closed" && !existing.Merged {
+						log.Printf("Auto-PR skipped for %s/%s: PR #%d previously closed without merge", sanitizeLog(a.cfg, issue.Namespace), sanitizeLog(a.cfg, issue.Name), existing.PRNumber)
+						_, _ = a.eng.Ignore(proposal.ID, "sre-auto-pr", "PR previously closed without merge by human reviewer", 30*24*time.Hour)
+						return
+					}
+				}
+			}
+		}
+
 		prCtx, prCancel := context.WithTimeout(a.baseCtx, a.solveTimeout)
 		prReq := agentharness.PRRequest{
 			ProposalID:       proposal.ID,
 			Issue:            sanitizedIssue,
 			Harness:          sol.Harness,
 			TargetRepo:       sol.TargetRepo,
+			Branch:           branch,
 			Draft:            a.cfg.AgentSolverAutoPRDraft,
 			AutoMerge:        isAutoMergeEligible(a.cfg, issue),
 			Labels:           []string{"kubebee-sre", strings.ToLower(string(issue.Category))},
@@ -415,12 +494,24 @@ func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issu
 					prRes.Summary,
 				)
 				if recErr == nil && updated != nil {
-					log.Printf("Auto-PR opened for proposal %s: %s (repo=%s branch=%s draft=%v)",
-						sanitizeLog(a.cfg, updated.ID), sanitizeLog(a.cfg, updated.PRURL), sanitizeLog(a.cfg, updated.PRRepo), sanitizeLog(a.cfg, updated.PRBranch), updated.PRDraft)
+					log.Printf("Auto-PR %s for proposal %s: %s (repo=%s branch=%s draft=%v)",
+						prActionLabel(prRes.Reused), sanitizeLog(a.cfg, updated.ID), sanitizeLog(a.cfg, updated.PRURL), sanitizeLog(a.cfg, updated.PRRepo), sanitizeLog(a.cfg, updated.PRBranch), updated.PRDraft)
+					// Notify strictly ONCE per newly opened PR: never notify again when
+					// updating an existing open PR (Reused) or if durably already notified.
+					if prRes.Reused || a.eng.AlreadyNotifiedForIssueOrPR(updated) {
+						_ = a.eng.MarkNotified(updated.ID)
+						return
+					}
 					if a.notif != nil {
+						prKey := "pr:" + strings.TrimSpace(updated.PRURL)
+						branchKey := "branch:" + strings.TrimSpace(updated.PRBranch)
 						a.mu.Lock()
-						alreadyNotified := a.known[updated.ID]
+						alreadyNotified := a.known[updated.ID] || a.known[prKey] || (updated.PRBranch != "" && a.known[branchKey])
 						a.known[updated.ID] = true
+						a.known[prKey] = true
+						if updated.PRBranch != "" {
+							a.known[branchKey] = true
+						}
 						a.mu.Unlock()
 						if !alreadyNotified {
 							notifyCtx, notifyCancel := context.WithTimeout(a.baseCtx, 30*time.Second)
@@ -433,6 +524,8 @@ func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issu
 							}
 							if nErr != nil {
 								log.Printf("Auto-PR notification failed for proposal %s: %s", sanitizeLog(a.cfg, updated.ID), sanitizeLog(a.cfg, nErr.Error()))
+							} else {
+								_ = a.eng.MarkNotified(updated.ID)
 							}
 						}
 					}
@@ -446,6 +539,9 @@ func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issu
 	}
 
 	if a.notif != nil {
+		if a.eng.AlreadyNotifiedForIssueOrPR(proposal) {
+			return
+		}
 		a.mu.Lock()
 		knownSnapshot := a.known
 		if knownSnapshot[proposal.ID] {
@@ -462,6 +558,8 @@ func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issu
 		a.mu.Unlock()
 		if err != nil {
 			log.Printf("Auto-investigation notification failed for proposal %s: %s", sanitizeLog(a.cfg, proposal.ID), sanitizeLog(a.cfg, err.Error()))
+		} else {
+			_ = a.eng.MarkNotified(proposal.ID)
 		}
 	}
 	_ = dedupKey
@@ -689,6 +787,8 @@ func hasCoveringActiveProposal(issue *scanner.Issue, proposals []*remediation.Pr
 	}
 	sig := scanner.IssueSignature(issue)
 	ctrlKey := scanner.ControllerKey(issue)
+	branch := agentharness.DeterministicPRBranch("", issue)
+	branchStem := agentharness.DeterministicPRBranchStem("", issue)
 	for _, p := range proposals {
 		if p == nil {
 			continue
@@ -712,6 +812,11 @@ func hasCoveringActiveProposal(issue *scanner.Issue, proposals []*remediation.Pr
 		if ctrlKey != "" && p.ControllerKey == ctrlKey {
 			return true
 		}
+		if isOpenPR && p.PRBranch != "" {
+			if strings.EqualFold(p.PRBranch, branch) || (branchStem != "" && strings.HasPrefix(p.PRBranch, branchStem)) {
+				return true
+			}
+		}
 		if p.Namespace == issue.Namespace && p.Kind == issue.Kind && p.Name == issue.Name {
 			return true
 		}
@@ -720,16 +825,26 @@ func hasCoveringActiveProposal(issue *scanner.Issue, proposals []*remediation.Pr
 }
 
 func autoInvestigateDedupKey(issue *scanner.Issue) string {
-	if sig := scanner.IssueSignature(issue); sig != "" {
-		return sig
-	}
-	if ctrl := scanner.ControllerKey(issue); ctrl != "" {
-		return ctrl
-	}
 	if issue == nil {
 		return ""
 	}
+	// Key on stable controller + category so DaemonSet/Deployment pod restarts
+	// or different log lines on the same workload share one in-flight slot and
+	// one cooldown window, preventing duplicate investigations and PRs.
+	if ctrl := scanner.ControllerKey(issue); ctrl != "" {
+		return ctrl + "|" + string(issue.Category)
+	}
+	if sig := scanner.IssueSignature(issue); sig != "" {
+		return sig
+	}
 	return fmt.Sprintf("%s/%s/%s/%s", issue.Namespace, issue.Kind, issue.Name, issue.Category)
+}
+
+func prActionLabel(reused bool) string {
+	if reused {
+		return "updated existing PR"
+	}
+	return "opened"
 }
 
 func notifyRevisedProposal(ctx context.Context, notif proposalCreationNotifier, proposal *remediation.Proposal, known map[string]bool, mu *sync.Mutex) error {
@@ -872,7 +987,29 @@ func isAutoMergeEligible(cfg *config.Config, issue *scanner.Issue) bool {
 	return false
 }
 
-const staleProposalGraceWindow = 5 * time.Minute
+const (
+	staleProposalGraceWindow   = 15 * time.Minute
+	openPRAutoCloseGraceWindow = 24 * time.Hour
+)
+
+// isIntermittentPRCategory marks categories whose signal can flicker off
+// between scans (log snippets, events, periodic jobs). Open PRs for these
+// categories stay open for human review instead of being closed prematurely and
+// re-opened on the next recurrence.
+func isIntermittentPRCategory(cat string) bool {
+	switch scanner.IssueCategory(strings.TrimSpace(cat)) {
+	case scanner.CategoryPodLogError,
+		scanner.CategoryWarningEvent,
+		scanner.CategoryJobFailed,
+		scanner.CategoryJobBackoffExceeded,
+		scanner.CategoryJobDeadlineExceeded,
+		scanner.CategoryCronJobFailed,
+		scanner.CategoryHighRestarts:
+		return true
+	default:
+		return false
+	}
+}
 
 func reconcileResolvedProposalsAndPRs(
 	ctx context.Context,
@@ -918,14 +1055,17 @@ func reconcileResolvedProposalsAndPRs(
 		if p == nil || p.PRNumber <= 0 {
 			continue
 		}
-		if now.Sub(p.UpdatedAt) < staleProposalGraceWindow {
+		if isIntermittentPRCategory(p.Category) {
+			continue
+		}
+		if now.Sub(p.UpdatedAt) < openPRAutoCloseGraceWindow {
 			continue
 		}
 		if remediation.ProposalMatchesActiveSet(p, activeIDs, activeSigs, activeCtrlKeys) {
 			continue
 		}
 		closeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		comment := fmt.Sprintf("Closing automatically via Kubebee SRE: underlying cluster issue `%s` (%s/%s) is no longer active in full cluster scans.", p.IssueID, p.Namespace, p.Name)
+		comment := fmt.Sprintf("Closing automatically via Kubebee SRE: underlying cluster issue `%s` (%s/%s) has remained resolved for over 24h in cluster scans.", p.IssueID, p.Namespace, p.Name)
 		closeErr := prRunner.ClosePullRequest(closeCtx, p.PRRepo, p.PRNumber, comment)
 		cancel()
 		if closeErr != nil {

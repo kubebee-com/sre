@@ -69,6 +69,7 @@ const (
 	AuditEventExpire            AuditEventType = "expire"
 	AuditEventAutoPR            AuditEventType = "auto_pr"
 	AuditEventPRClosed          AuditEventType = "pr_closed"
+	AuditEventNotify            AuditEventType = "notify"
 )
 
 // ProposalRevision captures an archived diagnosis/guidance cycle prior to a revision.
@@ -543,7 +544,8 @@ func transitionState(state *proposalState, id string, from, to ProposalStatus, m
 		if proposal.ID != id {
 			continue
 		}
-		if proposal.Status != from || !validProposalTransition(from, to) {
+		isMetadataNotify := from == to && event.Type == AuditEventNotify
+		if proposal.Status != from || (!isMetadataNotify && !validProposalTransition(from, to)) {
 			return nil, fmt.Errorf("%w: %s to %s", ErrInvalidTransition, proposal.Status, to)
 		}
 		updated := cloneProposal(proposal)
@@ -553,7 +555,9 @@ func transitionState(state *proposalState, id string, from, to ProposalStatus, m
 			}
 		}
 		updated.Status = to
-		updated.Revision++
+		if !isMetadataNotify {
+			updated.Revision++
+		}
 		updated.UpdatedAt = time.Now().UTC()
 		state.Proposals[index] = sanitizeProposalForStore(updated)
 		event = normalizeAuditEvent(event, updated, from, to)
@@ -779,6 +783,10 @@ func cloneProposal(proposal *Proposal) *Proposal {
 	if proposal.PRClosedAt != nil {
 		prClosedAt := *proposal.PRClosedAt
 		copy.PRClosedAt = &prClosedAt
+	}
+	if proposal.NotifiedAt != nil {
+		notifiedAt := *proposal.NotifiedAt
+		copy.NotifiedAt = &notifiedAt
 	}
 	if len(proposal.Revisions) > 0 {
 		copy.Revisions = make([]ProposalRevision, len(proposal.Revisions))

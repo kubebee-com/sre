@@ -441,12 +441,30 @@ type PRResult struct {
 	JobName       string `json:"job_name,omitempty"`
 }
 
+// PRLookupResult describes an existing GitHub pull request discovered before
+// launching a PhasePlan or PhasePR sandbox Job.
+type PRLookupResult struct {
+	Found    bool
+	State    string // "open" or "closed"
+	Merged   bool
+	PRURL    string
+	PRNumber int
+	Branch   string
+	Draft    bool
+}
+
 // PRRunner extends Runner with autonomous read-only-cluster + branch-scoped
 // GitOps PR creation and lifecycle closing (PhasePR).
 type PRRunner interface {
 	Runner
 	CreateAndOpenPR(ctx context.Context, req PRRequest) (*PRResult, error)
 	ClosePullRequest(ctx context.Context, repoKey string, prNumber int, comment string) error
+}
+
+// PRChecker is an optional PRRunner capability that checks GitHub for an
+// already-open or human-closed pull request before spawning a sandbox Job.
+type PRChecker interface {
+	CheckExistingPR(ctx context.Context, repoKey, branch, branchStem string) (*PRLookupResult, error)
 }
 
 // SolutionRequest describes a Phase 1 read-only investigation request,

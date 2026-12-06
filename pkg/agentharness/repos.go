@@ -173,9 +173,69 @@ func ResolveRepoForIssue(repos []GitRepoConfig, targetRepoKey string, issue *sca
 	return repos[0], true
 }
 
-// DeterministicPRBranch generates a stable, git-safe branch name for an issue
-// so repeated investigations reuse the same branch and GitHub PR instead of
-// opening duplicates.
+var (
+	k8sPodRandomSuffixRe = regexp.MustCompile(`^(.+?)-[a-z0-9]{5}$`)
+	k8sPodDeploySuffixRe = regexp.MustCompile(`^(.+?)-[a-f0-9]{8,10}-[a-z0-9]{5}$`)
+)
+
+// stableBranchTargetName extracts a controller-stable workload name for PR
+// branch naming so DaemonSet/Deployment pod restarts (e.g. falco-4q2fp ->
+// falco-9x2ab) map to the exact same single branch and PR.
+func stableBranchTargetName(issue *scanner.Issue) string {
+	if issue == nil {
+		return "target"
+	}
+	ref := scanner.ControllerRef(issue)
+	name := ""
+	kind := issue.Kind
+	if ref != nil && strings.TrimSpace(ref.Name) != "" {
+		name = strings.TrimSpace(ref.Name)
+		kind = ref.Kind
+	} else {
+		name = strings.TrimSpace(issue.Name)
+	}
+	if strings.EqualFold(kind, "Pod") && name != "" {
+		if m := k8sPodDeploySuffixRe.FindStringSubmatch(name); len(m) == 2 && len(m[1]) >= 2 {
+			name = m[1]
+		} else if m := k8sPodRandomSuffixRe.FindStringSubmatch(name); len(m) == 2 && len(m[1]) >= 2 {
+			name = m[1]
+		}
+	}
+	return name
+}
+
+// DeterministicPRBranchStem returns the stable branch prefix up to the trailing
+// hash segment (`sre-fix/<cat>-<ns>-<controller>-`), enabling deduplication
+// against any existing open PR for the same controller and category.
+func DeterministicPRBranchStem(prefix string, issue *scanner.Issue) string {
+	p := strings.TrimSpace(prefix)
+	if p == "" {
+		p = DefaultGitOpsBranchPrefix
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	if issue == nil {
+		return p + "issue-"
+	}
+	cat := sanitizeBranchSegment(string(issue.Category), 18)
+	if cat == "" {
+		cat = "finding"
+	}
+	ns := sanitizeBranchSegment(issue.Namespace, 16)
+	if ns == "" {
+		ns = "cluster"
+	}
+	name := sanitizeBranchSegment(stableBranchTargetName(issue), 24)
+	if name == "" {
+		name = "target"
+	}
+	return fmt.Sprintf("%s%s-%s-%s-", p, cat, ns, name)
+}
+
+// DeterministicPRBranch generates a controller-stable, git-safe branch name for
+// an issue so repeated scans, pod restarts, or varying log messages always reuse
+// the exact same branch and GitHub PR instead of opening duplicates.
 func DeterministicPRBranch(prefix string, issue *scanner.Issue) string {
 	p := strings.TrimSpace(prefix)
 	if p == "" {
@@ -187,25 +247,19 @@ func DeterministicPRBranch(prefix string, issue *scanner.Issue) string {
 	if issue == nil {
 		return p + "issue-unknown"
 	}
-	cat := sanitizeBranchSegment(string(issue.Category), 18)
-	if cat == "" {
-		cat = "finding"
-	}
-	ns := sanitizeBranchSegment(issue.Namespace, 16)
-	if ns == "" {
-		ns = "cluster"
-	}
-	name := sanitizeBranchSegment(issue.Name, 24)
-	if name == "" {
-		name = "target"
-	}
-	key := scanner.IssueSignature(issue)
-	if strings.TrimSpace(key) == "" {
-		key = fmt.Sprintf("%s|%s|%s|%s", issue.Category, issue.Namespace, issue.Kind, issue.Name)
+	stem := DeterministicPRBranchStem(p, issue)
+	// Hash strictly on stable controller identity + category (not volatile log
+	// message text or ephemeral pod names) so at most one PR opens per
+	// (controller, category).
+	ctrlKey := strings.TrimSpace(scanner.ControllerKey(issue))
+	stableName := stableBranchTargetName(issue)
+	key := fmt.Sprintf("pr/v2|%s|%s|%s|%s", strings.TrimSpace(issue.Namespace), ctrlKey, stableName, strings.TrimSpace(string(issue.Category)))
+	if ctrlKey == "" && stableName == "" {
+		key = scanner.IssueSignature(issue)
 	}
 	sum := sha256.Sum256([]byte(key))
 	shortHash := hex.EncodeToString(sum[:4])
-	return fmt.Sprintf("%s%s-%s-%s-%s", p, cat, ns, name, shortHash)
+	return stem + shortHash
 }
 
 // MatchDeniedPath checks whether a repository-relative file path matches any

@@ -77,6 +77,7 @@ type Proposal struct {
 	PRState               string             `json:"pr_state,omitempty"`
 	PRDraft               bool               `json:"pr_draft,omitempty"`
 	PRClosedAt            *time.Time         `json:"pr_closed_at,omitempty"`
+	NotifiedAt            *time.Time         `json:"notified_at,omitempty"`
 	VerificationStatus    VerificationStatus `json:"verification_status,omitempty"`
 	VerificationError     string             `json:"verification_error,omitempty"`
 	rolloutGeneration     int64
@@ -511,6 +512,75 @@ func (e *Engine) RecordPROpened(id, actor, repo, branch, prURL string, prNumber 
 		updated.ExpiresAt = nil
 		return nil
 	}, AuditEvent{Type: AuditEventAutoPR, Actor: actor, Message: msg})
+}
+
+// MarkNotified durably records that the operator has been notified for this
+// proposal/PR so restarts never send duplicate push notifications.
+func (e *Engine) MarkNotified(id string) error {
+	proposal, err := e.store.Get(id)
+	if err != nil {
+		return err
+	}
+	if proposal.NotifiedAt != nil && !proposal.NotifiedAt.IsZero() {
+		return nil
+	}
+	now := time.Now().UTC()
+	_, err = e.transition(id, proposal.Status, proposal.Status, func(updated *Proposal) error {
+		updated.NotifiedAt = &now
+		return nil
+	}, AuditEvent{Type: AuditEventNotify, Actor: engineActor, Message: "operator notified"})
+	return err
+}
+
+// AlreadyNotifiedForIssueOrPR reports whether a durable notification was already
+// sent for the same PR URL, PR branch, or an active/open-PR proposal covering
+// the same issue or (controller, category).
+func (e *Engine) AlreadyNotifiedForIssueOrPR(target *Proposal) bool {
+	if e == nil || target == nil {
+		return false
+	}
+	if target.NotifiedAt != nil && !target.NotifiedAt.IsZero() {
+		return true
+	}
+	proposals, err := e.store.List()
+	if err != nil {
+		return false
+	}
+	targetPRURL := strings.TrimSpace(target.PRURL)
+	targetBranch := strings.TrimSpace(target.PRBranch)
+	for _, existing := range proposals {
+		if existing == nil {
+			continue
+		}
+		alreadySent := (existing.NotifiedAt != nil && !existing.NotifiedAt.IsZero()) ||
+			(existing.ID != target.ID && strings.TrimSpace(existing.PRURL) != "")
+		if !alreadySent {
+			continue
+		}
+		if existing.ID == target.ID {
+			return true
+		}
+		if targetPRURL != "" && strings.EqualFold(strings.TrimSpace(existing.PRURL), targetPRURL) {
+			return true
+		}
+		if targetBranch != "" && strings.EqualFold(strings.TrimSpace(existing.PRBranch), targetBranch) {
+			return true
+		}
+		if !isActiveProposalStatus(existing.Status) && !isOpenAutoPRProposal(existing) {
+			continue
+		}
+		if target.IssueID != "" && existing.IssueID == target.IssueID {
+			return true
+		}
+		if target.Signature != "" && existing.Signature == target.Signature {
+			return true
+		}
+		if target.ControllerKey != "" && existing.ControllerKey == target.ControllerKey &&
+			target.Category != "" && existing.Category == target.Category {
+			return true
+		}
+	}
+	return false
 }
 
 // MarkPRClosed marks a tracked open Auto-PR proposal as closed and stale so
@@ -1127,7 +1197,7 @@ func activeProposalMatchesIssue(existing *Proposal, issue *scanner.Issue, ctrlKe
 		return true
 	}
 	if ctrlKey != "" && existing.ControllerKey == ctrlKey {
-		if existing.Category == string(issue.Category) && (existing.Signature == "" || sig == "") {
+		if existing.Category == string(issue.Category) {
 			return true
 		}
 		if (existing.Category == string(scanner.CategoryDeploymentMismatch) && issue.Category == scanner.CategoryReplicaSetStuck) ||

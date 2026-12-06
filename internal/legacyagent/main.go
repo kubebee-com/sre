@@ -1433,12 +1433,14 @@ func runSingleScanWithAutoInvestigator(
 		log.Printf("Proposal %s created for %s/%s (Action: %s, Status: %s)",
 			sanitizeLog(cfg, proposal.ID), sanitizeLog(cfg, proposal.Kind), sanitizeLog(cfg, proposal.Name), sanitizeLog(cfg, string(proposal.Diagnosis.ActionType)), sanitizeLog(cfg, string(proposal.Status)))
 
-		// Dispatch notification with approval link
-		if notif == nil {
+		// Dispatch notification with approval link (strictly once per proposal/issue)
+		if notif == nil || eng.AlreadyNotifiedForIssueOrPR(proposal) {
 			continue
 		}
 		if err := notifyNewProposal(scanCtx, notif, proposal, known); err != nil {
 			log.Printf("Failed to dispatch notification for proposal %s: %s", sanitizeLog(cfg, proposal.ID), sanitizeLog(cfg, err.Error()))
+		} else {
+			_ = eng.MarkNotified(proposal.ID)
 		}
 	}
 	return nil
@@ -1746,12 +1748,19 @@ func notifyNewProposal(ctx context.Context, notifier proposalCreationNotifier, p
 	if proposal == nil {
 		return nil
 	}
+	if proposal.NotifiedAt != nil && !proposal.NotifiedAt.IsZero() {
+		return nil
+	}
 	targetKey := ""
 	if proposal.Diagnosis != nil {
 		targetKey = fmt.Sprintf("target:%s/%s/%s/%s", proposal.Namespace, proposal.Kind, proposal.Name, proposal.Diagnosis.ActionType)
 	}
+	ctrlCatKey := ""
+	if proposal.ControllerKey != "" && proposal.Category != "" {
+		ctrlCatKey = "ctrlcat:" + proposal.ControllerKey + "|" + proposal.Category
+	}
 	issueKey := "issue:" + proposal.IssueID
-	if known[proposal.ID] || (proposal.IssueID != "" && known[issueKey]) || (targetKey != "" && known[targetKey]) {
+	if known[proposal.ID] || (proposal.IssueID != "" && known[issueKey]) || (targetKey != "" && known[targetKey]) || (ctrlCatKey != "" && known[ctrlCatKey]) {
 		return nil
 	}
 
@@ -1766,12 +1775,19 @@ func notifyNewProposal(ctx context.Context, notifier proposalCreationNotifier, p
 		recentNotificationsMu.Unlock()
 		return nil
 	}
+	if ctrlCatKey != "" && now.Sub(recentNotifications[ctrlCatKey]) < 24*time.Hour {
+		recentNotificationsMu.Unlock()
+		return nil
+	}
 	if proposal.IssueID != "" && now.Sub(recentNotifications[issueKey]) < 24*time.Hour {
 		recentNotificationsMu.Unlock()
 		return nil
 	}
 	if targetKey != "" {
 		recentNotifications[targetKey] = now
+	}
+	if ctrlCatKey != "" {
+		recentNotifications[ctrlCatKey] = now
 	}
 	if proposal.IssueID != "" {
 		recentNotifications[issueKey] = now

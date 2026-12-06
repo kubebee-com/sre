@@ -828,11 +828,32 @@ func (p *GuardrailProxy) handleGitOpsPR(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 
-		// 3. Enforce max open SRE PRs per repository.
-		if p.cfg.MaxOpenPRs > 0 {
-			openCount, countErr := p.countOpenPrefixPRs(r.Context(), apiBase, owner, repoName, branchPrefix, token)
-			if countErr == nil && openCount >= p.cfg.MaxOpenPRs {
-				writeProxyError(w, http.StatusTooManyRequests, fmt.Sprintf("open SRE PR limit reached (%d/%d) for %s/%s", openCount, p.cfg.MaxOpenPRs, owner, repoName))
+		// 3. Enforce max open SRE PRs per repository and stem-level dedup
+		// against any already-open PR for the same (category, namespace, controller).
+		openPRList, listErr := p.listOpenPrefixPRs(r.Context(), apiBase, owner, repoName, branchPrefix, token)
+		if listErr == nil {
+			if stem := branchStemFromHead(req.Head); stem != "" {
+				for i := range openPRList {
+					candidate := &openPRList[i]
+					if strings.HasPrefix(candidate.Head.Ref, stem) {
+						_ = p.updatePullRequest(r.Context(), apiBase, owner, repoName, candidate.Number, req.Title, req.Body, token)
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"pr_url":    p.redactor.SanitizeURL(candidate.HTMLURL),
+							"pr_number": candidate.Number,
+							"head":      candidate.Head.Ref,
+							"base":      req.Base,
+							"repo_key":  resolvedRepo.cfg.Key,
+							"draft":     candidate.Draft,
+							"reused":    true,
+						})
+						return
+					}
+				}
+			}
+			if p.cfg.MaxOpenPRs > 0 && len(openPRList) >= p.cfg.MaxOpenPRs {
+				writeProxyError(w, http.StatusTooManyRequests, fmt.Sprintf("open SRE PR limit reached (%d/%d) for %s/%s", len(openPRList), p.cfg.MaxOpenPRs, owner, repoName))
 				return
 			}
 		}
@@ -1018,35 +1039,56 @@ func (p *GuardrailProxy) updatePullRequest(ctx context.Context, apiBase, owner, 
 	return nil
 }
 
-func (p *GuardrailProxy) countOpenPrefixPRs(ctx context.Context, apiBase, owner, repoName, branchPrefix, token string) (int, error) {
+func (p *GuardrailProxy) listOpenPrefixPRs(ctx context.Context, apiBase, owner, repoName, branchPrefix, token string) ([]githubPRSummary, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&per_page=100", apiBase, url.PathEscape(owner), url.PathEscape(repoName))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "kubebee-sre-guardrail-proxy")
 	resp, err := p.infraClient.Do(req)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("status %d", resp.StatusCode)
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	var prs []githubPRSummary
 	if err := json.Unmarshal(raw, &prs); err != nil {
-		return 0, err
+		return nil, err
 	}
-	count := 0
+	out := make([]githubPRSummary, 0, len(prs))
 	for _, pr := range prs {
 		if branchPrefix == "" || strings.HasPrefix(pr.Head.Ref, branchPrefix) {
-			count++
+			out = append(out, pr)
 		}
 	}
-	return count, nil
+	return out, nil
+}
+
+// branchStemFromHead strips the trailing 8-hex hash from a deterministic branch
+// (`sre-fix/<cat>-<ns>-<ctrl>-<hash8>`) returning `sre-fix/<cat>-<ns>-<ctrl>-`.
+func branchStemFromHead(head string) string {
+	idx := strings.LastIndexByte(head, '-')
+	if idx <= 0 || len(head)-idx-1 != 8 {
+		return ""
+	}
+	suffix := head[idx+1:]
+	for _, r := range suffix {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return ""
+		}
+	}
+	// Require at least 3 dashes after prefix (`cat-ns-ctrl-`) to avoid over-broad matches.
+	stem := head[:idx+1]
+	if strings.Count(stem, "-") < 3 {
+		return ""
+	}
+	return stem
 }
 
 func buildPRLabels(requested []string) []string {

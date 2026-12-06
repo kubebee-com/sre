@@ -58,6 +58,14 @@ type SanitizedProposal struct {
 	RejectionReason       string                      `json:"rejection_reason,omitempty"`
 	ExecutionResult       string                      `json:"execution_result,omitempty"`
 	ExecutionError        string                      `json:"execution_error,omitempty"`
+	PRURL                 string                      `json:"pr_url,omitempty"`
+	PRNumber              int                         `json:"pr_number,omitempty"`
+	PRBranch              string                      `json:"pr_branch,omitempty"`
+	PRRepo                string                      `json:"pr_repo,omitempty"`
+	PRState               string                      `json:"pr_state,omitempty"`
+	PRDraft               bool                        `json:"pr_draft,omitempty"`
+	PRClosedAt            *time.Time                  `json:"pr_closed_at,omitempty"`
+	NotifiedAt            *time.Time                  `json:"notified_at,omitempty"`
 	VerificationStatus    VerificationStatus          `json:"verification_status,omitempty"`
 	VerificationError     string                      `json:"verification_error,omitempty"`
 }
@@ -110,6 +118,14 @@ func (p *Proposal) SanitizedWithRedactor(redactor *sanitizer.Redactor) *Sanitize
 		RejectionReason:       redactor.SanitizeStructuredText(p.RejectionReason),
 		ExecutionResult:       redactor.SanitizeStructuredText(p.ExecutionResult),
 		ExecutionError:        redactor.SanitizeStructuredText(p.ExecutionError),
+		PRURL:                 redactor.SanitizeURL(p.PRURL),
+		PRNumber:              p.PRNumber,
+		PRBranch:              redactor.SanitizeStructuredText(p.PRBranch),
+		PRRepo:                redactor.SanitizeStructuredText(p.PRRepo),
+		PRState:               redactor.SanitizeStructuredText(p.PRState),
+		PRDraft:               p.PRDraft,
+		PRClosedAt:            p.PRClosedAt,
+		NotifiedAt:            p.NotifiedAt,
 		VerificationStatus:    p.VerificationStatus,
 		VerificationError:     sanitizeAndBoundVerificationError(redactor, p.VerificationError),
 	}
@@ -168,6 +184,10 @@ func (p SanitizedProposal) MarshalJSON() ([]byte, error) {
 	copy.RejectionReason = redactor.SanitizeStructuredText(copy.RejectionReason)
 	copy.ExecutionResult = redactor.SanitizeStructuredText(copy.ExecutionResult)
 	copy.ExecutionError = redactor.SanitizeStructuredText(copy.ExecutionError)
+	copy.PRURL = redactor.SanitizeURL(copy.PRURL)
+	copy.PRBranch = redactor.SanitizeStructuredText(copy.PRBranch)
+	copy.PRRepo = redactor.SanitizeStructuredText(copy.PRRepo)
+	copy.PRState = redactor.SanitizeStructuredText(copy.PRState)
 	copy.VerificationError = sanitizeAndBoundVerificationError(redactor, copy.VerificationError)
 	if copy.Diagnosis != nil {
 		copy.Diagnosis = copy.Diagnosis.AsDiagnosis().SanitizedWithRedactor(redactor)

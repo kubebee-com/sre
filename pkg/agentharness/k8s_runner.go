@@ -223,6 +223,31 @@ func (r *K8sJobRunner) ClosePullRequest(ctx context.Context, repoKey string, prN
 	return CloseGitHubPullRequest(ctx, nil, "", repo.URL, token, prNumber, comment)
 }
 
+// CheckExistingPR checks GitHub for an already-open or human-closed pull request
+// matching branch or branchStem before spawning a sandbox Job.
+func (r *K8sJobRunner) CheckExistingPR(ctx context.Context, repoKey, branch, branchStem string) (*PRLookupResult, error) {
+	if r == nil {
+		return &PRLookupResult{}, nil
+	}
+	repos := r.cfg.EffectiveRepos()
+	repo, ok := ResolveRepoForIssue(repos, repoKey, nil)
+	if !ok {
+		return &PRLookupResult{}, nil
+	}
+	token := strings.TrimSpace(r.cfg.GitOpsToken)
+	if strings.TrimSpace(r.cfg.GitHubAppID) != "" && strings.TrimSpace(r.cfg.GitHubAppInstallationID) != "" && strings.TrimSpace(r.cfg.GitHubAppPrivateKey) != "" {
+		if provider, err := NewGitHubAppTokenProvider(r.cfg.GitHubAppID, r.cfg.GitHubAppInstallationID, r.cfg.GitHubAppPrivateKey, "", nil); err == nil {
+			if appTok, tokErr := provider.Token(ctx); tokErr == nil && appTok != "" {
+				token = appTok
+			}
+		}
+	}
+	if token == "" {
+		return &PRLookupResult{}, nil
+	}
+	return LookupGitHubBranchPR(ctx, nil, "", repo.URL, token, branch, branchStem)
+}
+
 // BuildJobSpec constructs the hardened ephemeral Kubernetes Job manifest for
 // an agent invocation. Exported so tests and operators can inspect or audit
 // the exact pod security, guardrail proxy sidecar, and RuntimeClass spec.
