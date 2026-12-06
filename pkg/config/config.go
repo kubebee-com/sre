@@ -17,162 +17,181 @@ import (
 )
 
 const (
-	DefaultMaxBodyBytes                  int64 = 1 << 20
-	DefaultRequestsPerMinute                   = 600
-	DefaultRequestBurst                        = 20
-	DefaultCacheTTL                            = 15 * time.Minute
-	DefaultCacheMaxEntries                     = 256
-	DefaultCacheMaxValueBytes                  = 1 << 20
-	DefaultPlaybookLearningMode                = "AUTO_DRAFT"
-	DefaultPlaybookMinConfidence               = 0.7
-	DefaultPlaybookMaxSourceBytes              = 64 << 10
-	DefaultPlaybookMaxStepCount                = 8
-	DefaultPlaybookMaxTotalTextBytes           = 256 << 10
-	DefaultBarkGroup                           = "Kubebee SRE"
-	DefaultBarkSound                           = "minuet"
-	DefaultBarkAllowedHTTPSHosts               = "api.day.app,bark.kubeb.com"
-	DefaultBarkAllowedInternalHosts            = "bark,bark.bark,bark.bark.svc.cluster.local,bark-server,quant-bark-server,bark-server.quantvibe,bark-server.quantvibe.svc.cluster.local"
-	DefaultAgentSolverHarness                  = "codex"
-	DefaultAgentSolverMode                     = "k8s-job"
-	DefaultAgentSolverRuntimeClass             = "gvisor"
-	DefaultAgentSolverImage                    = "ghcr.io/kubebee-com/sre-agent-sandbox:latest"
-	DefaultAgentSolverNamespace                = "sre"
-	DefaultAgentSolverPlanSA                   = "sre-agent-solver-ro"
-	DefaultAgentSolverApplySA                  = "sre-agent-solver-exec"
-	DefaultAgentSolverOpenAISecret             = "sre-openai-secrets"
-	DefaultAgentSolverTimeout                  = 10 * time.Minute
-	DefaultAgentSolverCodexBin                 = "codex"
-	DefaultAgentSolverAgyBin                   = "agy"
-	DefaultAgentSolverAutoMinOccurrences       = 2
-	DefaultAgentSolverAutoMinAge               = 2 * time.Minute
-	DefaultAgentSolverAutoMaxConcurrent        = 2
-	DefaultAgentSolverAutoCooldown             = 30 * time.Minute
-	DefaultAgentSolverRuntimeFallback          = "gvisor"
-	DefaultAgentSolverGitOpsBaseBranch         = "main"
-	DefaultAgentSolverGitOpsBranchPrefix       = "sre-fix/"
-	DefaultAgentSolverVerifyTimeout            = 45 * time.Second
-	MaxPlaybookPolicyListItems                 = 32
-	MaxPlaybookPolicyTextBytes                 = 128
-	MaxPlaybookSourceBytes                     = 1 << 20
-	MaxPlaybookStepCount                       = 32
-	MaxPlaybookTotalTextBytes                  = 4 << 20
+	DefaultMaxBodyBytes                   int64 = 1 << 20
+	DefaultRequestsPerMinute                    = 600
+	DefaultRequestBurst                         = 20
+	DefaultCacheTTL                             = 15 * time.Minute
+	DefaultCacheMaxEntries                      = 256
+	DefaultCacheMaxValueBytes                   = 1 << 20
+	DefaultPlaybookLearningMode                 = "AUTO_DRAFT"
+	DefaultPlaybookMinConfidence                = 0.7
+	DefaultPlaybookMaxSourceBytes               = 64 << 10
+	DefaultPlaybookMaxStepCount                 = 8
+	DefaultPlaybookMaxTotalTextBytes            = 256 << 10
+	DefaultBarkGroup                            = "Kubebee SRE"
+	DefaultBarkSound                            = "minuet"
+	DefaultBarkAllowedHTTPSHosts                = "api.day.app,bark.kubeb.com"
+	DefaultBarkAllowedInternalHosts             = "bark,bark.bark,bark.bark.svc.cluster.local,bark-server,quant-bark-server,bark-server.quantvibe,bark-server.quantvibe.svc.cluster.local"
+	DefaultAgentSolverHarness                   = "codex"
+	DefaultAgentSolverMode                      = "k8s-job"
+	DefaultAgentSolverRuntimeClass              = "gvisor"
+	DefaultAgentSolverImage                     = "ghcr.io/kubebee-com/sre-agent-sandbox:latest"
+	DefaultAgentSolverNamespace                 = "sre"
+	DefaultAgentSolverPlanSA                    = "sre-agent-solver-ro"
+	DefaultAgentSolverApplySA                   = "sre-agent-solver-exec"
+	DefaultAgentSolverOpenAISecret              = "sre-openai-secrets"
+	DefaultAgentSolverTimeout                   = 10 * time.Minute
+	DefaultAgentSolverCodexBin                  = "codex"
+	DefaultAgentSolverAgyBin                    = "agy"
+	DefaultAgentSolverAutoMinOccurrences        = 2
+	DefaultAgentSolverAutoMinAge                = 2 * time.Minute
+	DefaultAgentSolverAutoMaxConcurrent         = 2
+	DefaultAgentSolverAutoCooldown              = 30 * time.Minute
+	DefaultAgentSolverRuntimeFallback           = "gvisor"
+	DefaultAgentSolverGitOpsBaseBranch          = "main"
+	DefaultAgentSolverGitOpsBranchPrefix        = "sre-fix/"
+	DefaultAgentSolverAutoPRMinConfidence       = 0.75
+	DefaultAgentSolverAutoPRMaxOpen             = 5
+	DefaultAgentSolverAutoPRAutoMergeCats       = "AppUpdateAvailable"
+	DefaultAgentSolverVerifyTimeout             = 45 * time.Second
+	MaxPlaybookPolicyListItems                  = 32
+	MaxPlaybookPolicyTextBytes                  = 128
+	MaxPlaybookSourceBytes                      = 1 << 20
+	MaxPlaybookStepCount                        = 32
+	MaxPlaybookTotalTextBytes                   = 4 << 20
 )
 
 type Config struct {
-	EventDrivenScanning           bool
-	EventQueueCapacity            int
-	EventDebounce                 time.Duration
-	OpenAIEndpointAllowlist       []string
-	Kubeconfig                    string
-	Port                          int
-	GRPCPort                      int
-	GRPCTLSCertFile               string
-	GRPCTLSKeyFile                string
-	GRPCTLSClientCAFile           string
-	GRPCReflection                bool
-	ScanInterval                  time.Duration
-	ScanJitter                    time.Duration
-	LeaderElection                bool
-	LeaderElectionNamespace       string
-	LeaderElectionID              string
-	LeaderElectionIdentity        string
-	EnableAWSEKS                  bool
-	AWSRegion                     string
-	EKSClusterName                string
-	Namespace                     string
-	OpenAIProvider                string
-	OpenAIMode                    string
-	OpenAIWireAPI                 string
-	OpenAIReasoningEffort         string
-	OpenAIAPIKey                  string `json:"-" yaml:"-"`
-	OpenAIModel                   string
-	OpenAIAPIEndpoint             string
-	OpenAIOrganization            string
-	OpenAIProxyURL                string   `json:"-" yaml:"-"`
-	OpenAIHeaders                 []string `json:"-" yaml:"-"`
-	HarnessCommand                string
-	AgentSolverEnabled            bool
-	AgentSolverHarness            string
-	AgentSolverMode               string
-	AgentSolverRuntimeClass       string
-	AgentSolverImage              string
-	AgentSolverNamespace          string
-	AgentSolverPlanSA             string
-	AgentSolverApplySA            string
-	AgentSolverOpenAISecret       string
-	AgentSolverGitOpsRepo         string
-	AgentSolverGitOpsSecret       string
-	AgentSolverTimeout            time.Duration
-	AgentSolverCodexBin           string
-	AgentSolverAgyBin             string
-	AgentSolverAutoInvestigate    bool
-	AgentSolverAutoMinOccurrences int
-	AgentSolverAutoMinAge         time.Duration
-	AgentSolverAutoMaxConcurrent  int
-	AgentSolverAutoCooldown       time.Duration
-	AgentSolverRuntimeFallback    string
-	AgentSolverProxyEnabled       bool
-	AgentSolverProxyImage         string
-	AgentSolverEgressProxyURL     string `json:"-" yaml:"-"`
-	AgentSolverAllowedEgressHosts []string
-	AgentSolverGitOpsBaseBranch   string
-	AgentSolverGitOpsBranchPrefix string
-	AgentSolverGitOpsToken        string `json:"-" yaml:"-"`
-	AgentSolverVerifyTimeout      time.Duration
-	WebhookURL                    string   `json:"-" yaml:"-"`
-	BarkURL                       string   `json:"-" yaml:"-"`
-	BarkDeviceKeys                []string `json:"-" yaml:"-"`
-	BarkProxyURL                  string   `json:"-" yaml:"-"`
-	BarkGroup                     string
-	BarkSound                     string
-	BarkEncryptionKey             string `json:"-" yaml:"-"`
-	BarkEncryptionIV              string `json:"-" yaml:"-"`
-	BarkAllowedHTTPSHosts         []string
-	BarkAllowedInternalHosts      []string
-	AlertmanagerURL               string `json:"-" yaml:"-"`
-	AlertmanagerMinSeverity       string
-	AlertmanagerIncludePosture    bool
-	PublicURL                     string
-	APIToken                      string `json:"-" yaml:"-"`
-	RequireAPIToken               bool
-	OIDCIssuer                    string
-	OIDCClientID                  string
-	OIDCClientSecret              string `json:"-" yaml:"-"`
-	OIDCScopes                    []string
-	OIDCAllowedGroups             []string
-	OIDCProxyClientIDs            []string
-	OIDCAutoLogin                 bool
-	AllowedOrigins                []string
-	TrustedClientIPHeader         string
-	TrustedProxyCIDRs             []string
-	MaxBodyBytes                  int64
-	RequestsPerMinute             int
-	RequestBurst                  int
-	DataDir                       string
-	IncludeNamespaces             []string
-	ExcludeNamespaces             []string
-	LabelSelector                 string
-	ResourceKinds                 []string
-	ResourceNames                 []string
-	Analyzers                     []string
-	ScanConcurrency               int
-	ScanTimeout                   time.Duration
-	HistoryDir                    string
-	CacheDir                      string
-	CacheEncryptionKey            string `json:"-" yaml:"-"`
-	CacheTTL                      time.Duration
-	CacheMaxEntries               int
-	CacheMaxValueBytes            int
-	DatabaseURL                   string `json:"-" yaml:"-"`
-	PlaybookEnabled               bool
-	PlaybookLearningMode          string
-	PlaybookMinConfidence         float64
-	PlaybookAllowedActions        []string
-	PlaybookAllowedNamespaces     []string
-	PlaybookAllowedKinds          []string
-	PlaybookMaxSourceBytes        int
-	PlaybookMaxStepCount          int
-	PlaybookMaxTotalTextBytes     int
+	EventDrivenScanning            bool
+	EventQueueCapacity             int
+	EventDebounce                  time.Duration
+	OpenAIEndpointAllowlist        []string
+	Kubeconfig                     string
+	Port                           int
+	GRPCPort                       int
+	GRPCTLSCertFile                string
+	GRPCTLSKeyFile                 string
+	GRPCTLSClientCAFile            string
+	GRPCReflection                 bool
+	ScanInterval                   time.Duration
+	ScanJitter                     time.Duration
+	LeaderElection                 bool
+	LeaderElectionNamespace        string
+	LeaderElectionID               string
+	LeaderElectionIdentity         string
+	EnableAWSEKS                   bool
+	AWSRegion                      string
+	EKSClusterName                 string
+	Namespace                      string
+	OpenAIProvider                 string
+	OpenAIMode                     string
+	OpenAIWireAPI                  string
+	OpenAIReasoningEffort          string
+	OpenAIAPIKey                   string `json:"-" yaml:"-"`
+	OpenAIModel                    string
+	OpenAIAPIEndpoint              string
+	OpenAIOrganization             string
+	OpenAIProxyURL                 string   `json:"-" yaml:"-"`
+	OpenAIHeaders                  []string `json:"-" yaml:"-"`
+	HarnessCommand                 string
+	AgentSolverEnabled             bool
+	AgentSolverHarness             string
+	AgentSolverMode                string
+	AgentSolverRuntimeClass        string
+	AgentSolverImage               string
+	AgentSolverNamespace           string
+	AgentSolverPlanSA              string
+	AgentSolverApplySA             string
+	AgentSolverOpenAISecret        string
+	AgentSolverGitOpsRepo          string
+	AgentSolverGitOpsSecret        string
+	AgentSolverTimeout             time.Duration
+	AgentSolverCodexBin            string
+	AgentSolverAgyBin              string
+	AgentSolverAutoInvestigate     bool
+	AgentSolverAutoMinOccurrences  int
+	AgentSolverAutoMinAge          time.Duration
+	AgentSolverAutoMaxConcurrent   int
+	AgentSolverAutoCooldown        time.Duration
+	AgentSolverRuntimeFallback     string
+	AgentSolverProxyEnabled        bool
+	AgentSolverProxyImage          string
+	AgentSolverEgressProxyURL      string `json:"-" yaml:"-"`
+	AgentSolverAllowedEgressHosts  []string
+	AgentSolverGitOpsBaseBranch    string
+	AgentSolverGitOpsBranchPrefix  string
+	AgentSolverGitOpsToken         string `json:"-" yaml:"-"`
+	AgentSolverReposJSON           string
+	AgentSolverDenyPaths           []string
+	AgentSolverAutoPREnabled       bool
+	AgentSolverAutoPRDraft         bool
+	AgentSolverAutoPRMinConfidence float64
+	AgentSolverAutoPRMaxOpen       int
+	AgentSolverAutoPRCategories    []string
+	AgentSolverAutoPRCloseResolved bool
+	AgentSolverAutoPRAutoMerge     bool
+	AgentSolverAutoPRAutoMergeCats []string
+	AgentSolverPrometheusURL       string
+	AgentSolverAlertmanagerURL     string
+	GitHubAppID                    string
+	GitHubAppInstallationID        string
+	GitHubAppPrivateKey            string `json:"-" yaml:"-"`
+	AlertmanagerWebhookSecret      string `json:"-" yaml:"-"`
+	AgentSolverVerifyTimeout       time.Duration
+	WebhookURL                     string   `json:"-" yaml:"-"`
+	BarkURL                        string   `json:"-" yaml:"-"`
+	BarkDeviceKeys                 []string `json:"-" yaml:"-"`
+	BarkProxyURL                   string   `json:"-" yaml:"-"`
+	BarkGroup                      string
+	BarkSound                      string
+	BarkEncryptionKey              string `json:"-" yaml:"-"`
+	BarkEncryptionIV               string `json:"-" yaml:"-"`
+	BarkAllowedHTTPSHosts          []string
+	BarkAllowedInternalHosts       []string
+	AlertmanagerURL                string `json:"-" yaml:"-"`
+	AlertmanagerMinSeverity        string
+	AlertmanagerIncludePosture     bool
+	PublicURL                      string
+	APIToken                       string `json:"-" yaml:"-"`
+	RequireAPIToken                bool
+	OIDCIssuer                     string
+	OIDCClientID                   string
+	OIDCClientSecret               string `json:"-" yaml:"-"`
+	OIDCScopes                     []string
+	OIDCAllowedGroups              []string
+	OIDCProxyClientIDs             []string
+	OIDCAutoLogin                  bool
+	AllowedOrigins                 []string
+	TrustedClientIPHeader          string
+	TrustedProxyCIDRs              []string
+	MaxBodyBytes                   int64
+	RequestsPerMinute              int
+	RequestBurst                   int
+	DataDir                        string
+	IncludeNamespaces              []string
+	ExcludeNamespaces              []string
+	LabelSelector                  string
+	ResourceKinds                  []string
+	ResourceNames                  []string
+	Analyzers                      []string
+	ScanConcurrency                int
+	ScanTimeout                    time.Duration
+	HistoryDir                     string
+	CacheDir                       string
+	CacheEncryptionKey             string `json:"-" yaml:"-"`
+	CacheTTL                       time.Duration
+	CacheMaxEntries                int
+	CacheMaxValueBytes             int
+	DatabaseURL                    string `json:"-" yaml:"-"`
+	PlaybookEnabled                bool
+	PlaybookLearningMode           string
+	PlaybookMinConfidence          float64
+	PlaybookAllowedActions         []string
+	PlaybookAllowedNamespaces      []string
+	PlaybookAllowedKinds           []string
+	PlaybookMaxSourceBytes         int
+	PlaybookMaxStepCount           int
+	PlaybookMaxTotalTextBytes      int
 }
 
 func (c Config) String() string {
@@ -220,6 +239,8 @@ func (c Config) redactedForLog() any {
 	redactString(&redacted.BarkEncryptionIV)
 	redactString(&redacted.AgentSolverEgressProxyURL)
 	redactString(&redacted.AgentSolverGitOpsToken)
+	redactString(&redacted.GitHubAppPrivateKey)
+	redactString(&redacted.AlertmanagerWebhookSecret)
 	redactString(&redacted.AlertmanagerURL)
 	redactString(&redacted.CacheEncryptionKey)
 	redacted.OpenAIHeaders = redactHeaderValues(c.OpenAIHeaders)
@@ -253,6 +274,9 @@ func LoadConfigArgs(args []string) *Config {
 	oidcAllowedGroups := getEnv("SRE_OIDC_ALLOWED_GROUPS", "")
 	oidcProxyClientIDs := getEnv("SRE_OIDC_PROXY_CLIENT_IDS", "")
 	agentSolverAllowedEgressHosts := getEnv("SRE_AGENT_SOLVER_ALLOWED_EGRESS_HOSTS", "")
+	agentSolverDenyPaths := getEnv("SRE_AGENT_SOLVER_DENY_PATHS", "")
+	agentSolverAutoPRCategories := getEnv("SRE_AGENT_SOLVER_AUTO_PR_CATEGORIES", "")
+	agentSolverAutoPRAutoMergeCats := getEnv("SRE_AGENT_SOLVER_AUTO_PR_AUTO_MERGE_CATEGORIES", DefaultAgentSolverAutoPRAutoMergeCats)
 	barkDeviceKeys := getEnv("SRE_BARK_DEVICE_KEYS", getEnv("BARK_DEVICE_KEYS", ""))
 	barkAllowedHTTPSHosts := getEnv("SRE_BARK_ALLOWED_HTTPS_HOSTS", DefaultBarkAllowedHTTPSHosts)
 	barkAllowedInternalHosts := getEnv("SRE_BARK_ALLOWED_INTERNAL_HOSTS", DefaultBarkAllowedInternalHosts)
@@ -338,6 +362,32 @@ func LoadConfigArgs(args []string) *Config {
 	flags.StringVar(&cfg.AgentSolverGitOpsBranchPrefix, "agent-solver-gitops-branch-prefix", getEnv("SRE_AGENT_SOLVER_GITOPS_BRANCH_PREFIX", DefaultAgentSolverGitOpsBranchPrefix), "Branch name prefix for GitOps remediation PRs")
 	cfg.AgentSolverGitOpsToken = getEnv("SRE_AGENT_SOLVER_GITOPS_TOKEN", "")
 	flags.StringVar(&cfg.AgentSolverGitOpsToken, "agent-solver-gitops-token", cfg.AgentSolverGitOpsToken, "GitOps token for approved PR creation")
+	flags.StringVar(&cfg.AgentSolverReposJSON, "agent-solver-repos-json", getEnv("SRE_AGENT_SOLVER_REPOS_JSON", ""), "JSON array of allowlisted Git repositories and namespace/image routing rules for agent PRs")
+	flags.StringVar(&agentSolverDenyPaths, "agent-solver-deny-paths", agentSolverDenyPaths, "Comma-separated repository path glob patterns forbidden in autonomous PRs")
+	cfg.AgentSolverAutoPREnabled = getEnvBoolFailClosed("SRE_AGENT_SOLVER_AUTO_PR_ENABLED", false)
+	flags.BoolVar(&cfg.AgentSolverAutoPREnabled, "agent-solver-auto-pr-enabled", cfg.AgentSolverAutoPREnabled, "Automatically open GitHub PRs in read-only PhasePR mode for qualifying GitOpsPR diagnoses")
+	cfg.AgentSolverAutoPRDraft = getEnvBool("SRE_AGENT_SOLVER_AUTO_PR_DRAFT", true)
+	flags.BoolVar(&cfg.AgentSolverAutoPRDraft, "agent-solver-auto-pr-draft", cfg.AgentSolverAutoPRDraft, "Open autonomous GitHub PRs as Draft PRs by default")
+	cfg.AgentSolverAutoPRMinConfidence = getEnvFloat("SRE_AGENT_SOLVER_AUTO_PR_MIN_CONFIDENCE", DefaultAgentSolverAutoPRMinConfidence)
+	flags.Float64Var(&cfg.AgentSolverAutoPRMinConfidence, "agent-solver-auto-pr-min-confidence", cfg.AgentSolverAutoPRMinConfidence, "Minimum confidence score required before opening an autonomous PR")
+	cfg.AgentSolverAutoPRMaxOpen = getEnvInt("SRE_AGENT_SOLVER_AUTO_PR_MAX_OPEN", DefaultAgentSolverAutoPRMaxOpen)
+	flags.IntVar(&cfg.AgentSolverAutoPRMaxOpen, "agent-solver-auto-pr-max-open", cfg.AgentSolverAutoPRMaxOpen, "Maximum concurrent open sre-fix/* PRs allowed per repository")
+	flags.StringVar(&agentSolverAutoPRCategories, "agent-solver-auto-pr-categories", agentSolverAutoPRCategories, "Comma-separated issue categories eligible for autonomous PR opening")
+	cfg.AgentSolverAutoPRCloseResolved = getEnvBool("SRE_AGENT_SOLVER_AUTO_PR_CLOSE_RESOLVED", true)
+	flags.BoolVar(&cfg.AgentSolverAutoPRCloseResolved, "agent-solver-auto-pr-close-resolved", cfg.AgentSolverAutoPRCloseResolved, "Automatically comment on and close obsolete open sre-fix/* PRs when issues resolve")
+	cfg.AgentSolverAutoPRAutoMerge = getEnvBoolFailClosed("SRE_AGENT_SOLVER_AUTO_PR_AUTO_MERGE", false)
+	flags.BoolVar(&cfg.AgentSolverAutoPRAutoMerge, "agent-solver-auto-pr-auto-merge", cfg.AgentSolverAutoPRAutoMerge, "Enable GitHub auto-merge (requiring CI) for allowlisted low-risk autonomous PR categories")
+	flags.StringVar(&agentSolverAutoPRAutoMergeCats, "agent-solver-auto-pr-auto-merge-categories", agentSolverAutoPRAutoMergeCats, "Comma-separated low-risk issue categories eligible for GitHub auto-merge when enabled")
+	flags.StringVar(&cfg.AgentSolverPrometheusURL, "agent-solver-prometheus-url", getEnv("SRE_AGENT_SOLVER_PROMETHEUS_URL", ""), "Read-only Prometheus base URL exposed to sandboxed agents via guardrail-proxy")
+	flags.StringVar(&cfg.AgentSolverAlertmanagerURL, "agent-solver-alertmanager-url", getEnv("SRE_AGENT_SOLVER_ALERTMANAGER_URL", ""), "Read-only Alertmanager base URL exposed to sandboxed agents via guardrail-proxy (defaults to SRE_ALERTMANAGER_URL)")
+	cfg.GitHubAppID = getEnv("SRE_GITHUB_APP_ID", "")
+	flags.StringVar(&cfg.GitHubAppID, "github-app-id", cfg.GitHubAppID, "Optional GitHub App ID for short-lived installation token minting")
+	cfg.GitHubAppInstallationID = getEnv("SRE_GITHUB_APP_INSTALLATION_ID", "")
+	flags.StringVar(&cfg.GitHubAppInstallationID, "github-app-installation-id", cfg.GitHubAppInstallationID, "Optional GitHub App installation ID for short-lived token minting")
+	cfg.GitHubAppPrivateKey = getEnv("SRE_GITHUB_APP_PRIVATE_KEY", "")
+	flags.StringVar(&cfg.GitHubAppPrivateKey, "github-app-private-key", cfg.GitHubAppPrivateKey, "Optional PEM-encoded RSA private key for GitHub App token minting")
+	cfg.AlertmanagerWebhookSecret = getEnv("SRE_ALERTMANAGER_WEBHOOK_SECRET", "")
+	flags.StringVar(&cfg.AlertmanagerWebhookSecret, "alertmanager-webhook-secret", cfg.AlertmanagerWebhookSecret, "Optional shared secret required on POST /api/webhooks/alertmanager")
 	cfg.AgentSolverVerifyTimeout = getEnvDuration("SRE_AGENT_SOLVER_VERIFY_TIMEOUT", DefaultAgentSolverVerifyTimeout)
 	flags.DurationVar(&cfg.AgentSolverVerifyTimeout, "agent-solver-verify-timeout", cfg.AgentSolverVerifyTimeout, "Timeout for post-apply live verification checks")
 	flags.StringVar(&cfg.WebhookURL, "webhook-url", getEnv("WEBHOOK_URL", ""), "Webhook URL for notifications (Slack/Discord)")
@@ -467,6 +517,18 @@ func LoadConfigArgs(args []string) *Config {
 	cfg.OpenAIReasoningEffort = normalizeReasoningEffort(cfg.OpenAIReasoningEffort)
 	cfg.OpenAIHeaders = append([]string(nil), openaiHeaders...)
 	cfg.AgentSolverAllowedEgressHosts = splitCSV(agentSolverAllowedEgressHosts)
+	cfg.AgentSolverDenyPaths = splitCSV(agentSolverDenyPaths)
+	cfg.AgentSolverAutoPRCategories = splitCSV(agentSolverAutoPRCategories)
+	cfg.AgentSolverAutoPRAutoMergeCats = splitCSV(agentSolverAutoPRAutoMergeCats)
+	if cfg.AgentSolverAutoPRMinConfidence <= 0 || cfg.AgentSolverAutoPRMinConfidence > 1 {
+		cfg.AgentSolverAutoPRMinConfidence = DefaultAgentSolverAutoPRMinConfidence
+	}
+	if cfg.AgentSolverAutoPRMaxOpen <= 0 {
+		cfg.AgentSolverAutoPRMaxOpen = DefaultAgentSolverAutoPRMaxOpen
+	}
+	if strings.TrimSpace(cfg.AgentSolverAlertmanagerURL) == "" {
+		cfg.AgentSolverAlertmanagerURL = strings.TrimSpace(cfg.AlertmanagerURL)
+	}
 	cfg.BarkDeviceKeys = splitCSV(barkDeviceKeys)
 	cfg.BarkAllowedHTTPSHosts = splitCSV(barkAllowedHTTPSHosts)
 	cfg.BarkAllowedInternalHosts = splitCSV(barkAllowedInternalHosts)

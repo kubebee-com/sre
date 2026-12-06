@@ -70,6 +70,13 @@ type Proposal struct {
 	RejectionReason       string             `json:"rejection_reason,omitempty"`
 	ExecutionResult       string             `json:"execution_result,omitempty"`
 	ExecutionError        string             `json:"execution_error,omitempty"`
+	PRURL                 string             `json:"pr_url,omitempty"`
+	PRNumber              int                `json:"pr_number,omitempty"`
+	PRBranch              string             `json:"pr_branch,omitempty"`
+	PRRepo                string             `json:"pr_repo,omitempty"`
+	PRState               string             `json:"pr_state,omitempty"`
+	PRDraft               bool               `json:"pr_draft,omitempty"`
+	PRClosedAt            *time.Time         `json:"pr_closed_at,omitempty"`
 	VerificationStatus    VerificationStatus `json:"verification_status,omitempty"`
 	VerificationError     string             `json:"verification_error,omitempty"`
 	rolloutGeneration     int64
@@ -327,7 +334,7 @@ func (e *Engine) CreateProposalForActor(issue *scanner.Issue, diag *triage.Diagn
 	sig := scanner.IssueSignature(issue)
 	now := time.Now().UTC()
 	for _, existing := range proposals {
-		if !isActiveProposalStatus(existing.Status) {
+		if !isActiveProposalStatus(existing.Status) && !isOpenAutoPRProposal(existing) {
 			continue
 		}
 		if activeProposalMatchesIssue(existing, issue, ctrlKey, sig) {
@@ -462,6 +469,196 @@ func (e *Engine) Approve(ctx context.Context, id, approvedBy string) (*Proposal,
 		return approved, err
 	}
 	return approved, nil
+}
+
+// RecordPROpened transitions a pending proposal to COMPLETED once an autonomous
+// PhasePR GitOps PR has been created and tracks the live PR metadata for dedup
+// and stale-PR lifecycle management.
+func (e *Engine) RecordPROpened(id, actor, repo, branch, prURL string, prNumber int, draft bool, summary string) (*Proposal, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return nil, ErrActorRequired
+	}
+	prURL = strings.TrimSpace(prURL)
+	if prURL == "" {
+		return nil, errors.New("pr URL is required")
+	}
+	proposal, err := e.store.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if proposal.Status != StatusPending {
+		return nil, fmt.Errorf("%w: %s to %s", ErrInvalidTransition, proposal.Status, StatusCompleted)
+	}
+	prState := "open"
+	if draft {
+		prState = "draft"
+	}
+	msg := strings.TrimSpace(summary)
+	if msg == "" {
+		msg = fmt.Sprintf("Opened %s PR #%d (%s)", prState, prNumber, prURL)
+	}
+	return e.transition(id, StatusPending, StatusCompleted, func(updated *Proposal) error {
+		updated.PRURL = prURL
+		updated.PRNumber = prNumber
+		updated.PRBranch = strings.TrimSpace(branch)
+		updated.PRRepo = strings.TrimSpace(repo)
+		updated.PRState = prState
+		updated.PRDraft = draft
+		updated.PRClosedAt = nil
+		updated.ExecutionResult = sanitizer.DefaultRedactor().SanitizeText(msg)
+		updated.ExecutionError = ""
+		updated.ExpiresAt = nil
+		return nil
+	}, AuditEvent{Type: AuditEventAutoPR, Actor: actor, Message: msg})
+}
+
+// MarkPRClosed marks a tracked open Auto-PR proposal as closed and stale so
+// future genuine recurrences are no longer deduplicated against the closed PR.
+func (e *Engine) MarkPRClosed(id, actor, reason string) (*Proposal, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return nil, ErrActorRequired
+	}
+	proposal, err := e.store.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	if proposal.Status != StatusCompleted {
+		return nil, fmt.Errorf("%w: %s to %s", ErrInvalidTransition, proposal.Status, StatusStale)
+	}
+	now := time.Now().UTC()
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "underlying issue resolved; PR closed"
+	}
+	return e.transition(id, StatusCompleted, StatusStale, func(updated *Proposal) error {
+		updated.PRState = "closed"
+		updated.PRClosedAt = &now
+		return nil
+	}, AuditEvent{Type: AuditEventPRClosed, Actor: actor, Reason: reason, Message: reason})
+}
+
+// ListOpenAutoPRs returns all proposals with a currently open or draft Auto-PR.
+func (e *Engine) ListOpenAutoPRs() []*Proposal {
+	proposals, err := e.store.List()
+	if err != nil {
+		return nil
+	}
+	out := make([]*Proposal, 0)
+	for _, p := range proposals {
+		if isOpenAutoPRProposal(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ResolveStalePending marks PENDING_APPROVAL proposals whose underlying issues
+// are no longer present in a full cluster scan as STALE, preventing stale
+// approval queue buildup. Returns the proposals transitioned to STALE.
+func (e *Engine) ResolveStalePending(activeIDs, activeSigs, activeCtrlKeys map[string]bool, actor string) ([]*Proposal, error) {
+	return e.ResolveStalePendingOlderThan(activeIDs, activeSigs, activeCtrlKeys, 0, actor)
+}
+
+// ResolveStalePendingOlderThan marks PENDING_APPROVAL proposals older than
+// minAge whose underlying issues are no longer present in a full scan as STALE.
+func (e *Engine) ResolveStalePendingOlderThan(activeIDs, activeSigs, activeCtrlKeys map[string]bool, minAge time.Duration, actor string) ([]*Proposal, error) {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		actor = engineActor
+	}
+	proposals, err := e.store.List()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	resolved := make([]*Proposal, 0)
+	for _, p := range proposals {
+		if p == nil || p.Status != StatusPending {
+			continue
+		}
+		if minAge > 0 && now.Sub(p.CreatedAt) < minAge {
+			continue
+		}
+		if proposalMatchesActiveSet(p, activeIDs, activeSigs, activeCtrlKeys) {
+			continue
+		}
+		stale, transitionErr := e.transition(p.ID, StatusPending, StatusStale, func(updated *Proposal) error {
+			updated.ExecutionError = "issue resolved in cluster scan"
+			return nil
+		}, AuditEvent{Type: AuditEventStale, Actor: actor, Message: "issue resolved in cluster scan"})
+		if transitionErr == nil && stale != nil {
+			resolved = append(resolved, stale)
+		}
+	}
+	return resolved, nil
+}
+
+// ResolvePendingByIssueIDs marks PENDING_APPROVAL proposals matching any of
+// resolvedIssueIDs as STALE immediately (used on explicit Alertmanager resolved).
+func (e *Engine) ResolvePendingByIssueIDs(resolvedIssueIDs []string, actor string) ([]*Proposal, error) {
+	if len(resolvedIssueIDs) == 0 {
+		return nil, nil
+	}
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		actor = engineActor
+	}
+	idSet := make(map[string]bool, len(resolvedIssueIDs))
+	for _, id := range resolvedIssueIDs {
+		if s := strings.TrimSpace(id); s != "" {
+			idSet[s] = true
+		}
+	}
+	proposals, err := e.store.List()
+	if err != nil {
+		return nil, err
+	}
+	resolved := make([]*Proposal, 0)
+	for _, p := range proposals {
+		if p == nil || p.Status != StatusPending || !idSet[p.IssueID] {
+			continue
+		}
+		stale, transitionErr := e.transition(p.ID, StatusPending, StatusStale, func(updated *Proposal) error {
+			updated.ExecutionError = "alert resolved via Alertmanager webhook"
+			return nil
+		}, AuditEvent{Type: AuditEventStale, Actor: actor, Message: "alert resolved via Alertmanager webhook"})
+		if transitionErr == nil && stale != nil {
+			resolved = append(resolved, stale)
+		}
+	}
+	return resolved, nil
+}
+
+// ProposalMatchesActiveSet reports whether a proposal corresponds to any active
+// issue in the current full-scan sets.
+func ProposalMatchesActiveSet(p *Proposal, activeIDs, activeSigs, activeCtrlKeys map[string]bool) bool {
+	return proposalMatchesActiveSet(p, activeIDs, activeSigs, activeCtrlKeys)
+}
+
+func proposalMatchesActiveSet(p *Proposal, activeIDs, activeSigs, activeCtrlKeys map[string]bool) bool {
+	if p == nil {
+		return false
+	}
+	if p.IssueID != "" && activeIDs[p.IssueID] {
+		return true
+	}
+	if p.Signature != "" && activeSigs[p.Signature] {
+		return true
+	}
+	if p.ControllerKey != "" && activeCtrlKeys[p.ControllerKey] {
+		return true
+	}
+	return false
+}
+
+func isOpenAutoPRProposal(p *Proposal) bool {
+	if p == nil || p.Status != StatusCompleted || strings.TrimSpace(p.PRURL) == "" {
+		return false
+	}
+	state := strings.ToLower(strings.TrimSpace(p.PRState))
+	return state == "" || state == "open" || state == "draft"
 }
 
 // Reject rejects the proposal with an optional reason.

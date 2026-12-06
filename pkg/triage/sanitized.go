@@ -25,6 +25,7 @@ type SanitizedDiagnosis struct {
 	SandboxRuntime   string                    `json:"sandbox_runtime,omitempty"`
 	ProposedCommands []string                  `json:"proposed_commands,omitempty"`
 	GitOpsPatch      string                    `json:"gitops_patch,omitempty"`
+	TargetRepo       string                    `json:"target_repo,omitempty"`
 	VerificationPlan string                    `json:"verification_plan,omitempty"`
 	RollbackPlan     string                    `json:"rollback_plan,omitempty"`
 	AgentJobName     string                    `json:"agent_job_name,omitempty"`
@@ -67,6 +68,7 @@ func (d *Diagnosis) SanitizedWithRedactor(redactor *sanitizer.Redactor) *Sanitiz
 		}
 	}
 	result.GitOpsPatch = sanitizeDiagnosisField(redactor, d.GitOpsPatch, "gitops_patch", &result.Report)
+	result.TargetRepo = sanitizeDiagnosisField(redactor, d.TargetRepo, "target_repo", &result.Report)
 	result.VerificationPlan = sanitizeDiagnosisField(redactor, d.VerificationPlan, "verification_plan", &result.Report)
 	result.RollbackPlan = sanitizeDiagnosisField(redactor, d.RollbackPlan, "rollback_plan", &result.Report)
 	result.AgentJobName = sanitizeDiagnosisField(redactor, d.AgentJobName, "agent_job_name", &result.Report)
@@ -131,6 +133,7 @@ func (d *SanitizedDiagnosis) AsDiagnosis() *Diagnosis {
 		SandboxRuntime:   d.SandboxRuntime,
 		ProposedCommands: append([]string(nil), d.ProposedCommands...),
 		GitOpsPatch:      d.GitOpsPatch,
+		TargetRepo:       d.TargetRepo,
 		VerificationPlan: d.VerificationPlan,
 		RollbackPlan:     d.RollbackPlan,
 		AgentJobName:     d.AgentJobName,

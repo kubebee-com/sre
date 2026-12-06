@@ -38,6 +38,7 @@ type Phase string
 
 const (
 	PhasePlan  Phase = "plan"
+	PhasePR    Phase = "pr"
 	PhaseApply Phase = "apply"
 )
 
@@ -68,6 +69,8 @@ const (
 	DefaultOpenAISecretName      = "sre-openai-secrets"
 	DefaultGitOpsBaseBranch      = "main"
 	DefaultGitOpsBranchPrefix    = "sre-fix/"
+	DefaultAutoPRMinConfidence   = 0.75
+	DefaultAutoPRMaxOpen         = 5
 	DefaultTimeout               = 10 * time.Minute
 	DefaultVerifyTimeout         = 45 * time.Second
 	DefaultTTLSecondsAfterFinish = int32(600)
@@ -80,6 +83,7 @@ const (
 	GuardrailKubePort        = 18080
 	GuardrailLLMPort         = 18081
 	GuardrailGitOpsPort      = 18082
+	GuardrailObsPort         = 18083
 	GuardrailEgressProxyPort = 18128
 )
 
@@ -108,42 +112,58 @@ var DefaultAutoRuntimeClasses = []string{
 // Config controls how Kubebee launches AI agent harnesses to create solutions
 // and apply approved remediations.
 type Config struct {
-	Enabled                 bool
-	DefaultHarness          HarnessKind
-	AllowedHarnesses        []HarnessKind
-	SandboxMode             SandboxMode
-	Namespace               string
-	Image                   string
-	RuntimeClassName        string
-	RuntimeFallback         string
-	PreferredRuntimes       []string
-	ProxyEnabled            bool
-	DisableProxy            bool
-	ProxyImage              string
-	EgressProxyURL          string
-	AllowedEgressHosts      []string
-	PlanServiceAccount      string
-	ApplyServiceAccount     string
-	OpenAISecretName        string
-	GitOpsRepoURL           string
-	GitOpsSecretName        string
-	GitOpsBaseBranch        string
-	GitOpsBranchPrefix      string
-	GitOpsToken             string `json:"-" yaml:"-"`
-	Timeout                 time.Duration
-	VerifyTimeout           time.Duration
-	TTLSecondsAfterFinished int32
-	CPURequest              string
-	CPULimit                string
-	MemoryRequest           string
-	MemoryLimit             string
-	CodexBinary             string
-	AgyBinary               string
-	Model                   string
-	ReasoningEffort         string
-	WireAPI                 string
-	APIEndpoint             string
-	SecretValues            []string `json:"-" yaml:"-"`
+	Enabled                   bool
+	DefaultHarness            HarnessKind
+	AllowedHarnesses          []HarnessKind
+	SandboxMode               SandboxMode
+	Namespace                 string
+	Image                     string
+	RuntimeClassName          string
+	RuntimeFallback           string
+	PreferredRuntimes         []string
+	ProxyEnabled              bool
+	DisableProxy              bool
+	ProxyImage                string
+	EgressProxyURL            string
+	AllowedEgressHosts        []string
+	PlanServiceAccount        string
+	ApplyServiceAccount       string
+	OpenAISecretName          string
+	GitOpsRepoURL             string
+	GitOpsSecretName          string
+	GitOpsBaseBranch          string
+	GitOpsBranchPrefix        string
+	GitOpsToken               string `json:"-" yaml:"-"`
+	Repos                     []GitRepoConfig
+	ReposJSON                 string
+	DenyPaths                 []string
+	AutoPREnabled             bool
+	AutoPRDraft               bool
+	AutoPRMinConfidence       float64
+	AutoPRMaxOpen             int
+	AutoPRCategories          []string
+	AutoPRCloseResolved       bool
+	AutoPRAutoMerge           bool
+	AutoPRAutoMergeCategories []string
+	PrometheusURL             string
+	AlertmanagerURL           string
+	GitHubAppID               string
+	GitHubAppInstallationID   string
+	GitHubAppPrivateKey       string `json:"-" yaml:"-"`
+	Timeout                   time.Duration
+	VerifyTimeout             time.Duration
+	TTLSecondsAfterFinished   int32
+	CPURequest                string
+	CPULimit                  string
+	MemoryRequest             string
+	MemoryLimit               string
+	CodexBinary               string
+	AgyBinary                 string
+	Model                     string
+	ReasoningEffort           string
+	WireAPI                   string
+	APIEndpoint               string
+	SecretValues              []string `json:"-" yaml:"-"`
 }
 
 // Normalized returns a copy of Config populated with safe defaults.
@@ -228,6 +248,23 @@ func (c Config) Normalized() Config {
 	if strings.TrimSpace(out.GitOpsToken) != "" {
 		out.SecretValues = append(append([]string(nil), out.SecretValues...), out.GitOpsToken)
 	}
+	if strings.TrimSpace(out.GitHubAppPrivateKey) != "" {
+		out.SecretValues = append(append([]string(nil), out.SecretValues...), out.GitHubAppPrivateKey)
+	}
+	if len(out.Repos) == 0 && strings.TrimSpace(out.ReposJSON) != "" {
+		if parsed, err := ParseGitRepoConfigs(out.ReposJSON); err == nil {
+			out.Repos = parsed
+		}
+	}
+	if len(out.DenyPaths) == 0 {
+		out.DenyPaths = DefaultDenyPathPatterns()
+	}
+	if out.AutoPRMinConfidence <= 0 || out.AutoPRMinConfidence > 1 {
+		out.AutoPRMinConfidence = DefaultAutoPRMinConfidence
+	}
+	if out.AutoPRMaxOpen <= 0 {
+		out.AutoPRMaxOpen = DefaultAutoPRMaxOpen
+	}
 	return out
 }
 
@@ -296,6 +333,7 @@ type Solution struct {
 	ActionType       triage.ActionType `json:"action_type"`
 	ProposedCommands []string          `json:"proposed_commands,omitempty"`
 	GitOpsPatch      string            `json:"gitops_patch,omitempty"`
+	TargetRepo       string            `json:"target_repo,omitempty"`
 	VerificationPlan string            `json:"verification_plan,omitempty"`
 	RollbackPlan     string            `json:"rollback_plan,omitempty"`
 	ConfidenceScore  float64           `json:"confidence_score"`
@@ -340,6 +378,7 @@ func (s *Solution) ToDiagnosis(issue *scanner.Issue) *triage.Diagnosis {
 		SandboxRuntime:   s.SandboxRuntime,
 		ProposedCommands: append([]string(nil), s.ProposedCommands...),
 		GitOpsPatch:      s.GitOpsPatch,
+		TargetRepo:       s.TargetRepo,
 		VerificationPlan: s.VerificationPlan,
 		RollbackPlan:     s.RollbackPlan,
 		AgentJobName:     s.JobName,
@@ -362,8 +401,52 @@ type ApplyRequest struct {
 	ProposedCommand  string
 	ProposedCommands []string
 	GitOpsPatch      string
+	TargetRepo       string
 	VerificationPlan string
 	RollbackPlan     string
+}
+
+// PRRequest describes an autonomous PhasePR request that inspects the cluster
+// read-only, edits the matched repository on a deterministic sre-fix/* branch,
+// runs repository validation checks, and opens or updates a GitHub PR.
+type PRRequest struct {
+	ProposalID       string
+	Issue            *scanner.Issue
+	Harness          HarnessKind
+	TargetRepo       string
+	Branch           string
+	Draft            bool
+	AutoMerge        bool
+	Labels           []string
+	Summary          string
+	RootCause        string
+	RemediationPlan  string
+	GitOpsPatch      string
+	VerificationPlan string
+	RollbackPlan     string
+}
+
+// PRResult reports the outcome of an autonomous PhasePR sandbox run.
+type PRResult struct {
+	RepoKey       string `json:"repo_key,omitempty"`
+	RepoURL       string `json:"repo_url,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	PRURL         string `json:"pr_url,omitempty"`
+	PRNumber      int    `json:"pr_number,omitempty"`
+	Draft         bool   `json:"draft,omitempty"`
+	Reused        bool   `json:"reused,omitempty"`
+	SkippedClosed bool   `json:"skipped_closed,omitempty"`
+	AutoMerged    bool   `json:"auto_merged,omitempty"`
+	Summary       string `json:"summary,omitempty"`
+	JobName       string `json:"job_name,omitempty"`
+}
+
+// PRRunner extends Runner with autonomous read-only-cluster + branch-scoped
+// GitOps PR creation and lifecycle closing (PhasePR).
+type PRRunner interface {
+	Runner
+	CreateAndOpenPR(ctx context.Context, req PRRequest) (*PRResult, error)
+	ClosePullRequest(ctx context.Context, repoKey string, prNumber int, comment string) error
 }
 
 // SolutionRequest describes a Phase 1 read-only investigation request,

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/kubebee-com/sre/pkg/sanitizer"
@@ -18,6 +20,7 @@ type rawSolutionPayload struct {
 	ProposedCommands []string `json:"proposed_commands"`
 	ProposedCommand  string   `json:"proposed_command"`
 	GitOpsPatch      string   `json:"gitops_patch"`
+	TargetRepo       string   `json:"target_repo"`
 	VerificationPlan string   `json:"verification_plan"`
 	RollbackPlan     string   `json:"rollback_plan"`
 	ConfidenceScore  float64  `json:"confidence_score"`
@@ -26,7 +29,11 @@ type rawSolutionPayload struct {
 const (
 	solutionBlockBegin = "===SRE_SOLUTION_BEGIN==="
 	solutionBlockEnd   = "===SRE_SOLUTION_END==="
+	prResultBlockBegin = "===SRE_PR_RESULT_BEGIN==="
+	prResultBlockEnd   = "===SRE_PR_RESULT_END==="
 )
+
+var githubPRURLPattern = regexp.MustCompile(`https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([0-9]+)`)
 
 // ParseSolutionOutput extracts and sanitizes a structured Solution from raw
 // `codex exec` or `agy --print --output-format json` stdout.
@@ -89,6 +96,7 @@ func ParseSolutionOutput(raw string, harness HarnessKind, sandboxRuntime string,
 		ActionType:       actionType,
 		ProposedCommands: commands,
 		GitOpsPatch:      strings.TrimSpace(redactor.SanitizeText(payload.GitOpsPatch)),
+		TargetRepo:       sanitizeRepoKey(payload.TargetRepo),
 		VerificationPlan: strings.TrimSpace(redactor.SanitizeText(payload.VerificationPlan)),
 		RollbackPlan:     strings.TrimSpace(redactor.SanitizeText(payload.RollbackPlan)),
 		ConfidenceScore:  confidence,
@@ -221,4 +229,127 @@ func extractJSONObject(text string) string {
 		return lastSolution
 	}
 	return lastValid
+}
+
+// ParsePRResultOutput extracts structured PR metadata from a PhasePR sandbox
+// output, preferring explicit ===SRE_PR_RESULT_BEGIN=== markers or JSON
+// payloads and falling back to scanning for a GitHub pull request URL.
+func ParsePRResultOutput(raw string, secretValues ...string) (*PRResult, error) {
+	redactor := sanitizer.RedactorForSecrets(secretValues...)
+	sanitized := redactor.SanitizeText(strings.TrimSpace(raw))
+	if sanitized == "" {
+		return nil, errors.New("agent PR job returned empty output")
+	}
+	res := &PRResult{}
+
+	// 1. Check marked PR result block emitted by sre-gitops-pr or harness.
+	if beginIdx := strings.LastIndex(sanitized, prResultBlockBegin); beginIdx >= 0 {
+		after := sanitized[beginIdx+len(prResultBlockBegin):]
+		if endIdx := strings.LastIndex(after, prResultBlockEnd); endIdx >= 0 {
+			block := strings.TrimSpace(after[:endIdx])
+			parsePRJSONInto(block, res)
+		}
+	}
+
+	// 2. Scan lines for guardrail-proxy JSON response ({"url":..., "number":...}).
+	if res.PRURL == "" && !res.SkippedClosed {
+		lines := strings.Split(sanitized, "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			line := strings.TrimSpace(lines[i])
+			if strings.HasPrefix(line, "{") && strings.HasSuffix(line, "}") {
+				if parsePRJSONInto(line, res) {
+					break
+				}
+			}
+		}
+	}
+
+	// 3. Fallback: scan for GitHub PR URL in plain text output.
+	if res.PRURL == "" && !res.SkippedClosed {
+		matches := githubPRURLPattern.FindAllStringSubmatch(sanitized, -1)
+		if len(matches) > 0 {
+			last := matches[len(matches)-1]
+			res.PRURL = last[0]
+			if num, err := strconv.Atoi(last[3]); err == nil {
+				res.PRNumber = num
+			}
+		}
+	}
+
+	if res.PRURL == "" && !res.SkippedClosed {
+		return nil, errors.New("agent PR job completed without creating or referencing a pull request")
+	}
+	if res.Summary == "" {
+		if res.SkippedClosed {
+			res.Summary = "Skipped reopening a PR previously closed by a human reviewer"
+		} else {
+			res.Summary = fmt.Sprintf("Opened PR #%d: %s", res.PRNumber, res.PRURL)
+		}
+	}
+	return res, nil
+}
+
+func parsePRJSONInto(raw string, dst *PRResult) bool {
+	var payload struct {
+		URL           string `json:"url"`
+		HTMLURL       string `json:"html_url"`
+		PRURL         string `json:"pr_url"`
+		Number        int    `json:"number"`
+		PRNumber      int    `json:"pr_number"`
+		Branch        string `json:"branch"`
+		Head          string `json:"head"`
+		RepoKey       string `json:"repo_key"`
+		Repo          string `json:"repo"`
+		Draft         bool   `json:"draft"`
+		Reused        bool   `json:"reused"`
+		SkippedClosed bool   `json:"skipped_closed"`
+		AutoMerged    bool   `json:"auto_merged"`
+		Summary       string `json:"summary"`
+		Error         string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return false
+	}
+	urlStr := firstNonEmptyPR(payload.PRURL, payload.HTMLURL, payload.URL)
+	if urlStr == "" && !payload.SkippedClosed {
+		return false
+	}
+	if urlStr != "" {
+		dst.PRURL = urlStr
+	}
+	if payload.PRNumber > 0 {
+		dst.PRNumber = payload.PRNumber
+	} else if payload.Number > 0 {
+		dst.PRNumber = payload.Number
+	}
+	if dst.PRNumber == 0 && dst.PRURL != "" {
+		if m := githubPRURLPattern.FindStringSubmatch(dst.PRURL); len(m) == 4 {
+			if num, err := strconv.Atoi(m[3]); err == nil {
+				dst.PRNumber = num
+			}
+		}
+	}
+	if b := firstNonEmptyPR(payload.Branch, payload.Head); b != "" {
+		dst.Branch = b
+	}
+	if r := firstNonEmptyPR(payload.RepoKey, payload.Repo); r != "" {
+		dst.RepoKey = r
+	}
+	dst.Draft = payload.Draft
+	dst.Reused = payload.Reused
+	dst.SkippedClosed = payload.SkippedClosed
+	dst.AutoMerged = payload.AutoMerged
+	if s := firstNonEmptyPR(payload.Summary, payload.Error); s != "" {
+		dst.Summary = s
+	}
+	return true
+}
+
+func firstNonEmptyPR(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }

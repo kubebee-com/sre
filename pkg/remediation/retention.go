@@ -82,7 +82,7 @@ func retentionState(state proposalState, now time.Time) (proposalState, int, err
 			effective = cloned
 		}
 		refTime := proposalRetentionTimestamp(effective)
-		if !terminalProposal(effective.Status) || refTime.IsZero() || refTime.After(now) {
+		if !terminalProposal(effective.Status) || isOpenAutoPRProposal(effective) || refTime.IsZero() || refTime.After(now) {
 			continue
 		}
 		if now.Sub(refTime) >= completedProposalTTL {

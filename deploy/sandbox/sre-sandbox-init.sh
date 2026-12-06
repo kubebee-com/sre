@@ -43,8 +43,13 @@ EOF
   done
 fi
 
-if [ -d /workspace/gitops ]; then
+if [ -d /workspace/gitops ] || [ -d /workspace/repos ]; then
   git config --global --add safe.directory /workspace/gitops 2>/dev/null || true
+  if [ -d /workspace/repos ]; then
+    for repo_dir in /workspace/repos/*; do
+      [ -d "$repo_dir" ] && git config --global --add safe.directory "$repo_dir" 2>/dev/null || true
+    done
+  fi
   git config --global user.name "kubebee-sre-bot" 2>/dev/null || true
   git config --global user.email "sre-agent@kubebee.local" 2>/dev/null || true
 fi

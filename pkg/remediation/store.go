@@ -67,6 +67,8 @@ const (
 	AuditEventFailure           AuditEventType = "failure"
 	AuditEventCleanup           AuditEventType = "cleanup"
 	AuditEventExpire            AuditEventType = "expire"
+	AuditEventAutoPR            AuditEventType = "auto_pr"
+	AuditEventPRClosed          AuditEventType = "pr_closed"
 )
 
 // ProposalRevision captures an archived diagnosis/guidance cycle prior to a revision.
@@ -565,7 +567,7 @@ func validProposalTransition(from, to ProposalStatus) bool {
 	switch from {
 	case StatusPending:
 		return to == StatusApproved || to == StatusRejected || to == StatusStale ||
-			to == StatusExpired || to == StatusSuggested || to == StatusIgnored
+			to == StatusExpired || to == StatusSuggested || to == StatusIgnored || to == StatusCompleted
 	case StatusSuggested:
 		return to == StatusPending || to == StatusRejected || to == StatusIgnored ||
 			to == StatusStale || to == StatusExpired
@@ -573,6 +575,8 @@ func validProposalTransition(from, to ProposalStatus) bool {
 		return to == StatusExecuting || to == StatusStale || to == StatusExpired
 	case StatusExecuting:
 		return to == StatusCompleted || to == StatusFailed || to == StatusStale
+	case StatusCompleted:
+		return to == StatusStale
 	case StatusRejected:
 		return to == StatusPending || to == StatusSuggested || to == StatusIgnored
 	case StatusFailed, StatusStale, StatusExpired:
@@ -699,6 +703,10 @@ func sanitizeProposalForStore(proposal *Proposal) *Proposal {
 	copy.RejectionReason = redactor.SanitizeText(copy.RejectionReason)
 	copy.ExecutionResult = redactor.SanitizeText(copy.ExecutionResult)
 	copy.ExecutionError = redactor.SanitizeText(copy.ExecutionError)
+	copy.PRURL = redactor.SanitizeText(copy.PRURL)
+	copy.PRBranch = redactor.SanitizeText(copy.PRBranch)
+	copy.PRRepo = redactor.SanitizeText(copy.PRRepo)
+	copy.PRState = redactor.SanitizeText(copy.PRState)
 	copy.VerificationError = sanitizeAndBoundVerificationError(redactor, copy.VerificationError)
 	if copy.Diagnosis != nil {
 		copy.Diagnosis = copy.Diagnosis.SanitizedWithRedactor(redactor).AsDiagnosis()
@@ -767,6 +775,10 @@ func cloneProposal(proposal *Proposal) *Proposal {
 	if proposal.IgnoreExpiresAt != nil {
 		ignoreExpiresAt := *proposal.IgnoreExpiresAt
 		copy.IgnoreExpiresAt = &ignoreExpiresAt
+	}
+	if proposal.PRClosedAt != nil {
+		prClosedAt := *proposal.PRClosedAt
+		copy.PRClosedAt = &prClosedAt
 	}
 	if len(proposal.Revisions) > 0 {
 		copy.Revisions = make([]ProposalRevision, len(proposal.Revisions))

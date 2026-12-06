@@ -605,6 +605,72 @@ func podOwnerReference(pod *corev1.Pod) *ResourceRef {
 	return &ResourceRef{Namespace: pod.Namespace, Kind: owner.Kind, Name: owner.Name, UID: string(owner.UID)}
 }
 
+const (
+	// KuredRebootAnnotation is set by Kured while cordoning, draining, and rebooting a node.
+	KuredRebootAnnotation = "weave.works/kured-reboot-in-progress"
+	// MaintenanceAnnotation explicitly marks a node as undergoing planned maintenance.
+	MaintenanceAnnotation = "sre.kubebee.com/maintenance"
+	// KuredActiveMaintenanceWindow suppresses noisy cordon/drain alerts during normal reboots.
+	KuredActiveMaintenanceWindow = 30 * time.Minute
+	// KuredStuckDrainThreshold flags a Kured drain that has been blocked for too long.
+	KuredStuckDrainThreshold = 2 * time.Hour
+)
+
+// EvaluateNodeMaintenance determines whether a node is inside an active
+// maintenance/Kured reboot window or stuck draining past KuredStuckDrainThreshold.
+func EvaluateNodeMaintenance(node *corev1.Node, now time.Time) (inMaintenance bool, stuckDrain bool, elapsed time.Duration, reason string) {
+	if node == nil {
+		return false, false, 0, ""
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if maintVal := strings.TrimSpace(node.Annotations[MaintenanceAnnotation]); maintVal != "" {
+		lower := strings.ToLower(maintVal)
+		if lower == "true" || lower == "1" || lower == "yes" {
+			return true, false, 0, "node annotated with sre.kubebee.com/maintenance"
+		}
+		if until, err := time.Parse(time.RFC3339, maintVal); err == nil && until.After(now) {
+			return true, false, 0, fmt.Sprintf("node maintenance window active until %s", until.UTC().Format(time.RFC3339))
+		}
+	}
+	if kuredVal, ok := node.Annotations[KuredRebootAnnotation]; ok && strings.TrimSpace(kuredVal) != "" {
+		startedAt := parseNodeMaintenanceStart(kuredVal, node)
+		if !startedAt.IsZero() {
+			elapsed = now.Sub(startedAt)
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			if elapsed >= KuredStuckDrainThreshold {
+				return false, true, elapsed, fmt.Sprintf("Kured reboot/drain in progress for %s", elapsed.Round(time.Minute))
+			}
+			if elapsed < KuredActiveMaintenanceWindow {
+				return true, false, elapsed, fmt.Sprintf("Kured reboot in progress (%s elapsed)", elapsed.Round(time.Minute))
+			}
+			return false, false, elapsed, fmt.Sprintf("Kured reboot in progress (%s elapsed)", elapsed.Round(time.Minute))
+		}
+		return true, false, 0, "Kured reboot in progress"
+	}
+	return false, false, 0, ""
+}
+
+func parseNodeMaintenanceStart(annotationVal string, node *corev1.Node) time.Time {
+	trimmed := strings.TrimSpace(annotationVal)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if ts, err := time.Parse(layout, trimmed); err == nil {
+			return ts
+		}
+	}
+	if node != nil {
+		for _, taint := range node.Spec.Taints {
+			if taint.Key == "node.kubernetes.io/unschedulable" && taint.TimeAdded != nil && !taint.TimeAdded.IsZero() {
+				return taint.TimeAdded.Time
+			}
+		}
+	}
+	return time.Time{}
+}
+
 func (s *ClusterScanner) scanNodes(ctx context.Context) ([]*Issue, error) {
 	nodes, err := s.client.CoreV1().Nodes().List(ctx, listOptionsForScan(ctx))
 	if err != nil {
@@ -615,9 +681,15 @@ func (s *ClusterScanner) scanNodes(ctx context.Context) ([]*Issue, error) {
 	now := time.Now()
 
 	for _, node := range nodes.Items {
+		nodeCopy := node
+		inMaintenance, stuckDrain, maintElapsed, maintReason := EvaluateNodeMaintenance(&nodeCopy, now)
+
 		for _, cond := range node.Status.Conditions {
-			// Check Ready condition
+			// Check Ready condition (suppress brief NotReady during <10m active reboot window)
 			if cond.Type == corev1.NodeReady && cond.Status != corev1.ConditionTrue {
+				if inMaintenance && (maintElapsed == 0 || maintElapsed < 10*time.Minute) {
+					continue
+				}
 				issues = append(issues, &Issue{
 					ID:            makeID("", "Node", node.Name, "NodeNotReady"),
 					Namespace:     "",
@@ -662,7 +734,19 @@ func (s *ClusterScanner) scanNodes(ctx context.Context) ([]*Issue, error) {
 				})
 			}
 		}
-		if node.Spec.Unschedulable {
+		if stuckDrain {
+			issues = append(issues, &Issue{
+				ID:            makeID("", "Node", node.Name, "Unschedulable"),
+				Kind:          "Node",
+				Name:          node.Name,
+				Severity:      SeverityHigh,
+				Category:      CategoryNodeUnschedulable,
+				Summary:       fmt.Sprintf("Node %s stuck in Kured reboot/drain for %s", node.Name, maintElapsed.Round(time.Minute)),
+				Details:       fmt.Sprintf("Node %s has %s (%s). A PodDisruptionBudget with DisruptionsAllowed=0 (such as a single-replica PDB) or a stuck pod eviction is likely blocking the node drain.", node.Name, KuredRebootAnnotation, maintReason),
+				FirstObserved: now.Add(-maintElapsed),
+				LastObserved:  now,
+			})
+		} else if node.Spec.Unschedulable && !inMaintenance {
 			issues = append(issues, &Issue{
 				ID:            makeID("", "Node", node.Name, "Unschedulable"),
 				Kind:          "Node",
@@ -677,6 +761,9 @@ func (s *ClusterScanner) scanNodes(ctx context.Context) ([]*Issue, error) {
 		}
 		for _, taint := range node.Spec.Taints {
 			if taint.Effect != corev1.TaintEffectNoSchedule && taint.Effect != corev1.TaintEffectNoExecute {
+				continue
+			}
+			if inMaintenance && taint.Key == "node.kubernetes.io/unschedulable" {
 				continue
 			}
 			issues = append(issues, &Issue{

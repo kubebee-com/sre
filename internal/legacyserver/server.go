@@ -47,41 +47,43 @@ func legacyDashboardCSP() string {
 }
 
 type ServerOptions struct {
-	Playbooks                *playbook.Service
-	AgentSolver              agentharness.Runner
-	APIToken                 string
-	RequireAPIToken          bool
-	AllowedOrigins           []string
-	MaxBodyBytes             int64
-	MaxResponseBytes         int64
-	RequestsPerMinute        int
-	RequestBurst             int
-	TrustedClientIPHeader    string
-	TrustedProxyCIDRs        []string
-	RedactionSecrets         []string
-	Readiness                func() bool
-	Metrics                  *metrics.Registry
-	Alertmanager             *notifier.AlertmanagerNotifier
-	Bark                     *notifier.BarkNotifier
-	BarkURL                  string
-	BarkDeviceKeys           []string
-	BarkGroup                string
-	BarkSound                string
-	BarkEncryptionKey        string
-	BarkEncryptionIV         string
-	BarkAllowedHTTPSHosts    []string
-	BarkAllowedInternalHosts []string
-	BarkProxyURL             string
-	ReSolveProposal          func(ctx context.Context, proposalID, guidance, harness, actor string) error
-	Runtime                  RuntimeSettings
-	OIDCIssuer               string
-	OIDCClientID             string
-	OIDCClientSecret         string
-	OIDCScopes               []string
-	OIDCAllowedGroups        []string
-	OIDCProxyClientIDs       []string
-	OIDCAutoLogin            bool
-	PublicURL                string
+	Playbooks                 *playbook.Service
+	AgentSolver               agentharness.Runner
+	APIToken                  string
+	RequireAPIToken           bool
+	AllowedOrigins            []string
+	MaxBodyBytes              int64
+	MaxResponseBytes          int64
+	RequestsPerMinute         int
+	RequestBurst              int
+	TrustedClientIPHeader     string
+	TrustedProxyCIDRs         []string
+	RedactionSecrets          []string
+	Readiness                 func() bool
+	Metrics                   *metrics.Registry
+	Alertmanager              *notifier.AlertmanagerNotifier
+	Bark                      *notifier.BarkNotifier
+	BarkURL                   string
+	BarkDeviceKeys            []string
+	BarkGroup                 string
+	BarkSound                 string
+	BarkEncryptionKey         string
+	BarkEncryptionIV          string
+	BarkAllowedHTTPSHosts     []string
+	BarkAllowedInternalHosts  []string
+	BarkProxyURL              string
+	AlertmanagerWebhookSecret string
+	OnAlertmanagerIssues      func(firing []*scanner.Issue, resolvedIDs []string)
+	ReSolveProposal           func(ctx context.Context, proposalID, guidance, harness, actor string) error
+	Runtime                   RuntimeSettings
+	OIDCIssuer                string
+	OIDCClientID              string
+	OIDCClientSecret          string
+	OIDCScopes                []string
+	OIDCAllowedGroups         []string
+	OIDCProxyClientIDs        []string
+	OIDCAutoLogin             bool
+	PublicURL                 string
 }
 
 const (
@@ -126,6 +128,9 @@ type StatusSettings struct {
 	AgentSolverHarnesses      []string `json:"agent_solver_harnesses,omitempty"`
 	AgentSolverRuntimeClass   string   `json:"agent_solver_runtime_class,omitempty"`
 	AgentSolverMode           string   `json:"agent_solver_mode,omitempty"`
+	AgentSolverAutoPREnabled  bool     `json:"agent_solver_auto_pr_enabled"`
+	AgentSolverAutoPRDraft    bool     `json:"agent_solver_auto_pr_draft"`
+	AgentSolverReposCount     int      `json:"agent_solver_repos_count,omitempty"`
 }
 
 // RuntimeSettings is the sanitized configuration projection supplied by the
@@ -149,6 +154,9 @@ type RuntimeSettings struct {
 	AgentSolverDefaultHarness string
 	AgentSolverRuntimeClass   string
 	AgentSolverMode           string
+	AgentSolverAutoPREnabled  bool
+	AgentSolverAutoPRDraft    bool
+	AgentSolverReposCount     int
 }
 
 type TokenUsageStatus struct {
@@ -175,69 +183,72 @@ type metricsScanner interface {
 }
 
 type Server struct {
-	playbooks             *playbook.Service
-	agentSolver           agentharness.Runner
-	port                  int
-	scanner               Scanner
-	triage                triagepkg.TriageProvider
-	engine                *remediation.Engine
-	notifier              *notifier.WebhookNotifier
-	alertmanager          *notifier.AlertmanagerNotifier
-	bark                  *notifier.BarkNotifier
-	reSolveProposal       func(ctx context.Context, proposalID, guidance, harness, actor string) error
-	authenticator         *tokenAuthenticator
-	oidcAuth              *oidcAuthenticator
-	oidcAutoLogin         bool
-	publicURL             string
-	requireAPIToken       bool
-	allowedOrigins        map[string]struct{}
-	maxBodyBytes          int64
-	maxResponseBytes      int64
-	requestsPerMinute     int
-	requestBurst          int
-	limiter               *clientLimiter
-	authFailureLimiter    *clientLimiter
-	trustedClientIPHeader string
-	trustedProxyNetworks  []*net.IPNet
-	readiness             func() bool
-	redactorMu            sync.RWMutex
-	redactor              *sanitizer.Redactor
-	redactionSecrets      []string
-	metrics               *metrics.Registry
-	runtime               RuntimeSettings
-	chatSessions          *triagepkg.ChatSessionManager
-	mcpMu                 sync.Mutex
-	mcpClosed             bool
-	mcpRunCancels         map[uint64]context.CancelFunc
-	mcpRunSequence        uint64
-	statusMetricsMu       sync.Mutex
-	statusErrorCounts     map[string]uint64
-	inputTokens           atomic.Uint64
-	outputTokens          atomic.Uint64
-	lastScan              time.Time
-	activeIssues          []*scanner.Issue
-	activeIssuesExplicit  bool
-	mu                    sync.RWMutex
-	ready                 atomic.Bool
-	lifecycleMu           sync.Mutex
-	httpServer            *http.Server
-	started               bool
-	shutdownStarted       bool
-	shutdownDone          chan struct{}
-	shutdownErr           error
-	shutdownComplete      bool
-	lifecycleGeneration   uint64
-	startupPending        bool
-	startupCancelled      bool
-	startupDone           chan struct{}
-	beforeListenHook      func()
-	beforeStartClaimHook  func()
-	beforePublishHook     func()
-	beforeServeHook       func()
-	listener              net.Listener
-	requestTracker        *requestTracker
-	serveStarted          bool
-	startSlot             chan struct{}
+	playbooks                 *playbook.Service
+	agentSolver               agentharness.Runner
+	port                      int
+	scanner                   Scanner
+	triage                    triagepkg.TriageProvider
+	engine                    *remediation.Engine
+	notifier                  *notifier.WebhookNotifier
+	alertmanager              *notifier.AlertmanagerNotifier
+	bark                      *notifier.BarkNotifier
+	alertmanagerWebhookSecret string
+	onAlertmanagerIssues      func(firing []*scanner.Issue, resolvedIDs []string)
+	reSolveProposal           func(ctx context.Context, proposalID, guidance, harness, actor string) error
+	authenticator             *tokenAuthenticator
+	oidcAuth                  *oidcAuthenticator
+	oidcAutoLogin             bool
+	publicURL                 string
+	requireAPIToken           bool
+	allowedOrigins            map[string]struct{}
+	maxBodyBytes              int64
+	maxResponseBytes          int64
+	requestsPerMinute         int
+	requestBurst              int
+	limiter                   *clientLimiter
+	authFailureLimiter        *clientLimiter
+	trustedClientIPHeader     string
+	trustedProxyNetworks      []*net.IPNet
+	readiness                 func() bool
+	redactorMu                sync.RWMutex
+	redactor                  *sanitizer.Redactor
+	redactionSecrets          []string
+	metrics                   *metrics.Registry
+	runtime                   RuntimeSettings
+	chatSessions              *triagepkg.ChatSessionManager
+	mcpMu                     sync.Mutex
+	mcpClosed                 bool
+	mcpRunCancels             map[uint64]context.CancelFunc
+	mcpRunSequence            uint64
+	statusMetricsMu           sync.Mutex
+	statusErrorCounts         map[string]uint64
+	inputTokens               atomic.Uint64
+	outputTokens              atomic.Uint64
+	lastScan                  time.Time
+	activeIssues              []*scanner.Issue
+	webhookIssues             map[string]*scanner.Issue
+	activeIssuesExplicit      bool
+	mu                        sync.RWMutex
+	ready                     atomic.Bool
+	lifecycleMu               sync.Mutex
+	httpServer                *http.Server
+	started                   bool
+	shutdownStarted           bool
+	shutdownDone              chan struct{}
+	shutdownErr               error
+	shutdownComplete          bool
+	lifecycleGeneration       uint64
+	startupPending            bool
+	startupCancelled          bool
+	startupDone               chan struct{}
+	beforeListenHook          func()
+	beforeStartClaimHook      func()
+	beforePublishHook         func()
+	beforeServeHook           func()
+	listener                  net.Listener
+	requestTracker            *requestTracker
+	serveStarted              bool
+	startSlot                 chan struct{}
 }
 
 type requestTracker struct {
@@ -364,6 +375,9 @@ func NewServer(
 			allSecrets = append(allSecrets, secret)
 		}
 	}
+	if strings.TrimSpace(opts.AlertmanagerWebhookSecret) != "" {
+		allSecrets = append(allSecrets, strings.TrimSpace(opts.AlertmanagerWebhookSecret))
+	}
 	sanitizer.ConfigureDefaultRedactor(allSecrets...)
 	metricsRegistry := opts.Metrics
 	if metricsRegistry == nil {
@@ -413,39 +427,42 @@ func NewServer(
 	}
 
 	return &Server{
-		playbooks:             opts.Playbooks,
-		agentSolver:           opts.AgentSolver,
-		port:                  port,
-		scanner:               scanner,
-		triage:                triage,
-		engine:                engine,
-		notifier:              webhookNotifier,
-		alertmanager:          opts.Alertmanager,
-		bark:                  barkNotifier,
-		reSolveProposal:       opts.ReSolveProposal,
-		authenticator:         newTokenAuthenticator(opts.APIToken),
-		oidcAuth:              oidcAuth,
-		oidcAutoLogin:         opts.OIDCAutoLogin,
-		publicURL:             opts.PublicURL,
-		requireAPIToken:       opts.RequireAPIToken,
-		allowedOrigins:        allowedOrigins,
-		maxBodyBytes:          opts.MaxBodyBytes,
-		maxResponseBytes:      opts.MaxResponseBytes,
-		requestsPerMinute:     opts.RequestsPerMinute,
-		requestBurst:          opts.RequestBurst,
-		limiter:               newClientLimiter(opts.RequestsPerMinute, opts.RequestBurst),
-		authFailureLimiter:    newClientLimiter(opts.RequestsPerMinute, opts.RequestBurst),
-		trustedClientIPHeader: opts.TrustedClientIPHeader,
-		trustedProxyNetworks:  trustedProxyNetworks,
-		readiness:             opts.Readiness,
-		redactor:              redactor,
-		redactionSecrets:      allSecrets,
-		metrics:               metricsRegistry,
-		runtime:               opts.Runtime,
-		chatSessions:          chatSessions,
-		mcpRunCancels:         make(map[uint64]context.CancelFunc),
-		statusErrorCounts:     make(map[string]uint64),
-		startSlot:             startSlot,
+		playbooks:                 opts.Playbooks,
+		agentSolver:               opts.AgentSolver,
+		port:                      port,
+		scanner:                   scanner,
+		triage:                    triage,
+		engine:                    engine,
+		notifier:                  webhookNotifier,
+		alertmanager:              opts.Alertmanager,
+		bark:                      barkNotifier,
+		alertmanagerWebhookSecret: strings.TrimSpace(opts.AlertmanagerWebhookSecret),
+		onAlertmanagerIssues:      opts.OnAlertmanagerIssues,
+		reSolveProposal:           opts.ReSolveProposal,
+		webhookIssues:             newWebhookIssuesMap(),
+		authenticator:             newTokenAuthenticator(opts.APIToken),
+		oidcAuth:                  oidcAuth,
+		oidcAutoLogin:             opts.OIDCAutoLogin,
+		publicURL:                 opts.PublicURL,
+		requireAPIToken:           opts.RequireAPIToken,
+		allowedOrigins:            allowedOrigins,
+		maxBodyBytes:              opts.MaxBodyBytes,
+		maxResponseBytes:          opts.MaxResponseBytes,
+		requestsPerMinute:         opts.RequestsPerMinute,
+		requestBurst:              opts.RequestBurst,
+		limiter:                   newClientLimiter(opts.RequestsPerMinute, opts.RequestBurst),
+		authFailureLimiter:        newClientLimiter(opts.RequestsPerMinute, opts.RequestBurst),
+		trustedClientIPHeader:     opts.TrustedClientIPHeader,
+		trustedProxyNetworks:      trustedProxyNetworks,
+		readiness:                 opts.Readiness,
+		redactor:                  redactor,
+		redactionSecrets:          allSecrets,
+		metrics:                   metricsRegistry,
+		runtime:                   opts.Runtime,
+		chatSessions:              chatSessions,
+		mcpRunCancels:             make(map[uint64]context.CancelFunc),
+		statusErrorCounts:         make(map[string]uint64),
+		startSlot:                 startSlot,
 	}
 }
 
@@ -808,6 +825,8 @@ func (s *Server) newHandler() (http.Handler, error) {
 	mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("/api/webhooks/falco", s.handleFalcoWebhook)
 	mux.HandleFunc("/api/v1/webhooks/falco", s.handleFalcoWebhook)
+	mux.HandleFunc("/api/webhooks/alertmanager", s.handleAlertmanagerWebhook)
+	mux.HandleFunc("/api/v1/webhooks/alertmanager", s.handleAlertmanagerWebhook)
 
 	// SSO Endpoints
 	if s.oidcAuth != nil {
@@ -979,28 +998,104 @@ func (s *Server) UpdateScanResults(issues []*scanner.Issue) {
 	s.observeIssueMetrics()
 }
 
+func newWebhookIssuesMap() map[string]*scanner.Issue {
+	return make(map[string]*scanner.Issue)
+}
+
+// UpsertWebhookIssues updates the live in-memory map of Alertmanager/webhook
+// issues so firing alerts appear immediately in /api/issues and resolved alerts
+// clear promptly without waiting for the next full scan cycle.
+func (s *Server) UpsertWebhookIssues(firing []*scanner.Issue, resolvedIDs []string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.webhookIssues == nil {
+		s.webhookIssues = make(map[string]*scanner.Issue)
+	}
+	for _, id := range resolvedIDs {
+		delete(s.webhookIssues, strings.TrimSpace(id))
+	}
+	for _, issue := range firing {
+		if issue == nil || strings.TrimSpace(issue.ID) == "" {
+			continue
+		}
+		cp := *issue
+		s.webhookIssues[issue.ID] = &cp
+	}
+	s.mu.Unlock()
+	s.observeIssueMetrics()
+}
+
+// ActiveWebhookIssues returns a snapshot copy of currently firing webhook issues.
+func (s *Server) ActiveWebhookIssues() []*scanner.Issue {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.webhookIssues) == 0 {
+		return nil
+	}
+	out := make([]*scanner.Issue, 0, len(s.webhookIssues))
+	for _, issue := range s.webhookIssues {
+		if issue == nil {
+			continue
+		}
+		cp := *issue
+		out = append(out, &cp)
+	}
+	return out
+}
+
 // issueSnapshot uses reconciled history so targeted results cannot hide other
 // active findings. Explicit overrides and injected scanners remain supported.
 func (s *Server) issueSnapshot() []*scanner.Issue {
 	s.mu.RLock()
 	active := append([]*scanner.Issue(nil), s.activeIssues...)
 	explicit := s.activeIssuesExplicit
+	webhookList := make([]*scanner.Issue, 0, len(s.webhookIssues))
+	for _, issue := range s.webhookIssues {
+		if issue != nil {
+			cp := *issue
+			webhookList = append(webhookList, &cp)
+		}
+	}
 	s.mu.RUnlock()
-	if explicit || s.scanner == nil || s.scanner.History() == nil {
-		return active
+	base := active
+	if !explicit && s.scanner != nil && s.scanner.History() != nil {
+		entries, err := s.scanner.History().List()
+		if err == nil && len(entries) > 0 {
+			issues := make([]*scanner.Issue, 0, len(entries))
+			for _, entry := range entries {
+				if entry.Resolved || entry.Issue == nil {
+					continue
+				}
+				issues = append(issues, entry.Issue.AsIssue())
+			}
+			base = issues
+		}
 	}
-	entries, err := s.scanner.History().List()
-	if err != nil || len(entries) == 0 {
-		return active
+	if len(webhookList) == 0 {
+		return base
 	}
-	issues := make([]*scanner.Issue, 0, len(entries))
-	for _, entry := range entries {
-		if entry.Resolved || entry.Issue == nil {
+	seen := make(map[string]bool, len(base)+len(webhookList))
+	merged := make([]*scanner.Issue, 0, len(base)+len(webhookList))
+	for _, issue := range base {
+		if issue == nil {
 			continue
 		}
-		issues = append(issues, entry.Issue.AsIssue())
+		seen[issue.ID] = true
+		merged = append(merged, issue)
 	}
-	return issues
+	for _, issue := range webhookList {
+		if issue == nil || seen[issue.ID] {
+			continue
+		}
+		seen[issue.ID] = true
+		merged = append(merged, issue)
+	}
+	return merged
 }
 
 func (s *Server) SetActiveIssues(issues []*scanner.Issue) {

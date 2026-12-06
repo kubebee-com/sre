@@ -14,7 +14,12 @@ import (
 	"github.com/kubebee-com/sre/pkg/notifier"
 	"github.com/kubebee-com/sre/pkg/remediation"
 	"github.com/kubebee-com/sre/pkg/scanner"
+	"github.com/kubebee-com/sre/pkg/triage"
 )
+
+type prOpenedNotifier interface {
+	NotifyPROpened(ctx context.Context, p *remediation.Proposal) error
+}
 
 type multiProposalNotifier struct {
 	webhook proposalCreationNotifier
@@ -36,6 +41,21 @@ func (m multiProposalNotifier) NotifyProposalCreated(ctx context.Context, p *rem
 	return errors.Join(errs...)
 }
 
+func (m multiProposalNotifier) NotifyPROpened(ctx context.Context, p *remediation.Proposal) error {
+	var errs []error
+	if m.webhook != nil {
+		if err := m.webhook.NotifyProposalCreated(ctx, p); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if m.bark != nil && m.bark.HasBarkConfig() {
+		if err := m.bark.NotifyPROpened(ctx, p); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 type barkTerminalObserver struct {
 	next remediation.OutcomeObserver
 	bark *notifier.BarkNotifier
@@ -49,8 +69,12 @@ func (o barkTerminalObserver) ObserveOutcome(ctx context.Context, p *remediation
 		}
 	}
 	if o.bark != nil && o.bark.HasBarkConfig() && p != nil {
-		if err := o.bark.NotifyExecutionResult(ctx, p); err != nil {
-			errs = append(errs, err)
+		// Notify Bark on real execution completion or failure only; skip silent
+		// stale/expired sweeps and Auto-PRs (which send a dedicated PR alert).
+		if (p.Status == remediation.StatusCompleted && strings.TrimSpace(p.PRURL) == "") || p.Status == remediation.StatusFailed {
+			if err := o.bark.NotifyExecutionResult(ctx, p); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -260,6 +284,63 @@ func (a *AutoInvestigator) ConsiderIssue(
 	return true
 }
 
+// ConsiderIssueImmediate enqueues a qualifying webhook/alert issue without
+// waiting for multi-scan persistence thresholds (Alertmanager already applied
+// its PromQL `for:` hold window before firing). Deduplication, suppression,
+// cooldown, and concurrency caps still apply.
+func (a *AutoInvestigator) ConsiderIssueImmediate(issue *scanner.Issue) bool {
+	if !a.ShouldManageIssue(issue) {
+		return false
+	}
+	if a.eng.IsIssueSuppressed(issue) {
+		return false
+	}
+	existingProposals := a.eng.ListProposals()
+	if hasCoveringActiveProposal(issue, existingProposals) {
+		return false
+	}
+	dedupKey := autoInvestigateDedupKey(issue)
+	if dedupKey == "" {
+		return false
+	}
+	now := a.nowFn()
+	a.mu.Lock()
+	if a.inFlight[dedupKey] {
+		a.mu.Unlock()
+		return false
+	}
+	if last, seen := a.lastAttempt[dedupKey]; seen && a.cooldown > 0 && now.Sub(last) < a.cooldown {
+		a.mu.Unlock()
+		return false
+	}
+	a.inFlight[dedupKey] = true
+	a.mu.Unlock()
+
+	select {
+	case a.sem <- struct{}{}:
+	default:
+		a.mu.Lock()
+		delete(a.inFlight, dedupKey)
+		a.mu.Unlock()
+		return false
+	}
+
+	issueCopy := cloneScannerIssue(issue)
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		defer func() {
+			<-a.sem
+			a.mu.Lock()
+			delete(a.inFlight, dedupKey)
+			a.lastAttempt[dedupKey] = a.nowFn()
+			a.mu.Unlock()
+		}()
+		a.executeAutoSolve(dedupKey, issueCopy)
+	}()
+	return true
+}
+
 func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issue) {
 	if a.baseCtx.Err() != nil {
 		return
@@ -291,6 +372,77 @@ func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issu
 	}
 	if proposal == nil || !proposal.InvestigationComplete {
 		return
+	}
+
+	// Dependabot-style PhasePR: when enabled and Phase 1 returned a confident
+	// GitOpsPR diagnosis with a concrete patch in an allowlisted category,
+	// automatically open a branch-scoped PR using the read-only cluster SA and
+	// notify the operator with the direct PR link (human still reviews & merges).
+	if prRunner, ok := a.runner.(agentharness.PRRunner); ok && isAutoPREligible(a.cfg, issue, sol) {
+		prCtx, prCancel := context.WithTimeout(a.baseCtx, a.solveTimeout)
+		prReq := agentharness.PRRequest{
+			ProposalID:       proposal.ID,
+			Issue:            sanitizedIssue,
+			Harness:          sol.Harness,
+			TargetRepo:       sol.TargetRepo,
+			Draft:            a.cfg.AgentSolverAutoPRDraft,
+			AutoMerge:        isAutoMergeEligible(a.cfg, issue),
+			Labels:           []string{"kubebee-sre", strings.ToLower(string(issue.Category))},
+			Summary:          sol.Summary,
+			RootCause:        sol.RootCause,
+			RemediationPlan:  sol.RemediationPlan,
+			GitOpsPatch:      sol.GitOpsPatch,
+			VerificationPlan: sol.VerificationPlan,
+			RollbackPlan:     sol.RollbackPlan,
+		}
+		prRes, prErr := prRunner.CreateAndOpenPR(prCtx, prReq)
+		prCancel()
+		if prErr == nil && prRes != nil {
+			if prRes.SkippedClosed {
+				log.Printf("Auto-PR skipped for %s/%s: PR previously closed without merge by human reviewer", sanitizeLog(a.cfg, issue.Namespace), sanitizeLog(a.cfg, issue.Name))
+				_, _ = a.eng.Ignore(proposal.ID, "sre-auto-pr", "PR previously closed without merge by human reviewer", 30*24*time.Hour)
+				return
+			}
+			if strings.TrimSpace(prRes.PRURL) != "" {
+				updated, recErr := a.eng.RecordPROpened(
+					proposal.ID,
+					"sre-auto-pr",
+					prRes.RepoKey,
+					prRes.Branch,
+					prRes.PRURL,
+					prRes.PRNumber,
+					prRes.Draft,
+					prRes.Summary,
+				)
+				if recErr == nil && updated != nil {
+					log.Printf("Auto-PR opened for proposal %s: %s (repo=%s branch=%s draft=%v)",
+						sanitizeLog(a.cfg, updated.ID), sanitizeLog(a.cfg, updated.PRURL), sanitizeLog(a.cfg, updated.PRRepo), sanitizeLog(a.cfg, updated.PRBranch), updated.PRDraft)
+					if a.notif != nil {
+						a.mu.Lock()
+						alreadyNotified := a.known[updated.ID]
+						a.known[updated.ID] = true
+						a.mu.Unlock()
+						if !alreadyNotified {
+							notifyCtx, notifyCancel := context.WithTimeout(a.baseCtx, 30*time.Second)
+							defer notifyCancel()
+							var nErr error
+							if prNotif, ok := a.notif.(prOpenedNotifier); ok {
+								nErr = prNotif.NotifyPROpened(notifyCtx, updated)
+							} else {
+								nErr = a.notif.NotifyProposalCreated(notifyCtx, updated)
+							}
+							if nErr != nil {
+								log.Printf("Auto-PR notification failed for proposal %s: %s", sanitizeLog(a.cfg, updated.ID), sanitizeLog(a.cfg, nErr.Error()))
+							}
+						}
+					}
+					return
+				}
+			}
+		} else if prErr != nil {
+			log.Printf("Auto-PR failed for %s/%s (falling back to pending approval proposal): %s",
+				sanitizeLog(a.cfg, issue.Namespace), sanitizeLog(a.cfg, issue.Name), sanitizeLog(a.cfg, prErr.Error()))
+		}
 	}
 
 	if a.notif != nil {
@@ -541,10 +693,14 @@ func hasCoveringActiveProposal(issue *scanner.Issue, proposals []*remediation.Pr
 		if p == nil {
 			continue
 		}
+		isOpenPR := p.Status == remediation.StatusCompleted &&
+			strings.TrimSpace(p.PRURL) != "" &&
+			(strings.TrimSpace(p.PRState) == "" || strings.EqualFold(p.PRState, "open") || strings.EqualFold(p.PRState, "draft"))
 		if p.Status != remediation.StatusPending &&
 			p.Status != remediation.StatusSuggested &&
 			p.Status != remediation.StatusApproved &&
-			p.Status != remediation.StatusExecuting {
+			p.Status != remediation.StatusExecuting &&
+			!isOpenPR {
 			continue
 		}
 		if issue.ID != "" && p.IssueID == issue.ID {
@@ -637,6 +793,191 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+var defaultAutoPRCategories = map[string]bool{
+	strings.ToLower(string(scanner.CategoryPrometheusAlert)):           true,
+	strings.ToLower(string(scanner.CategoryCrashLoop)):                 true,
+	strings.ToLower(string(scanner.CategoryOOMKilled)):                 true,
+	strings.ToLower(string(scanner.CategoryImagePull)):                 true,
+	strings.ToLower(string(scanner.CategoryFailedScheduling)):          true,
+	strings.ToLower(string(scanner.CategoryContainerConfig)):           true,
+	strings.ToLower(string(scanner.CategoryHighRestarts)):              true,
+	strings.ToLower(string(scanner.CategoryPodLogError)):               true,
+	strings.ToLower(string(scanner.CategoryPodFailed)):                 true,
+	strings.ToLower(string(scanner.CategoryDeploymentMismatch)):        true,
+	strings.ToLower(string(scanner.CategoryStatefulSetMismatch)):       true,
+	strings.ToLower(string(scanner.CategoryDaemonSetMismatch)):         true,
+	strings.ToLower(string(scanner.CategoryReplicaSetStuck)):           true,
+	strings.ToLower(string(scanner.CategoryJobFailed)):                 true,
+	strings.ToLower(string(scanner.CategoryJobBackoffExceeded)):        true,
+	strings.ToLower(string(scanner.CategoryJobDeadlineExceeded)):       true,
+	strings.ToLower(string(scanner.CategoryCronJobFailed)):             true,
+	strings.ToLower(string(scanner.CategoryCronJobMissed)):             true,
+	strings.ToLower(string(scanner.CategoryPDBDisruptionsBlocked)):     true,
+	strings.ToLower(string(scanner.CategoryPDBSelectorInvalid)):        true,
+	strings.ToLower(string(scanner.CategoryPDBNoMatchingPods)):         true,
+	strings.ToLower(string(scanner.CategoryAppUpdateAvailable)):        true,
+	strings.ToLower(string(scanner.CategoryIngressBackendNotFound)):    true,
+	strings.ToLower(string(scanner.CategoryIngressClassMissing)):       true,
+	strings.ToLower(string(scanner.CategoryIngressPortInvalid)):        true,
+	strings.ToLower(string(scanner.CategoryIngressTLSSecretMissing)):   true,
+	strings.ToLower(string(scanner.CategoryNetworkPolicyOrphaned)):     true,
+	strings.ToLower(string(scanner.CategoryNetworkPolicyWide)):         true,
+	strings.ToLower(string(scanner.CategoryPVCPending)):                true,
+	strings.ToLower(string(scanner.CategoryPVCStorageClassMissing)):    true,
+	strings.ToLower(string(scanner.CategoryConfigMapReferenceMissing)): true,
+	strings.ToLower(string(scanner.CategoryFalcoSecurityAlert)):        true,
+}
+
+func isAutoPREligible(cfg *config.Config, issue *scanner.Issue, sol *agentharness.Solution) bool {
+	if cfg == nil || !cfg.AgentSolverAutoPREnabled || issue == nil || sol == nil {
+		return false
+	}
+	if sol.ActionType != triage.ActionGitOpsPR {
+		return false
+	}
+	if strings.TrimSpace(sol.GitOpsPatch) == "" {
+		return false
+	}
+	minConf := cfg.AgentSolverAutoPRMinConfidence
+	if minConf <= 0 || minConf > 1 {
+		minConf = config.DefaultAgentSolverAutoPRMinConfidence
+	}
+	if sol.ConfidenceScore < minConf {
+		return false
+	}
+	cat := strings.ToLower(strings.TrimSpace(string(issue.Category)))
+	if len(cfg.AgentSolverAutoPRCategories) > 0 {
+		for _, allowed := range cfg.AgentSolverAutoPRCategories {
+			if strings.EqualFold(strings.TrimSpace(allowed), cat) || strings.TrimSpace(allowed) == "*" {
+				return true
+			}
+		}
+		return false
+	}
+	return defaultAutoPRCategories[cat]
+}
+
+func isAutoMergeEligible(cfg *config.Config, issue *scanner.Issue) bool {
+	if cfg == nil || !cfg.AgentSolverAutoPRAutoMerge || cfg.AgentSolverAutoPRDraft || issue == nil {
+		return false
+	}
+	cat := strings.ToLower(strings.TrimSpace(string(issue.Category)))
+	for _, allowed := range cfg.AgentSolverAutoPRAutoMergeCats {
+		if strings.EqualFold(strings.TrimSpace(allowed), cat) {
+			return true
+		}
+	}
+	return false
+}
+
+const staleProposalGraceWindow = 5 * time.Minute
+
+func reconcileResolvedProposalsAndPRs(
+	ctx context.Context,
+	cfg *config.Config,
+	eng *remediation.Engine,
+	autoInv *AutoInvestigator,
+	activeIssues []*scanner.Issue,
+) {
+	if eng == nil {
+		return
+	}
+	activeIDs := make(map[string]bool, len(activeIssues))
+	activeSigs := make(map[string]bool, len(activeIssues))
+	activeCtrlKeys := make(map[string]bool, len(activeIssues))
+	for _, iss := range activeIssues {
+		if iss == nil {
+			continue
+		}
+		if iss.ID != "" {
+			activeIDs[iss.ID] = true
+		}
+		if sig := scanner.IssueSignature(iss); sig != "" {
+			activeSigs[sig] = true
+		}
+		if ck := scanner.ControllerKey(iss); ck != "" {
+			activeCtrlKeys[ck] = true
+		}
+	}
+
+	if stale, err := eng.ResolveStalePendingOlderThan(activeIDs, activeSigs, activeCtrlKeys, staleProposalGraceWindow, "scanner"); err == nil && len(stale) > 0 {
+		log.Printf("Reconciled %d stale pending proposal(s) whose underlying issues resolved.", len(stale))
+	}
+
+	if cfg == nil || !cfg.AgentSolverAutoPRCloseResolved || autoInv == nil || autoInv.runner == nil {
+		return
+	}
+	prRunner, ok := autoInv.runner.(agentharness.PRRunner)
+	if !ok {
+		return
+	}
+	now := time.Now().UTC()
+	for _, p := range eng.ListOpenAutoPRs() {
+		if p == nil || p.PRNumber <= 0 {
+			continue
+		}
+		if now.Sub(p.UpdatedAt) < staleProposalGraceWindow {
+			continue
+		}
+		if remediation.ProposalMatchesActiveSet(p, activeIDs, activeSigs, activeCtrlKeys) {
+			continue
+		}
+		closeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		comment := fmt.Sprintf("Closing automatically via Kubebee SRE: underlying cluster issue `%s` (%s/%s) is no longer active in full cluster scans.", p.IssueID, p.Namespace, p.Name)
+		closeErr := prRunner.ClosePullRequest(closeCtx, p.PRRepo, p.PRNumber, comment)
+		cancel()
+		if closeErr != nil {
+			log.Printf("Auto-PR close skipped/failed for PR #%d (%s): %s", p.PRNumber, sanitizeLog(cfg, p.PRRepo), sanitizeLog(cfg, closeErr.Error()))
+			continue
+		}
+		if _, markErr := eng.MarkPRClosed(p.ID, "sre-auto-pr", "underlying issue resolved in cluster scan"); markErr == nil {
+			log.Printf("Auto-PR #%d (%s) closed automatically because issue %s resolved.", p.PRNumber, sanitizeLog(cfg, p.PRRepo), sanitizeLog(cfg, p.IssueID))
+		}
+	}
+}
+
+func closeResolvedAlertProposals(
+	ctx context.Context,
+	cfg *config.Config,
+	eng *remediation.Engine,
+	runner agentharness.Runner,
+	resolvedIDs []string,
+) {
+	if eng == nil || len(resolvedIDs) == 0 {
+		return
+	}
+	if stale, err := eng.ResolvePendingByIssueIDs(resolvedIDs, "alertmanager-webhook"); err == nil && len(stale) > 0 {
+		log.Printf("Alertmanager resolved %d pending proposal(s).", len(stale))
+	}
+	if cfg == nil || !cfg.AgentSolverAutoPRCloseResolved || runner == nil {
+		return
+	}
+	prRunner, ok := runner.(agentharness.PRRunner)
+	if !ok {
+		return
+	}
+	idSet := make(map[string]bool, len(resolvedIDs))
+	for _, id := range resolvedIDs {
+		if s := strings.TrimSpace(id); s != "" {
+			idSet[s] = true
+		}
+	}
+	for _, p := range eng.ListOpenAutoPRs() {
+		if p == nil || p.PRNumber <= 0 || !idSet[p.IssueID] {
+			continue
+		}
+		closeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		comment := fmt.Sprintf("Closing automatically via Kubebee SRE: Alertmanager alert `%s` transitioned to resolved.", p.IssueID)
+		closeErr := prRunner.ClosePullRequest(closeCtx, p.PRRepo, p.PRNumber, comment)
+		cancel()
+		if closeErr != nil {
+			log.Printf("Alertmanager resolved PR close failed for PR #%d: %s", p.PRNumber, sanitizeLog(cfg, closeErr.Error()))
+			continue
+		}
+		_, _ = eng.MarkPRClosed(p.ID, "alertmanager-webhook", "alert resolved via Alertmanager webhook")
+	}
 }
 
 // ReSolveProposalFn adapts AutoInvestigator to ServerOptions.ReSolveProposal.

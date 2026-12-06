@@ -41,29 +41,40 @@ const (
 // proxy that mediates all Kubernetes API, LLM API, GitOps, and HTTP egress
 // requests for an untrusted AI sandbox container.
 type GuardrailProxyConfig struct {
-	Phase                  Phase
-	ProxyToken             string `json:"-" yaml:"-"`
-	KubeBindAddr           string
-	LLMBindAddr            string
-	GitOpsBindAddr         string
-	EgressBindAddr         string
-	KubeAPIServerURL       string
-	KubeTokenFile          string
-	KubeCAFile             string
-	KubeInsecureSkipTLS    bool
-	OpenAIEndpoint         string
-	OpenAIAPIKey           string `json:"-" yaml:"-"`
-	GitOpsRepoURL          string
-	GitOpsBaseBranch       string
-	GitOpsBranchPrefix     string
-	GitOpsROToken          string `json:"-" yaml:"-"`
-	GitOpsToken            string `json:"-" yaml:"-"`
-	GitOpsAPIBaseURL       string // optional override (e.g. GitHub Enterprise / test server)
-	UpstreamEgressProxyURL string
-	AllowedEgressHosts     []string
-	AllowedNamespaces      []string
-	SecretValues           []string `json:"-" yaml:"-"`
-	LookupIPAddr           func(ctx context.Context, host string) ([]net.IPAddr, error)
+	Phase                   Phase
+	ProxyToken              string `json:"-" yaml:"-"`
+	KubeBindAddr            string
+	LLMBindAddr             string
+	GitOpsBindAddr          string
+	ObsBindAddr             string
+	EgressBindAddr          string
+	KubeAPIServerURL        string
+	KubeTokenFile           string
+	KubeCAFile              string
+	KubeInsecureSkipTLS     bool
+	OpenAIEndpoint          string
+	OpenAIAPIKey            string `json:"-" yaml:"-"`
+	GitOpsRepoURL           string
+	GitOpsBaseBranch        string
+	GitOpsBranchPrefix      string
+	GitOpsROToken           string `json:"-" yaml:"-"`
+	GitOpsToken             string `json:"-" yaml:"-"`
+	GitOpsAPIBaseURL        string // optional override (e.g. GitHub Enterprise / test server)
+	Repos                   []GitRepoConfig
+	DenyPaths               []string
+	MaxOpenPRs              int
+	PRGuardrails            bool
+	AutoMergeEnabled        bool
+	PrometheusURL           string
+	AlertmanagerURL         string
+	GitHubAppID             string
+	GitHubAppInstallationID string
+	GitHubAppPrivateKey     string `json:"-" yaml:"-"`
+	UpstreamEgressProxyURL  string
+	AllowedEgressHosts      []string
+	AllowedNamespaces       []string
+	SecretValues            []string `json:"-" yaml:"-"`
+	LookupIPAddr            func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 func (c GuardrailProxyConfig) normalized() GuardrailProxyConfig {
@@ -79,6 +90,9 @@ func (c GuardrailProxyConfig) normalized() GuardrailProxyConfig {
 	}
 	if strings.TrimSpace(out.GitOpsBindAddr) == "" {
 		out.GitOpsBindAddr = fmt.Sprintf("127.0.0.1:%d", GuardrailGitOpsPort)
+	}
+	if strings.TrimSpace(out.ObsBindAddr) == "" {
+		out.ObsBindAddr = fmt.Sprintf("127.0.0.1:%d", GuardrailObsPort)
 	}
 	if strings.TrimSpace(out.EgressBindAddr) == "" {
 		out.EgressBindAddr = fmt.Sprintf("127.0.0.1:%d", GuardrailEgressProxyPort)
@@ -123,8 +137,15 @@ func (c GuardrailProxyConfig) normalized() GuardrailProxyConfig {
 	return out
 }
 
-// GuardrailProxy runs 4 focused local listeners (Kube API, LLM API, GitOps, and
-// forward HTTP/CONNECT egress) enforcing Phase 1 RO vs Phase 2 bounded writes,
+type resolvedProxyRepo struct {
+	cfg     GitRepoConfig
+	repoURL *url.URL
+	apiURL  *url.URL
+}
+
+// GuardrailProxy runs 5 focused local listeners (Kube API, LLM API, GitOps,
+// Read-Only Observability, and forward HTTP/CONNECT egress) enforcing Phase 1
+// RO, PhasePR (RO kube + branch-scoped GitOps PR), and Phase 2 bounded writes,
 // Secret denial, IMDS denial, and credential isolation.
 type GuardrailProxy struct {
 	cfg               GuardrailProxyConfig
@@ -134,6 +155,12 @@ type GuardrailProxy struct {
 	llmURL            *url.URL
 	gitopsURL         *url.URL
 	gitopsAPIURL      *url.URL
+	repos             map[string]*resolvedProxyRepo
+	defaultRepo       *resolvedProxyRepo
+	denyPaths         []string
+	prometheusURL     *url.URL
+	alertmanagerURL   *url.URL
+	githubApp         *GitHubAppTokenProvider
 	upstreamProxy     *url.URL
 	allowedHosts      map[string]struct{}
 	trustedInfraHosts map[string]struct{}
@@ -146,7 +173,7 @@ type GuardrailProxy struct {
 func NewGuardrailProxy(cfg GuardrailProxyConfig) (*GuardrailProxy, error) {
 	norm := cfg.normalized()
 	secrets := append([]string(nil), norm.SecretValues...)
-	for _, s := range []string{norm.OpenAIAPIKey, norm.GitOpsToken, norm.ProxyToken} {
+	for _, s := range []string{norm.OpenAIAPIKey, norm.GitOpsToken, norm.GitOpsROToken, norm.GitHubAppPrivateKey, norm.ProxyToken} {
 		if strings.TrimSpace(s) != "" {
 			secrets = append(secrets, s)
 		}
@@ -167,9 +194,14 @@ func NewGuardrailProxy(cfg GuardrailProxyConfig) (*GuardrailProxy, error) {
 		redactor:          redactor,
 		kubeURL:           kubeURL,
 		kubeClient:        kubeClient,
+		repos:             make(map[string]*resolvedProxyRepo),
+		denyPaths:         append([]string(nil), norm.DenyPaths...),
 		allowedHosts:      make(map[string]struct{}),
 		trustedInfraHosts: make(map[string]struct{}),
 		allowedNS:         make(map[string]struct{}),
+	}
+	if len(p.denyPaths) == 0 {
+		p.denyPaths = DefaultDenyPathPatterns()
 	}
 
 	if ep := strings.TrimSpace(norm.OpenAIEndpoint); ep != "" {
@@ -182,12 +214,37 @@ func NewGuardrailProxy(cfg GuardrailProxyConfig) (*GuardrailProxy, error) {
 		p.allowedHosts[h] = struct{}{}
 		p.trustedInfraHosts[h] = struct{}{}
 	}
-	if repo := strings.TrimSpace(norm.GitOpsRepoURL); repo != "" {
-		parsed, err := url.Parse(repo)
+	var overrideAPI *url.URL
+	if apiBase := strings.TrimSpace(norm.GitOpsAPIBaseURL); apiBase != "" {
+		parsed, err := url.Parse(apiBase)
 		if err != nil || parsed.Host == "" {
-			return nil, fmt.Errorf("invalid GitOps repo URL %q", repo)
+			return nil, fmt.Errorf("invalid GitOps API base URL %q", apiBase)
 		}
-		p.gitopsURL = parsed
+		overrideAPI = parsed
+		h := strings.ToLower(parsed.Hostname())
+		p.allowedHosts[h] = struct{}{}
+		p.trustedInfraHosts[h] = struct{}{}
+	}
+	registerRepo := func(rc GitRepoConfig) error {
+		key := sanitizeRepoKey(rc.Key)
+		if key == "" {
+			key = "default"
+		}
+		parsed, err := url.Parse(strings.TrimSpace(rc.URL))
+		if err != nil || parsed.Host == "" {
+			return fmt.Errorf("invalid GitOps repo URL %q", rc.URL)
+		}
+		if strings.TrimSpace(rc.BaseBranch) == "" {
+			rc.BaseBranch = norm.GitOpsBaseBranch
+		}
+		if strings.TrimSpace(rc.BranchPrefix) == "" {
+			rc.BranchPrefix = norm.GitOpsBranchPrefix
+		}
+		rc.Key = key
+		apiURL := overrideAPI
+		if apiURL == nil {
+			apiURL = deriveGitOpsAPIBase(parsed)
+		}
 		host := strings.ToLower(parsed.Hostname())
 		p.allowedHosts[host] = struct{}{}
 		p.trustedInfraHosts[host] = struct{}{}
@@ -195,24 +252,62 @@ func NewGuardrailProxy(cfg GuardrailProxyConfig) (*GuardrailProxy, error) {
 			p.allowedHosts["api.github.com"] = struct{}{}
 			p.trustedInfraHosts["api.github.com"] = struct{}{}
 		}
-	}
-	if apiBase := strings.TrimSpace(norm.GitOpsAPIBaseURL); apiBase != "" {
-		parsed, err := url.Parse(apiBase)
-		if err != nil || parsed.Host == "" {
-			return nil, fmt.Errorf("invalid GitOps API base URL %q", apiBase)
+		if apiURL != nil {
+			ah := strings.ToLower(apiURL.Hostname())
+			p.allowedHosts[ah] = struct{}{}
+			p.trustedInfraHosts[ah] = struct{}{}
 		}
-		p.gitopsAPIURL = parsed
+		resolved := &resolvedProxyRepo{cfg: rc, repoURL: parsed, apiURL: apiURL}
+		p.repos[key] = resolved
+		if p.defaultRepo == nil || rc.Default {
+			p.defaultRepo = resolved
+		}
+		return nil
+	}
+	for _, rc := range norm.Repos {
+		if err := registerRepo(rc); err != nil {
+			return nil, err
+		}
+	}
+	if repo := strings.TrimSpace(norm.GitOpsRepoURL); repo != "" && p.defaultRepo == nil {
+		if err := registerRepo(GitRepoConfig{
+			Key:          "default",
+			URL:          repo,
+			BaseBranch:   norm.GitOpsBaseBranch,
+			BranchPrefix: norm.GitOpsBranchPrefix,
+			Default:      true,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if p.defaultRepo != nil {
+		p.gitopsURL = p.defaultRepo.repoURL
+		p.gitopsAPIURL = p.defaultRepo.apiURL
+	} else if overrideAPI != nil {
+		p.gitopsAPIURL = overrideAPI
+	}
+
+	if promRaw := strings.TrimSpace(norm.PrometheusURL); promRaw != "" {
+		parsed, err := url.Parse(promRaw)
+		if err != nil || parsed.Host == "" {
+			return nil, fmt.Errorf("invalid Prometheus URL %q", promRaw)
+		}
+		p.prometheusURL = parsed
 		h := strings.ToLower(parsed.Hostname())
 		p.allowedHosts[h] = struct{}{}
 		p.trustedInfraHosts[h] = struct{}{}
-	} else if p.gitopsURL != nil {
-		p.gitopsAPIURL = deriveGitOpsAPIBase(p.gitopsURL)
-		if p.gitopsAPIURL != nil {
-			h := strings.ToLower(p.gitopsAPIURL.Hostname())
-			p.allowedHosts[h] = struct{}{}
-			p.trustedInfraHosts[h] = struct{}{}
-		}
 	}
+	if amRaw := strings.TrimSpace(norm.AlertmanagerURL); amRaw != "" {
+		parsed, err := url.Parse(amRaw)
+		if err != nil || parsed.Host == "" {
+			return nil, fmt.Errorf("invalid Alertmanager URL %q", amRaw)
+		}
+		p.alertmanagerURL = parsed
+		h := strings.ToLower(parsed.Hostname())
+		p.allowedHosts[h] = struct{}{}
+		p.trustedInfraHosts[h] = struct{}{}
+	}
+
 	if up := strings.TrimSpace(norm.UpstreamEgressProxyURL); up != "" {
 		parsed, err := url.Parse(up)
 		if err != nil || parsed.Host == "" {
@@ -239,6 +334,18 @@ func NewGuardrailProxy(cfg GuardrailProxyConfig) (*GuardrailProxy, error) {
 
 	p.publicClient = p.buildHTTPClient(false)
 	p.infraClient = p.buildHTTPClient(true)
+
+	if strings.TrimSpace(norm.GitHubAppID) != "" && strings.TrimSpace(norm.GitHubAppInstallationID) != "" && strings.TrimSpace(norm.GitHubAppPrivateKey) != "" {
+		apiBase := ""
+		if p.gitopsAPIURL != nil {
+			apiBase = p.gitopsAPIURL.String()
+		}
+		provider, err := NewGitHubAppTokenProvider(norm.GitHubAppID, norm.GitHubAppInstallationID, norm.GitHubAppPrivateKey, apiBase, p.infraClient)
+		if err != nil {
+			return nil, fmt.Errorf("configure github app token provider: %w", err)
+		}
+		p.githubApp = provider
+	}
 	return p, nil
 }
 
@@ -317,6 +424,7 @@ func (p *GuardrailProxy) Start(ctx context.Context) error {
 		{name: "kube", addr: p.cfg.KubeBindAddr, handler: p.KubeHandler(), tlsCfg: kubeTLSConfig},
 		{name: "llm", addr: p.cfg.LLMBindAddr, handler: p.LLMHandler()},
 		{name: "gitops", addr: p.cfg.GitOpsBindAddr, handler: p.GitOpsHandler()},
+		{name: "obs", addr: p.cfg.ObsBindAddr, handler: p.ObsHandler()},
 		{name: "egress", addr: p.cfg.EgressBindAddr, handler: p.EgressHandler()},
 	}
 	servers := make([]*http.Server, 0, len(specs))
@@ -350,8 +458,8 @@ func (p *GuardrailProxy) Start(ctx context.Context) error {
 			}
 		}(spec.name, srv, serveLn)
 	}
-	log.Printf("guardrail-proxy listening phase=%s kube=%s llm=%s gitops=%s egress=%s",
-		p.cfg.Phase, p.cfg.KubeBindAddr, p.cfg.LLMBindAddr, p.cfg.GitOpsBindAddr, p.cfg.EgressBindAddr)
+	log.Printf("guardrail-proxy listening phase=%s kube=%s llm=%s gitops=%s obs=%s egress=%s repos=%d",
+		p.cfg.Phase, p.cfg.KubeBindAddr, p.cfg.LLMBindAddr, p.cfg.GitOpsBindAddr, p.cfg.ObsBindAddr, p.cfg.EgressBindAddr, len(p.repos))
 
 	var runErr error
 	select {
@@ -460,8 +568,74 @@ func (p *GuardrailProxy) LLMHandler() http.Handler {
 	})
 }
 
+func (p *GuardrailProxy) gitOpsWriteAllowed() bool {
+	return p.cfg.Phase == PhaseApply || p.cfg.Phase == PhasePR
+}
+
+func (p *GuardrailProxy) prGuardrailsEnabled() bool {
+	return p.cfg.Phase == PhasePR || p.cfg.PRGuardrails || p.cfg.MaxOpenPRs > 0 || len(p.cfg.DenyPaths) > 0
+}
+
+func (p *GuardrailProxy) resolveProxyRepoByKey(key string) (*resolvedProxyRepo, bool) {
+	cleaned := sanitizeRepoKey(key)
+	if cleaned != "" {
+		if r, ok := p.repos[cleaned]; ok && r != nil {
+			return r, true
+		}
+		return nil, false
+	}
+	if p.defaultRepo != nil {
+		return p.defaultRepo, true
+	}
+	return nil, false
+}
+
+func (p *GuardrailProxy) resolveGitPathRepo(rawPath string) (*resolvedProxyRepo, string) {
+	relPath := strings.TrimPrefix(rawPath, "/git")
+	if relPath == "" {
+		relPath = "/"
+	}
+	// Check /git/<repo-key>/... when <repo-key> is an allowlisted repository.
+	if strings.HasPrefix(relPath, "/") && len(relPath) > 1 {
+		trimmed := strings.TrimPrefix(relPath, "/")
+		seg, rest, hasRest := strings.Cut(trimmed, "/")
+		if seg != "" && seg != "info" && seg != "git-upload-pack" && seg != "git-receive-pack" {
+			if repo, ok := p.repos[sanitizeRepoKey(seg)]; ok && repo != nil {
+				if !hasRest || rest == "" {
+					return repo, "/"
+				}
+				return repo, "/" + rest
+			}
+		}
+	}
+	return p.defaultRepo, relPath
+}
+
+func (p *GuardrailProxy) resolveGitOpsToken(ctx context.Context, writeNeeded bool) string {
+	if writeNeeded {
+		if p.githubApp != nil {
+			if tok, err := p.githubApp.Token(ctx); err == nil && tok != "" {
+				return tok
+			}
+		}
+		return strings.TrimSpace(p.cfg.GitOpsToken)
+	}
+	if ro := strings.TrimSpace(p.cfg.GitOpsROToken); ro != "" {
+		return ro
+	}
+	if p.gitOpsWriteAllowed() {
+		if p.githubApp != nil {
+			if tok, err := p.githubApp.Token(ctx); err == nil && tok != "" {
+				return tok
+			}
+		}
+		return strings.TrimSpace(p.cfg.GitOpsToken)
+	}
+	return ""
+}
+
 // GitOpsHandler mediates read-only git clone/fetch in Phase 1 and branch-scoped
-// git push + PR creation in Phase 2 without exposing GITOPS_TOKEN to the agent.
+// git push + PR creation in PhasePR and Phase 2 without exposing GitHub credentials.
 func (p *GuardrailProxy) GitOpsHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
@@ -477,7 +651,8 @@ func (p *GuardrailProxy) GitOpsHandler() http.Handler {
 			writeProxyError(w, http.StatusNotFound, "unknown gitops proxy path")
 			return
 		}
-		if p.gitopsURL == nil {
+		resolvedRepo, relPath := p.resolveGitPathRepo(r.URL.Path)
+		if resolvedRepo == nil || resolvedRepo.repoURL == nil {
 			writeProxyError(w, http.StatusServiceUnavailable, "GitOps repository URL is not configured")
 			return
 		}
@@ -489,7 +664,7 @@ func (p *GuardrailProxy) GitOpsHandler() http.Handler {
 
 		isReceivePack := strings.Contains(r.URL.Path, "git-receive-pack") || r.URL.Query().Get("service") == "git-receive-pack"
 		if isReceivePack {
-			if p.cfg.Phase != PhaseApply {
+			if !p.gitOpsWriteAllowed() {
 				writeProxyError(w, http.StatusForbidden, "GitOps pushes are forbidden in Phase 1 read-only mode")
 				return
 			}
@@ -503,7 +678,7 @@ func (p *GuardrailProxy) GitOpsHandler() http.Handler {
 					writeProxyError(w, http.StatusRequestEntityTooLarge, "git push payload exceeds guardrail limit")
 					return
 				}
-				if ok, reason := validateGitReceivePackRefs(bodyBytes, p.cfg.GitOpsBaseBranch, p.cfg.GitOpsBranchPrefix); !ok {
+				if ok, reason := validateGitReceivePackRefs(bodyBytes, resolvedRepo.cfg.BaseBranch, resolvedRepo.cfg.BranchPrefix); !ok {
 					writeProxyError(w, http.StatusForbidden, reason)
 					return
 				}
@@ -512,15 +687,12 @@ func (p *GuardrailProxy) GitOpsHandler() http.Handler {
 			}
 		}
 
-		target := *p.gitopsURL
+		target := *resolvedRepo.repoURL
 		repoBasePath := strings.TrimRight(target.Path, "/")
-		relPath := strings.TrimPrefix(r.URL.Path, "/git")
-		if relPath == "" {
-			relPath = "/"
-		}
 		if repoBasePath != "" && !strings.HasPrefix(relPath, repoBasePath) {
 			relPath = repoBasePath + relPath
 		}
+		authToken := p.resolveGitOpsToken(r.Context(), isReceivePack)
 
 		proxy := &httputil.ReverseProxy{
 			Transport: p.infraClient.Transport,
@@ -532,10 +704,8 @@ func (p *GuardrailProxy) GitOpsHandler() http.Handler {
 				req.URL.RawPath = ""
 				req.URL.RawQuery = r.URL.RawQuery
 				req.Header.Del("Authorization")
-				if p.cfg.Phase == PhaseApply && strings.TrimSpace(p.cfg.GitOpsToken) != "" {
-					req.SetBasicAuth("x-access-token", strings.TrimSpace(p.cfg.GitOpsToken))
-				} else if roTok := strings.TrimSpace(p.cfg.GitOpsROToken); roTok != "" && !isReceivePack {
-					req.SetBasicAuth("x-access-token", roTok)
+				if authToken != "" {
+					req.SetBasicAuth("x-access-token", authToken)
 				}
 			},
 			ErrorHandler: p.proxyErrorHandler("gitops"),
@@ -553,39 +723,49 @@ func (p *GuardrailProxy) handleGitOpsPR(w http.ResponseWriter, r *http.Request) 
 		writeProxyError(w, http.StatusUnauthorized, "unauthorized GitOps PR caller")
 		return
 	}
-	if p.cfg.Phase != PhaseApply {
+	if !p.gitOpsWriteAllowed() {
 		writeProxyError(w, http.StatusForbidden, "GitOps PR creation is forbidden in Phase 1 read-only mode")
-		return
-	}
-	if p.gitopsURL == nil || p.gitopsAPIURL == nil {
-		writeProxyError(w, http.StatusServiceUnavailable, "GitOps repository is not configured")
-		return
-	}
-	token := strings.TrimSpace(p.cfg.GitOpsToken)
-	if token == "" {
-		writeProxyError(w, http.StatusServiceUnavailable, "GitOps PR token is not mounted")
 		return
 	}
 
 	var req struct {
-		Title string `json:"title"`
-		Body  string `json:"body"`
-		Head  string `json:"head"`
-		Base  string `json:"base"`
+		Repo      string   `json:"repo"`
+		Title     string   `json:"title"`
+		Body      string   `json:"body"`
+		Head      string   `json:"head"`
+		Base      string   `json:"base"`
+		Draft     bool     `json:"draft"`
+		Labels    []string `json:"labels"`
+		AutoMerge bool     `json:"auto_merge"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeProxyError(w, http.StatusBadRequest, "invalid PR request JSON")
 		return
 	}
+	resolvedRepo, ok := p.resolveProxyRepoByKey(req.Repo)
+	if !ok || resolvedRepo == nil || resolvedRepo.repoURL == nil || resolvedRepo.apiURL == nil {
+		writeProxyError(w, http.StatusServiceUnavailable, "GitOps repository is not configured or not allowlisted")
+		return
+	}
+	token := p.resolveGitOpsToken(r.Context(), true)
+	if token == "" {
+		writeProxyError(w, http.StatusServiceUnavailable, "GitOps PR token is not mounted")
+		return
+	}
+
 	req.Head = strings.TrimSpace(req.Head)
 	req.Base = strings.TrimSpace(req.Base)
 	if req.Base == "" {
-		req.Base = p.cfg.GitOpsBaseBranch
+		req.Base = resolvedRepo.cfg.BaseBranch
+	}
+	branchPrefix := resolvedRepo.cfg.BranchPrefix
+	if branchPrefix == "" {
+		branchPrefix = p.cfg.GitOpsBranchPrefix
 	}
 	req.Title = strings.TrimSpace(p.redactor.SanitizeText(req.Title))
 	req.Body = p.redactor.SanitizeText(req.Body)
-	if req.Head == "" || !strings.HasPrefix(req.Head, p.cfg.GitOpsBranchPrefix) {
-		writeProxyError(w, http.StatusForbidden, fmt.Sprintf("PR head branch must start with %q", p.cfg.GitOpsBranchPrefix))
+	if req.Head == "" || !strings.HasPrefix(req.Head, branchPrefix) {
+		writeProxyError(w, http.StatusForbidden, fmt.Sprintf("PR head branch must start with %q", branchPrefix))
 		return
 	}
 	if req.Head == req.Base || isProtectedBranch(req.Head) {
@@ -596,19 +776,79 @@ func (p *GuardrailProxy) handleGitOpsPR(w http.ResponseWriter, r *http.Request) 
 		writeProxyError(w, http.StatusBadRequest, "PR title is required")
 		return
 	}
+	if leakKind, leaked := ScanPatchForSecrets(req.Title + "\n" + req.Body); leaked {
+		writeProxyError(w, http.StatusForbidden, fmt.Sprintf("refusing PR containing detected secret pattern (%s)", leakKind))
+		return
+	}
 
-	owner, repo, err := parseOwnerRepo(p.gitopsURL.Path)
+	owner, repoName, err := parseOwnerRepo(resolvedRepo.repoURL.Path)
 	if err != nil {
 		writeProxyError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	apiEndpoint := strings.TrimRight(p.gitopsAPIURL.String(), "/") + fmt.Sprintf("/repos/%s/%s/pulls", owner, repo)
-	payload, _ := json.Marshal(map[string]string{
+	apiBase := strings.TrimRight(resolvedRepo.apiURL.String(), "/")
+
+	if p.prGuardrailsEnabled() {
+		// 1. Inspect changed files via GitHub Compare API to enforce path-deny and secret-scan.
+		if denyReason := p.checkCompareGuardrails(r.Context(), apiBase, owner, repoName, req.Base, req.Head, token); denyReason != "" {
+			writeProxyError(w, http.StatusForbidden, denyReason)
+			return
+		}
+
+		// 2. Dedup against existing PRs for this deterministic head branch.
+		existingPR, foundClosed, closedPR, lookupErr := p.lookupBranchPRs(r.Context(), apiBase, owner, repoName, req.Head, token)
+		if lookupErr == nil {
+			if existingPR != nil {
+				_ = p.updatePullRequest(r.Context(), apiBase, owner, repoName, existingPR.Number, req.Title, req.Body, token)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"pr_url":    p.redactor.SanitizeURL(existingPR.HTMLURL),
+					"pr_number": existingPR.Number,
+					"head":      req.Head,
+					"base":      req.Base,
+					"repo_key":  resolvedRepo.cfg.Key,
+					"draft":     existingPR.Draft,
+					"reused":    true,
+				})
+				return
+			}
+			if foundClosed && closedPR != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"skipped_closed": true,
+					"pr_url":         p.redactor.SanitizeURL(closedPR.HTMLURL),
+					"pr_number":      closedPR.Number,
+					"head":           req.Head,
+					"repo_key":       resolvedRepo.cfg.Key,
+					"message":        "refusing to reopen a pull request previously closed without merge by a human reviewer",
+				})
+				return
+			}
+		}
+
+		// 3. Enforce max open SRE PRs per repository.
+		if p.cfg.MaxOpenPRs > 0 {
+			openCount, countErr := p.countOpenPrefixPRs(r.Context(), apiBase, owner, repoName, branchPrefix, token)
+			if countErr == nil && openCount >= p.cfg.MaxOpenPRs {
+				writeProxyError(w, http.StatusTooManyRequests, fmt.Sprintf("open SRE PR limit reached (%d/%d) for %s/%s", openCount, p.cfg.MaxOpenPRs, owner, repoName))
+				return
+			}
+		}
+	}
+
+	apiEndpoint := apiBase + fmt.Sprintf("/repos/%s/%s/pulls", owner, repoName)
+	createBody := map[string]any{
 		"title": req.Title,
 		"body":  req.Body,
 		"head":  req.Head,
 		"base":  req.Base,
-	})
+	}
+	if req.Draft {
+		createBody["draft"] = true
+	}
+	payload, _ := json.Marshal(createBody)
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, apiEndpoint, bytes.NewReader(payload))
 	if err != nil {
 		writeProxyError(w, http.StatusInternalServerError, "failed to build PR request")
@@ -634,19 +874,293 @@ func (p *GuardrailProxy) handleGitOpsPR(w http.ResponseWriter, r *http.Request) 
 		HTMLURL string `json:"html_url"`
 		URL     string `json:"url"`
 		Number  int    `json:"number"`
+		NodeID  string `json:"node_id"`
+		Draft   bool   `json:"draft"`
 	}
 	_ = json.Unmarshal(rawResp, &pr)
 	prURL := pr.HTMLURL
 	if prURL == "" {
 		prURL = pr.URL
 	}
+
+	if p.prGuardrailsEnabled() && pr.Number > 0 {
+		labels := buildPRLabels(req.Labels)
+		if len(labels) > 0 {
+			p.applyPRLabels(r.Context(), apiBase, owner, repoName, pr.Number, labels, token)
+		}
+	}
+	autoMerged := false
+	if p.cfg.AutoMergeEnabled && req.AutoMerge && !req.Draft && !pr.Draft && strings.TrimSpace(pr.NodeID) != "" {
+		autoMerged = p.enablePRAutoMerge(r.Context(), apiBase, pr.NodeID, token)
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"pr_url":    p.redactor.SanitizeURL(prURL),
-		"pr_number": pr.Number,
-		"head":      req.Head,
-		"base":      req.Base,
+		"pr_url":      p.redactor.SanitizeURL(prURL),
+		"pr_number":   pr.Number,
+		"head":        req.Head,
+		"base":        req.Base,
+		"repo_key":    resolvedRepo.cfg.Key,
+		"draft":       pr.Draft || req.Draft,
+		"auto_merged": autoMerged,
+	})
+}
+
+type githubPRSummary struct {
+	Number   int        `json:"number"`
+	State    string     `json:"state"`
+	HTMLURL  string     `json:"html_url"`
+	Draft    bool       `json:"draft"`
+	MergedAt *time.Time `json:"merged_at"`
+	Head     struct {
+		Ref string `json:"ref"`
+	} `json:"head"`
+}
+
+func (p *GuardrailProxy) checkCompareGuardrails(ctx context.Context, apiBase, owner, repoName, base, head, token string) string {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s", apiBase, url.PathEscape(owner), url.PathEscape(repoName), url.PathEscape(base), url.PathEscape(head))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "kubebee-sre-guardrail-proxy")
+	resp, err := p.infraClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	var cmp struct {
+		Files []struct {
+			Filename string `json:"filename"`
+			Patch    string `json:"patch"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &cmp); err != nil {
+		return ""
+	}
+	for _, f := range cmp.Files {
+		if pat, denied := MatchDeniedPath(f.Filename, p.denyPaths); denied {
+			return fmt.Sprintf("refusing PR modifying forbidden path %q (matched rule %q)", f.Filename, pat)
+		}
+		if leakKind, leaked := ScanPatchForSecrets(f.Patch); leaked {
+			return fmt.Sprintf("refusing PR containing detected secret (%s) in %q", leakKind, f.Filename)
+		}
+	}
+	return ""
+}
+
+func (p *GuardrailProxy) lookupBranchPRs(ctx context.Context, apiBase, owner, repoName, head, token string) (*githubPRSummary, bool, *githubPRSummary, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?state=all&head=%s&per_page=10",
+		apiBase, url.PathEscape(owner), url.PathEscape(repoName), url.QueryEscape(owner+":"+head))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "kubebee-sre-guardrail-proxy")
+	resp, err := p.infraClient.Do(req)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, nil, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var prs []githubPRSummary
+	if err := json.Unmarshal(raw, &prs); err != nil {
+		return nil, false, nil, err
+	}
+	var closedUnmerged *githubPRSummary
+	for i := range prs {
+		pr := &prs[i]
+		if strings.EqualFold(pr.State, "open") {
+			return pr, false, nil, nil
+		}
+		if strings.EqualFold(pr.State, "closed") && pr.MergedAt == nil && closedUnmerged == nil {
+			closedUnmerged = pr
+		}
+	}
+	if closedUnmerged != nil {
+		return nil, true, closedUnmerged, nil
+	}
+	return nil, false, nil, nil
+}
+
+func (p *GuardrailProxy) updatePullRequest(ctx context.Context, apiBase, owner, repoName string, number int, title, body, token string) error {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", apiBase, url.PathEscape(owner), url.PathEscape(repoName), number)
+	payload, _ := json.Marshal(map[string]string{
+		"title": title,
+		"body":  body,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "kubebee-sre-guardrail-proxy")
+	resp, err := p.infraClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
+	return nil
+}
+
+func (p *GuardrailProxy) countOpenPrefixPRs(ctx context.Context, apiBase, owner, repoName, branchPrefix, token string) (int, error) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&per_page=100", apiBase, url.PathEscape(owner), url.PathEscape(repoName))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "kubebee-sre-guardrail-proxy")
+	resp, err := p.infraClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("status %d", resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	var prs []githubPRSummary
+	if err := json.Unmarshal(raw, &prs); err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, pr := range prs {
+		if branchPrefix == "" || strings.HasPrefix(pr.Head.Ref, branchPrefix) {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func buildPRLabels(requested []string) []string {
+	seen := map[string]bool{"kubebee-sre": true}
+	out := []string{"kubebee-sre"}
+	for _, l := range requested {
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" || len(trimmed) > 50 || seen[strings.ToLower(trimmed)] {
+			continue
+		}
+		seen[strings.ToLower(trimmed)] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func (p *GuardrailProxy) applyPRLabels(ctx context.Context, apiBase, owner, repoName string, prNumber int, labels []string, token string) {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels", apiBase, url.PathEscape(owner), url.PathEscape(repoName), prNumber)
+	payload, _ := json.Marshal(map[string][]string{"labels": labels})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "kubebee-sre-guardrail-proxy")
+	if resp, err := p.infraClient.Do(req); err == nil && resp != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16*1024))
+		_ = resp.Body.Close()
+	}
+}
+
+func (p *GuardrailProxy) enablePRAutoMerge(ctx context.Context, apiBase, pullRequestNodeID, token string) bool {
+	graphqlURL := strings.TrimRight(apiBase, "/") + "/graphql"
+	payload, _ := json.Marshal(map[string]any{
+		"query":     `mutation($prId: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $prId, mergeMethod: SQUASH}) { pullRequest { number } } }`,
+		"variables": map[string]string{"prId": pullRequestNodeID},
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, graphqlURL, bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "kubebee-sre-guardrail-proxy")
+	resp, err := p.infraClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	return resp.StatusCode >= 200 && resp.StatusCode < 300 && !bytes.Contains(raw, []byte(`"errors"`))
+}
+
+// ObsHandler exposes strictly read-only Prometheus and Alertmanager endpoints
+// to the sandboxed agent without granting arbitrary cluster-internal egress.
+func (p *GuardrailProxy) ObsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "ok\n")
+			return
+		}
+		if !p.authorizeLoopbackRequest(r) {
+			writeProxyError(w, http.StatusUnauthorized, "unauthorized observability proxy caller")
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeProxyError(w, http.StatusForbidden, "observability proxy is strictly read-only (GET/HEAD only)")
+			return
+		}
+		cleaned := path.Clean("/" + strings.TrimSpace(r.URL.Path))
+		var targetBase *url.URL
+		var upstreamPath string
+		switch cleaned {
+		case "/prometheus/api/v1/query", "/prometheus/api/v1/query_range", "/prometheus/api/v1/alerts", "/prometheus/api/v1/rules":
+			if p.prometheusURL == nil {
+				writeProxyError(w, http.StatusServiceUnavailable, "Prometheus upstream URL is not configured")
+				return
+			}
+			targetBase = p.prometheusURL
+			upstreamPath = strings.TrimPrefix(cleaned, "/prometheus")
+		case "/alertmanager/api/v2/alerts":
+			if p.alertmanagerURL == nil {
+				writeProxyError(w, http.StatusServiceUnavailable, "Alertmanager upstream URL is not configured")
+				return
+			}
+			targetBase = p.alertmanagerURL
+			upstreamPath = strings.TrimPrefix(cleaned, "/alertmanager")
+		default:
+			writeProxyError(w, http.StatusForbidden, fmt.Sprintf("observability path %q is not on the read-only allowlist", cleaned))
+			return
+		}
+
+		target := *targetBase
+		proxy := &httputil.ReverseProxy{
+			Transport: p.infraClient.Transport,
+			Director: func(req *http.Request) {
+				req.URL.Scheme = target.Scheme
+				req.URL.Host = target.Host
+				req.Host = target.Host
+				req.URL.Path = singleJoiningSlash(strings.TrimRight(target.Path, "/"), upstreamPath)
+				req.URL.RawPath = ""
+				req.URL.RawQuery = r.URL.RawQuery
+				req.Header.Del("Authorization")
+				req.Header.Del("X-SRE-Proxy-Token")
+			},
+			ModifyResponse: func(resp *http.Response) error {
+				return p.sanitizeHTTPResponse(resp)
+			},
+			ErrorHandler: p.proxyErrorHandler("obs"),
+		}
+		proxy.ServeHTTP(w, r)
 	})
 }
 
@@ -782,8 +1296,8 @@ func ValidateKubeRequest(phase Phase, method, rawPath, rawQuery string, allowedN
 	}
 
 	isReadOnly := upperMethod == http.MethodGet || upperMethod == http.MethodHead || upperMethod == http.MethodOptions
-	if phase == PhasePlan && !isReadOnly {
-		return false, fmt.Sprintf("Kubernetes %s mutations are forbidden in Phase 1 read-only mode", upperMethod)
+	if (phase == PhasePlan || phase == PhasePR) && !isReadOnly {
+		return false, fmt.Sprintf("Kubernetes %s mutations are forbidden in %s read-only mode", upperMethod, phase)
 	}
 	switch upperMethod {
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
@@ -1271,7 +1785,9 @@ func writeProxyError(w http.ResponseWriter, status int, msg string) {
 // variables (used by the sidecar container inside sandbox Jobs).
 func RunGuardrailProxyFromEnv(ctx context.Context) error {
 	phase := Phase(strings.ToLower(strings.TrimSpace(os.Getenv("SRE_AGENT_PHASE"))))
-	if phase != PhaseApply {
+	switch phase {
+	case PhasePlan, PhasePR, PhaseApply:
+	default:
 		phase = PhasePlan
 	}
 	var allowedHosts []string
@@ -1286,20 +1802,44 @@ func RunGuardrailProxyFromEnv(ctx context.Context) error {
 			allowedNS = append(allowedNS, trimmed)
 		}
 	}
+	var denyPaths []string
+	for _, item := range strings.Split(os.Getenv("SRE_GITOPS_DENY_PATHS"), ",") {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			denyPaths = append(denyPaths, trimmed)
+		}
+	}
+	var repos []GitRepoConfig
+	if rawRepos := strings.TrimSpace(os.Getenv("SRE_GITOPS_REPOS_JSON")); rawRepos != "" {
+		if parsed, err := ParseGitRepoConfigs(rawRepos); err == nil {
+			repos = parsed
+		}
+	}
+	maxOpenPRs, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("SRE_GITOPS_MAX_OPEN_PRS")))
+	autoMergeEnabled, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("SRE_GITOPS_AUTO_MERGE")))
 	proxy, err := NewGuardrailProxy(GuardrailProxyConfig{
-		Phase:                  phase,
-		ProxyToken:             os.Getenv("SRE_PROXY_TOKEN"),
-		KubeAPIServerURL:       os.Getenv("SRE_KUBE_APISERVER_URL"),
-		OpenAIEndpoint:         os.Getenv("OPENAI_API_ENDPOINT"),
-		OpenAIAPIKey:           os.Getenv("OPENAI_API_KEY"),
-		GitOpsRepoURL:          os.Getenv("SRE_GITOPS_REPO_URL"),
-		GitOpsBaseBranch:       os.Getenv("SRE_GITOPS_BASE_BRANCH"),
-		GitOpsBranchPrefix:     os.Getenv("SRE_GITOPS_BRANCH_PREFIX"),
-		GitOpsROToken:          os.Getenv("GITOPS_RO_TOKEN"),
-		GitOpsToken:            os.Getenv("GITOPS_TOKEN"),
-		UpstreamEgressProxyURL: os.Getenv("SRE_EGRESS_PROXY_URL"),
-		AllowedEgressHosts:     allowedHosts,
-		AllowedNamespaces:      allowedNS,
+		Phase:                   phase,
+		ProxyToken:              os.Getenv("SRE_PROXY_TOKEN"),
+		KubeAPIServerURL:        os.Getenv("SRE_KUBE_APISERVER_URL"),
+		OpenAIEndpoint:          os.Getenv("OPENAI_API_ENDPOINT"),
+		OpenAIAPIKey:            os.Getenv("OPENAI_API_KEY"),
+		GitOpsRepoURL:           os.Getenv("SRE_GITOPS_REPO_URL"),
+		GitOpsBaseBranch:        os.Getenv("SRE_GITOPS_BASE_BRANCH"),
+		GitOpsBranchPrefix:      os.Getenv("SRE_GITOPS_BRANCH_PREFIX"),
+		GitOpsROToken:           os.Getenv("GITOPS_RO_TOKEN"),
+		GitOpsToken:             os.Getenv("GITOPS_TOKEN"),
+		Repos:                   repos,
+		DenyPaths:               denyPaths,
+		MaxOpenPRs:              maxOpenPRs,
+		PRGuardrails:            true,
+		AutoMergeEnabled:        autoMergeEnabled,
+		PrometheusURL:           os.Getenv("SRE_PROMETHEUS_URL"),
+		AlertmanagerURL:         os.Getenv("SRE_ALERTMANAGER_URL"),
+		GitHubAppID:             os.Getenv("GITHUB_APP_ID"),
+		GitHubAppInstallationID: os.Getenv("GITHUB_APP_INSTALLATION_ID"),
+		GitHubAppPrivateKey:     os.Getenv("GITHUB_APP_PRIVATE_KEY"),
+		UpstreamEgressProxyURL:  os.Getenv("SRE_EGRESS_PROXY_URL"),
+		AllowedEgressHosts:      allowedHosts,
+		AllowedNamespaces:       allowedNS,
 	})
 	if err != nil {
 		return err

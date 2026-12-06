@@ -139,6 +139,90 @@ func (r *K8sJobRunner) ApplySolution(ctx context.Context, req ApplyRequest) (str
 	return fmt.Sprintf("Agent harness %s (%s, job %s): %s", harness, rtLabel, jobName, summary), nil
 }
 
+// CreateAndOpenPR executes an autonomous PhasePR Job: the sandbox gets strictly
+// read-only Kubernetes RBAC (PlanServiceAccount) and branch-scoped GitOps PR
+// access via guardrail-proxy.
+func (r *K8sJobRunner) CreateAndOpenPR(ctx context.Context, req PRRequest) (*PRResult, error) {
+	if r == nil || r.client == nil {
+		return nil, errors.New("kubernetes client is unavailable for agent sandbox runner")
+	}
+	if req.Issue == nil {
+		return nil, errors.New("issue is required for CreateAndOpenPR")
+	}
+	repos := r.cfg.EffectiveRepos()
+	repo, ok := ResolveRepoForIssue(repos, req.TargetRepo, req.Issue)
+	if !ok {
+		return nil, errors.New("no GitOps repository configured for autonomous PR creation")
+	}
+	harness, err := r.cfg.ResolveHarness(string(req.Harness))
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(req.Branch) == "" {
+		req.Branch = DeterministicPRBranch(repo.BranchPrefix, req.Issue)
+	}
+	resolvedRuntime, isolationTier, err := ResolveRuntimeClass(ctx, r.client, r.cfg)
+	if err != nil {
+		return nil, err
+	}
+	prompt := BuildPRPrompt(req, repo, r.cfg.DenyPaths, r.cfg.SecretValues...)
+	extraLabels := map[string]string{
+		"sre.kubebee.com/issue-id": sanitizeLabelValue(req.Issue.ID),
+		"sre.kubebee.com/repo":     sanitizeLabelValue(repo.Key),
+	}
+	if strings.TrimSpace(req.ProposalID) != "" {
+		extraLabels["sre.kubebee.com/proposal-id"] = sanitizeLabelValue(req.ProposalID)
+	}
+	jobName, rawOutput, err := r.runJobWithRuntime(ctx, harness, PhasePR, prompt, resolvedRuntime, isolationTier, extraLabels)
+	if err != nil {
+		return nil, err
+	}
+	result, err := ParsePRResultOutput(rawOutput, r.cfg.SecretValues...)
+	if err != nil {
+		return nil, fmt.Errorf("parse PR result from job %s: %w", jobName, err)
+	}
+	if result.RepoKey == "" {
+		result.RepoKey = repo.Key
+	}
+	result.RepoURL = repo.URL
+	if result.Branch == "" {
+		result.Branch = req.Branch
+	}
+	if !result.Draft && req.Draft {
+		result.Draft = true
+	}
+	result.JobName = jobName
+	return result, nil
+}
+
+// ClosePullRequest comments on and closes an obsolete pull request once its
+// underlying cluster issue has resolved.
+func (r *K8sJobRunner) ClosePullRequest(ctx context.Context, repoKey string, prNumber int, comment string) error {
+	if r == nil {
+		return errors.New("agent sandbox runner is nil")
+	}
+	if prNumber <= 0 {
+		return errors.New("valid PR number is required")
+	}
+	repos := r.cfg.EffectiveRepos()
+	repo, ok := ResolveRepoForIssue(repos, repoKey, nil)
+	if !ok {
+		return fmt.Errorf("repository %q is not configured", repoKey)
+	}
+	token := strings.TrimSpace(r.cfg.GitOpsToken)
+	if strings.TrimSpace(r.cfg.GitHubAppID) != "" && strings.TrimSpace(r.cfg.GitHubAppInstallationID) != "" && strings.TrimSpace(r.cfg.GitHubAppPrivateKey) != "" {
+		if provider, err := NewGitHubAppTokenProvider(r.cfg.GitHubAppID, r.cfg.GitHubAppInstallationID, r.cfg.GitHubAppPrivateKey, "", nil); err == nil {
+			if appTok, tokErr := provider.Token(ctx); tokErr == nil && appTok != "" {
+				token = appTok
+			}
+		}
+	}
+	if token == "" {
+		return errors.New("gitops token is not configured for PR closing")
+	}
+	return CloseGitHubPullRequest(ctx, nil, "", repo.URL, token, prNumber, comment)
+}
+
 // BuildJobSpec constructs the hardened ephemeral Kubernetes Job manifest for
 // an agent invocation. Exported so tests and operators can inspect or audit
 // the exact pod security, guardrail proxy sidecar, and RuntimeClass spec.
@@ -159,6 +243,8 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 	}
 
 	serviceAccount := r.cfg.PlanServiceAccount
+	// PhasePR strictly keeps the read-only PlanServiceAccount; only PhaseApply
+	// (explicit human approval) receives ApplyServiceAccount.
 	if phase == PhaseApply {
 		serviceAccount = r.cfg.ApplyServiceAccount
 	}
@@ -240,7 +326,11 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 		{Name: "workspace", MountPath: "/workspace"},
 	}
 
+	repos := r.cfg.EffectiveRepos()
 	gitopsRepo := strings.TrimSpace(r.cfg.GitOpsRepoURL)
+	if gitopsRepo == "" && len(repos) > 0 {
+		gitopsRepo = repos[0].URL
+	}
 	if gitopsRepo != "" {
 		volumes = append(volumes, corev1.Volume{
 			Name: "gitops",
@@ -251,6 +341,21 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 		agentMounts = append(agentMounts, corev1.VolumeMount{
 			Name:      "gitops",
 			MountPath: "/workspace/gitops",
+			ReadOnly:  phase == PhasePlan,
+		})
+	}
+	hasMultiRepos := len(repos) > 1
+	if hasMultiRepos {
+		reposLimit := resource.MustParse("512Mi")
+		volumes = append(volumes, corev1.Volume{
+			Name: "gitops-repos",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: &reposLimit},
+			},
+		})
+		agentMounts = append(agentMounts, corev1.VolumeMount{
+			Name:      "gitops-repos",
+			MountPath: "/workspace/repos",
 			ReadOnly:  phase == PhasePlan,
 		})
 	}
@@ -277,6 +382,17 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 			corev1.EnvVar{Name: "SRE_GITOPS_BASE_BRANCH", Value: r.cfg.GitOpsBaseBranch},
 			corev1.EnvVar{Name: "SRE_GITOPS_BRANCH_PREFIX", Value: r.cfg.GitOpsBranchPrefix},
 		)
+	}
+	if len(repos) > 0 {
+		var repoSummary []string
+		for _, rc := range repos {
+			mountPath := "/workspace/gitops"
+			if hasMultiRepos && !rc.Default && rc.Key != "default" {
+				mountPath = "/workspace/repos/" + rc.Key
+			}
+			repoSummary = append(repoSummary, fmt.Sprintf("%s=%s", rc.Key, mountPath))
+		}
+		agentEnv = append(agentEnv, corev1.EnvVar{Name: "SRE_GITOPS_REPOS", Value: strings.Join(repoSummary, ",")})
 	}
 
 	var initContainers []corev1.Container
@@ -344,6 +460,26 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 		if gitopsRepo != "" {
 			proxyEnv = append(proxyEnv, corev1.EnvVar{Name: "SRE_GITOPS_REPO_URL", Value: gitopsRepo})
 		}
+		if len(repos) > 0 {
+			if rawRepos, marshalErr := json.Marshal(repos); marshalErr == nil {
+				proxyEnv = append(proxyEnv, corev1.EnvVar{Name: "SRE_GITOPS_REPOS_JSON", Value: string(rawRepos)})
+			}
+		}
+		if len(r.cfg.DenyPaths) > 0 {
+			proxyEnv = append(proxyEnv, corev1.EnvVar{Name: "SRE_GITOPS_DENY_PATHS", Value: strings.Join(r.cfg.DenyPaths, ",")})
+		}
+		if r.cfg.AutoPRMaxOpen > 0 {
+			proxyEnv = append(proxyEnv, corev1.EnvVar{Name: "SRE_GITOPS_MAX_OPEN_PRS", Value: fmt.Sprintf("%d", r.cfg.AutoPRMaxOpen)})
+		}
+		if r.cfg.AutoPRAutoMerge {
+			proxyEnv = append(proxyEnv, corev1.EnvVar{Name: "SRE_GITOPS_AUTO_MERGE", Value: "true"})
+		}
+		if promURL := strings.TrimSpace(r.cfg.PrometheusURL); promURL != "" {
+			proxyEnv = append(proxyEnv, corev1.EnvVar{Name: "SRE_PROMETHEUS_URL", Value: promURL})
+		}
+		if amURL := strings.TrimSpace(r.cfg.AlertmanagerURL); amURL != "" {
+			proxyEnv = append(proxyEnv, corev1.EnvVar{Name: "SRE_ALERTMANAGER_URL", Value: amURL})
+		}
 		if up := strings.TrimSpace(r.cfg.EgressProxyURL); up != "" {
 			proxyEnv = append(proxyEnv, corev1.EnvVar{Name: "SRE_EGRESS_PROXY_URL", Value: up})
 		}
@@ -379,18 +515,50 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 				},
 			})
 		}
-		if phase == PhaseApply {
+		if phase == PhaseApply || phase == PhasePR {
 			if gitopsSecret := strings.TrimSpace(r.cfg.GitOpsSecretName); gitopsSecret != "" {
-				proxyEnv = append(proxyEnv, corev1.EnvVar{
-					Name: "GITOPS_TOKEN",
-					ValueFrom: &corev1.EnvVarSource{
-						SecretKeyRef: &corev1.SecretKeySelector{
-							LocalObjectReference: corev1.LocalObjectReference{Name: gitopsSecret},
-							Key:                  "GITOPS_TOKEN",
-							Optional:             &trueVal,
+				proxyEnv = append(proxyEnv,
+					corev1.EnvVar{
+						Name: "GITOPS_TOKEN",
+						ValueFrom: &corev1.EnvVarSource{
+							SecretKeyRef: &corev1.SecretKeySelector{
+								LocalObjectReference: corev1.LocalObjectReference{Name: gitopsSecret},
+								Key:                  "GITOPS_TOKEN",
+								Optional:             &trueVal,
+							},
 						},
 					},
-				})
+					corev1.EnvVar{
+						Name: "GITHUB_APP_ID",
+						ValueFrom: &corev1.EnvVarSource{
+							SecretKeyRef: &corev1.SecretKeySelector{
+								LocalObjectReference: corev1.LocalObjectReference{Name: gitopsSecret},
+								Key:                  "GITHUB_APP_ID",
+								Optional:             &trueVal,
+							},
+						},
+					},
+					corev1.EnvVar{
+						Name: "GITHUB_APP_INSTALLATION_ID",
+						ValueFrom: &corev1.EnvVarSource{
+							SecretKeyRef: &corev1.SecretKeySelector{
+								LocalObjectReference: corev1.LocalObjectReference{Name: gitopsSecret},
+								Key:                  "GITHUB_APP_INSTALLATION_ID",
+								Optional:             &trueVal,
+							},
+						},
+					},
+					corev1.EnvVar{
+						Name: "GITHUB_APP_PRIVATE_KEY",
+						ValueFrom: &corev1.EnvVarSource{
+							SecretKeyRef: &corev1.SecretKeySelector{
+								LocalObjectReference: corev1.LocalObjectReference{Name: gitopsSecret},
+								Key:                  "GITHUB_APP_PRIVATE_KEY",
+								Optional:             &trueVal,
+							},
+						},
+					},
+				)
 			} else if tok := strings.TrimSpace(r.cfg.GitOpsToken); tok != "" {
 				proxyEnv = append(proxyEnv, corev1.EnvVar{Name: "GITOPS_TOKEN", Value: tok})
 			}
@@ -438,6 +606,7 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 
 		kubeProxyURL := fmt.Sprintf("https://127.0.0.1:%d", GuardrailKubePort)
 		gitopsProxyURL := fmt.Sprintf("http://127.0.0.1:%d", GuardrailGitOpsPort)
+		obsProxyURL := fmt.Sprintf("http://127.0.0.1:%d", GuardrailObsPort)
 		egressProxyURL := fmt.Sprintf("http://127.0.0.1:%d", GuardrailEgressProxyPort)
 
 		agentEnv = append(agentEnv,
@@ -447,6 +616,7 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 			// Dummy loopback key: LLM proxy swaps it with real OPENAI_API_KEY.
 			corev1.EnvVar{Name: "OPENAI_API_KEY", Value: proxyToken},
 			corev1.EnvVar{Name: "SRE_GITOPS_PROXY_URL", Value: gitopsProxyURL},
+			corev1.EnvVar{Name: "SRE_OBS_PROXY_URL", Value: obsProxyURL},
 			corev1.EnvVar{Name: "HTTP_PROXY", Value: egressProxyURL},
 			corev1.EnvVar{Name: "HTTPS_PROXY", Value: egressProxyURL},
 			corev1.EnvVar{Name: "http_proxy", Value: egressProxyURL},
@@ -454,7 +624,7 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 			corev1.EnvVar{Name: "NO_PROXY", Value: "127.0.0.1,localhost"},
 			corev1.EnvVar{Name: "no_proxy", Value: "127.0.0.1,localhost"},
 			corev1.EnvVar{Name: "SRE_EGRESS_GUARD", Value: "1"},
-			corev1.EnvVar{Name: "SRE_EGRESS_ALLOW_LOCALHOST_PORTS", Value: fmt.Sprintf("%d,%d,%d,%d", GuardrailKubePort, GuardrailLLMPort, GuardrailGitOpsPort, GuardrailEgressProxyPort)},
+			corev1.EnvVar{Name: "SRE_EGRESS_ALLOW_LOCALHOST_PORTS", Value: fmt.Sprintf("%d,%d,%d,%d,%d", GuardrailKubePort, GuardrailLLMPort, GuardrailGitOpsPort, GuardrailObsPort, GuardrailEgressProxyPort)},
 			corev1.EnvVar{Name: "LD_PRELOAD", Value: "/usr/local/lib/libsre_egress_guard.so"},
 		)
 		if agentLLMBase != "" {
@@ -465,14 +635,38 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 		}
 
 		if gitopsRepo != "" {
+			var fetchScript strings.Builder
+			fetchScript.WriteString(fmt.Sprintf(
+				`mkdir -p /workspace/gitops && (git clone --depth=1 --branch "${SRE_GITOPS_BASE_BRANCH}" "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/" /workspace/gitops 2>/dev/null || git clone --depth=1 "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/" /workspace/gitops 2>/dev/null || echo "warning: gitops clone skipped (public access or GITOPS_RO_TOKEN required)" >&2)`,
+				GuardrailGitOpsPort, GuardrailGitOpsPort,
+			))
+			fetchMounts := []corev1.VolumeMount{
+				{Name: "tmp", MountPath: "/tmp"},
+				{Name: "workspace", MountPath: "/workspace"},
+				{Name: "gitops", MountPath: "/workspace/gitops"},
+			}
+			if hasMultiRepos {
+				fetchMounts = append(fetchMounts, corev1.VolumeMount{Name: "gitops-repos", MountPath: "/workspace/repos"})
+				for _, rc := range repos {
+					if rc.Default || rc.Key == "default" {
+						fetchScript.WriteString(fmt.Sprintf(`; ln -sfn /workspace/gitops /workspace/repos/%s`, rc.Key))
+						continue
+					}
+					branch := rc.BaseBranch
+					if branch == "" {
+						branch = r.cfg.GitOpsBaseBranch
+					}
+					fetchScript.WriteString(fmt.Sprintf(
+						`; mkdir -p /workspace/repos/%s && (git clone --depth=1 --branch %s "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/%s/" /workspace/repos/%s 2>/dev/null || git clone --depth=1 "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/%s/" /workspace/repos/%s 2>/dev/null || echo "warning: repo %s clone skipped" >&2)`,
+						rc.Key, shellQuote(branch), GuardrailGitOpsPort, rc.Key, rc.Key, GuardrailGitOpsPort, rc.Key, rc.Key, rc.Key,
+					))
+				}
+			}
 			initContainers = append(initContainers, corev1.Container{
 				Name:            "gitops-fetch",
 				Image:           r.cfg.Image,
 				ImagePullPolicy: corev1.PullIfNotPresent,
-				Command: []string{"/bin/sh", "-ec", fmt.Sprintf(
-					`mkdir -p /workspace/gitops && (git clone --depth=1 --branch "${SRE_GITOPS_BASE_BRANCH}" "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/" /workspace/gitops 2>/dev/null || git clone --depth=1 "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/" /workspace/gitops 2>/dev/null || echo "warning: gitops clone skipped (public access or GITOPS_RO_TOKEN required)" >&2)`,
-					GuardrailGitOpsPort, GuardrailGitOpsPort,
-				)},
+				Command:         []string{"/bin/sh", "-ec", fetchScript.String()},
 				Env: []corev1.EnvVar{
 					{Name: "HOME", Value: "/workspace"},
 					{Name: "TMPDIR", Value: "/tmp"},
@@ -490,11 +684,7 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 					},
 				},
 				SecurityContext: hardenedContainerSecCtx.DeepCopy(),
-				VolumeMounts: []corev1.VolumeMount{
-					{Name: "tmp", MountPath: "/tmp"},
-					{Name: "workspace", MountPath: "/workspace"},
-					{Name: "gitops", MountPath: "/workspace/gitops"},
-				},
+				VolumeMounts:    fetchMounts,
 			})
 		}
 	} else {

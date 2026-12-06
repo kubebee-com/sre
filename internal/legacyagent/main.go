@@ -384,33 +384,54 @@ func LegacyMain() {
 	}
 	readiness := &startupReadiness{}
 
+	var reposCount int
+	if agentSolver != nil {
+		reposCount = len(agentSolver.Config().EffectiveRepos())
+	} else if parsedRepos, parseErr := agentharness.ParseGitRepoConfigs(cfg.AgentSolverReposJSON); parseErr == nil {
+		reposCount = len(parsedRepos)
+	}
+	if reposCount == 0 && strings.TrimSpace(cfg.AgentSolverGitOpsRepo) != "" {
+		reposCount = 1
+	}
+
 	// 4. Initialize Web Server & Dashboard
 	log.Printf("Startup: Initializing API server on port %d...", cfg.Port)
 	apiServer := server.NewServer(cfg.Port, clusterScanner, triageProvider, remediationEngine, webhookNotifier, server.ServerOptions{
-		APIToken:              cfg.APIToken,
-		RequireAPIToken:       cfg.RequireAPIToken,
-		OIDCIssuer:            cfg.OIDCIssuer,
-		OIDCClientID:          cfg.OIDCClientID,
-		OIDCClientSecret:      cfg.OIDCClientSecret,
-		OIDCScopes:            cfg.OIDCScopes,
-		OIDCAllowedGroups:     cfg.OIDCAllowedGroups,
-		OIDCProxyClientIDs:    cfg.OIDCProxyClientIDs,
-		OIDCAutoLogin:         cfg.OIDCAutoLogin,
-		PublicURL:             cfg.PublicURL,
-		AllowedOrigins:        cfg.AllowedOrigins,
-		TrustedClientIPHeader: cfg.TrustedClientIPHeader,
-		TrustedProxyCIDRs:     cfg.TrustedProxyCIDRs,
-		MaxBodyBytes:          cfg.MaxBodyBytes,
-		RequestsPerMinute:     cfg.RequestsPerMinute,
-		RequestBurst:          cfg.RequestBurst,
-		RedactionSecrets:      redactionSecrets,
-		Readiness:             readiness.Ready,
-		Metrics:               metricsRegistry,
-		Alertmanager:          alertmanagerNotifier,
-		Bark:                  barkNotifier,
-		Playbooks:             playbookService,
-		AgentSolver:           agentSolver,
-		ReSolveProposal:       reSolveFn,
+		APIToken:                  cfg.APIToken,
+		RequireAPIToken:           cfg.RequireAPIToken,
+		OIDCIssuer:                cfg.OIDCIssuer,
+		OIDCClientID:              cfg.OIDCClientID,
+		OIDCClientSecret:          cfg.OIDCClientSecret,
+		OIDCScopes:                cfg.OIDCScopes,
+		OIDCAllowedGroups:         cfg.OIDCAllowedGroups,
+		OIDCProxyClientIDs:        cfg.OIDCProxyClientIDs,
+		OIDCAutoLogin:             cfg.OIDCAutoLogin,
+		PublicURL:                 cfg.PublicURL,
+		AllowedOrigins:            cfg.AllowedOrigins,
+		TrustedClientIPHeader:     cfg.TrustedClientIPHeader,
+		TrustedProxyCIDRs:         cfg.TrustedProxyCIDRs,
+		MaxBodyBytes:              cfg.MaxBodyBytes,
+		RequestsPerMinute:         cfg.RequestsPerMinute,
+		RequestBurst:              cfg.RequestBurst,
+		RedactionSecrets:          redactionSecrets,
+		Readiness:                 readiness.Ready,
+		Metrics:                   metricsRegistry,
+		Alertmanager:              alertmanagerNotifier,
+		Bark:                      barkNotifier,
+		AlertmanagerWebhookSecret: cfg.AlertmanagerWebhookSecret,
+		OnAlertmanagerIssues: func(firing []*scanner.Issue, resolvedIDs []string) {
+			for _, issue := range firing {
+				if autoInvestigator != nil && autoInvestigator.ShouldManageIssue(issue) {
+					autoInvestigator.ConsiderIssueImmediate(providerIssue(cfg, issue))
+				}
+			}
+			if len(resolvedIDs) > 0 {
+				closeResolvedAlertProposals(ctx, cfg, remediationEngine, agentSolver, resolvedIDs)
+			}
+		},
+		Playbooks:       playbookService,
+		AgentSolver:     agentSolver,
+		ReSolveProposal: reSolveFn,
 		Runtime: server.RuntimeSettings{
 			OpenAIProvider:            cfg.OpenAIProvider,
 			OpenAIMode:                cfg.OpenAIMode,
@@ -429,6 +450,9 @@ func LegacyMain() {
 			AgentSolverDefaultHarness: cfg.AgentSolverHarness,
 			AgentSolverRuntimeClass:   cfg.AgentSolverRuntimeClass,
 			AgentSolverMode:           cfg.AgentSolverMode,
+			AgentSolverAutoPREnabled:  cfg.AgentSolverAutoPREnabled,
+			AgentSolverAutoPRDraft:    cfg.AgentSolverAutoPRDraft,
+			AgentSolverReposCount:     reposCount,
 		},
 	})
 
@@ -585,35 +609,50 @@ func buildAgentSolver(cfg *config.Config, k8sClient kubernetes.Interface, secret
 		return nil
 	}
 	solverCfg := agentharness.Config{
-		Enabled:             true,
-		DefaultHarness:      agentharness.HarnessKind(cfg.AgentSolverHarness),
-		SandboxMode:         agentharness.SandboxMode(cfg.AgentSolverMode),
-		Namespace:           cfg.AgentSolverNamespace,
-		Image:               cfg.AgentSolverImage,
-		RuntimeClassName:    cfg.AgentSolverRuntimeClass,
-		RuntimeFallback:     cfg.AgentSolverRuntimeFallback,
-		ProxyEnabled:        cfg.AgentSolverProxyEnabled,
-		DisableProxy:        !cfg.AgentSolverProxyEnabled,
-		ProxyImage:          cfg.AgentSolverProxyImage,
-		EgressProxyURL:      cfg.AgentSolverEgressProxyURL,
-		AllowedEgressHosts:  append([]string(nil), cfg.AgentSolverAllowedEgressHosts...),
-		PlanServiceAccount:  cfg.AgentSolverPlanSA,
-		ApplyServiceAccount: cfg.AgentSolverApplySA,
-		OpenAISecretName:    cfg.AgentSolverOpenAISecret,
-		GitOpsRepoURL:       cfg.AgentSolverGitOpsRepo,
-		GitOpsSecretName:    cfg.AgentSolverGitOpsSecret,
-		GitOpsBaseBranch:    cfg.AgentSolverGitOpsBaseBranch,
-		GitOpsBranchPrefix:  cfg.AgentSolverGitOpsBranchPrefix,
-		GitOpsToken:         cfg.AgentSolverGitOpsToken,
-		Timeout:             cfg.AgentSolverTimeout,
-		VerifyTimeout:       cfg.AgentSolverVerifyTimeout,
-		CodexBinary:         cfg.AgentSolverCodexBin,
-		AgyBinary:           cfg.AgentSolverAgyBin,
-		Model:               cfg.OpenAIModel,
-		ReasoningEffort:     cfg.OpenAIReasoningEffort,
-		WireAPI:             effectiveWireAPI(cfg),
-		APIEndpoint:         cfg.OpenAIAPIEndpoint,
-		SecretValues:        secretValues,
+		Enabled:                   true,
+		DefaultHarness:            agentharness.HarnessKind(cfg.AgentSolverHarness),
+		SandboxMode:               agentharness.SandboxMode(cfg.AgentSolverMode),
+		Namespace:                 cfg.AgentSolverNamespace,
+		Image:                     cfg.AgentSolverImage,
+		RuntimeClassName:          cfg.AgentSolverRuntimeClass,
+		RuntimeFallback:           cfg.AgentSolverRuntimeFallback,
+		ProxyEnabled:              cfg.AgentSolverProxyEnabled,
+		DisableProxy:              !cfg.AgentSolverProxyEnabled,
+		ProxyImage:                cfg.AgentSolverProxyImage,
+		EgressProxyURL:            cfg.AgentSolverEgressProxyURL,
+		AllowedEgressHosts:        append([]string(nil), cfg.AgentSolverAllowedEgressHosts...),
+		PlanServiceAccount:        cfg.AgentSolverPlanSA,
+		ApplyServiceAccount:       cfg.AgentSolverApplySA,
+		OpenAISecretName:          cfg.AgentSolverOpenAISecret,
+		GitOpsRepoURL:             cfg.AgentSolverGitOpsRepo,
+		GitOpsSecretName:          cfg.AgentSolverGitOpsSecret,
+		GitOpsBaseBranch:          cfg.AgentSolverGitOpsBaseBranch,
+		GitOpsBranchPrefix:        cfg.AgentSolverGitOpsBranchPrefix,
+		GitOpsToken:               cfg.AgentSolverGitOpsToken,
+		ReposJSON:                 cfg.AgentSolverReposJSON,
+		DenyPaths:                 append([]string(nil), cfg.AgentSolverDenyPaths...),
+		AutoPREnabled:             cfg.AgentSolverAutoPREnabled,
+		AutoPRDraft:               cfg.AgentSolverAutoPRDraft,
+		AutoPRMinConfidence:       cfg.AgentSolverAutoPRMinConfidence,
+		AutoPRMaxOpen:             cfg.AgentSolverAutoPRMaxOpen,
+		AutoPRCategories:          append([]string(nil), cfg.AgentSolverAutoPRCategories...),
+		AutoPRCloseResolved:       cfg.AgentSolverAutoPRCloseResolved,
+		AutoPRAutoMerge:           cfg.AgentSolverAutoPRAutoMerge,
+		AutoPRAutoMergeCategories: append([]string(nil), cfg.AgentSolverAutoPRAutoMergeCats...),
+		PrometheusURL:             cfg.AgentSolverPrometheusURL,
+		AlertmanagerURL:           cfg.AgentSolverAlertmanagerURL,
+		GitHubAppID:               cfg.GitHubAppID,
+		GitHubAppInstallationID:   cfg.GitHubAppInstallationID,
+		GitHubAppPrivateKey:       cfg.GitHubAppPrivateKey,
+		Timeout:                   cfg.AgentSolverTimeout,
+		VerifyTimeout:             cfg.AgentSolverVerifyTimeout,
+		CodexBinary:               cfg.AgentSolverCodexBin,
+		AgyBinary:                 cfg.AgentSolverAgyBin,
+		Model:                     cfg.OpenAIModel,
+		ReasoningEffort:           cfg.OpenAIReasoningEffort,
+		WireAPI:                   effectiveWireAPI(cfg),
+		APIEndpoint:               cfg.OpenAIAPIEndpoint,
+		SecretValues:              secretValues,
 	}.Normalized()
 	if err := solverCfg.Validate(); err != nil {
 		log.Printf("Warning: Agent solver disabled due to invalid config: %s", sanitizeLog(cfg, err.Error()))
@@ -1282,10 +1321,28 @@ func runSingleScanWithAutoInvestigator(
 		return fmt.Errorf("scanner returned an empty report")
 	}
 	issues := report.Issues
+	if webhookIssues := srv.ActiveWebhookIssues(); len(webhookIssues) > 0 {
+		seen := make(map[string]bool, len(issues)+len(webhookIssues))
+		for _, iss := range issues {
+			if iss != nil {
+				seen[iss.ID] = true
+			}
+		}
+		for _, wIss := range webhookIssues {
+			if wIss != nil && !seen[wIss.ID] {
+				seen[wIss.ID] = true
+				issues = append(issues, wIss)
+			}
+		}
+	}
 	foldedIssues := scanner.FoldIssues(issues)
 
 	srv.UpdateScanResults(issues)
 	log.Printf("Scan complete: %d anomalies detected in cluster (%d folded).", len(issues), len(foldedIssues))
+
+	if isFullBaseScanPlan(cfg, plan) {
+		reconcileResolvedProposalsAndPRs(scanCtx, cfg, eng, autoInv, issues)
+	}
 
 	// Diagnose the serious findings before their alerts go out, so that the
 	// alerts carry an analysis. See alert_triage.go.
@@ -1555,6 +1612,8 @@ func providerSecretValues(cfg *config.Config) []string {
 		cfg.CacheEncryptionKey,
 		cfg.DatabaseURL,
 		cfg.AgentSolverGitOpsToken,
+		cfg.GitHubAppPrivateKey,
+		cfg.AlertmanagerWebhookSecret,
 		cfg.BarkEncryptionKey,
 		cfg.BarkEncryptionIV,
 		os.Getenv("SRE_FALCO_WEBHOOK_SECRET"),

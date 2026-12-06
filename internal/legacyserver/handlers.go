@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubebee-com/sre/pkg/agentharness"
+	"github.com/kubebee-com/sre/pkg/alertmanager"
 	"github.com/kubebee-com/sre/pkg/buildinfo"
 	"github.com/kubebee-com/sre/pkg/falco"
 	"github.com/kubebee-com/sre/pkg/notifier"
@@ -255,6 +256,9 @@ func (s *Server) statusSettings() StatusSettings {
 		AgentSolverDefaultHarness: s.runtime.AgentSolverDefaultHarness,
 		AgentSolverRuntimeClass:   s.runtime.AgentSolverRuntimeClass,
 		AgentSolverMode:           s.runtime.AgentSolverMode,
+		AgentSolverAutoPREnabled:  s.runtime.AgentSolverAutoPREnabled,
+		AgentSolverAutoPRDraft:    s.runtime.AgentSolverAutoPRDraft,
+		AgentSolverReposCount:     s.runtime.AgentSolverReposCount,
 	}
 	if s.agentSolver != nil {
 		cfg := s.agentSolver.Config().Normalized()
@@ -262,6 +266,9 @@ func (s *Server) statusSettings() StatusSettings {
 		settings.AgentSolverDefaultHarness = string(cfg.DefaultHarness)
 		settings.AgentSolverRuntimeClass = cfg.RuntimeClassName
 		settings.AgentSolverMode = string(cfg.SandboxMode)
+		settings.AgentSolverAutoPREnabled = cfg.AutoPREnabled
+		settings.AgentSolverAutoPRDraft = cfg.AutoPRDraft
+		settings.AgentSolverReposCount = len(cfg.EffectiveRepos())
 		harnesses := make([]string, 0, len(cfg.AllowedHarnesses))
 		for _, h := range cfg.AllowedHarnesses {
 			harnesses = append(harnesses, string(h))
@@ -1816,5 +1823,44 @@ func (s *Server) handleFalcoWebhook(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":           "accepted",
 		"events_processed": len(events),
+	})
+}
+
+func (s *Server) handleAlertmanagerWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	secret := strings.TrimSpace(s.alertmanagerWebhookSecret)
+	if secret == "" {
+		secret = strings.TrimSpace(os.Getenv("SRE_ALERTMANAGER_WEBHOOK_SECRET"))
+	}
+	parsed, err := alertmanager.ParseWebhookPayload(w, r, secret)
+	if err != nil {
+		switch {
+		case errors.Is(err, alertmanager.ErrUnauthorized):
+			s.writeError(w, http.StatusUnauthorized, "invalid or missing alertmanager webhook secret")
+		case errors.Is(err, alertmanager.ErrPayloadTooLarge):
+			s.writeError(w, http.StatusRequestEntityTooLarge, "payload exceeds maximum limit")
+		case errors.Is(err, alertmanager.ErrInvalidJSON):
+			s.writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		default:
+			s.writeError(w, http.StatusBadRequest, "unable to process alertmanager webhook")
+		}
+		return
+	}
+
+	if len(parsed.FiringIssues) > 0 || len(parsed.ResolvedIssueIDs) > 0 {
+		s.UpsertWebhookIssues(parsed.FiringIssues, parsed.ResolvedIssueIDs)
+		if s.onAlertmanagerIssues != nil {
+			s.onAlertmanagerIssues(parsed.FiringIssues, parsed.ResolvedIssueIDs)
+		}
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":             "accepted",
+		"firing_accepted":    len(parsed.FiringIssues),
+		"resolved_processed": len(parsed.ResolvedIssueIDs),
+		"ignored_count":      parsed.IgnoredCount,
 	})
 }

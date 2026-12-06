@@ -98,6 +98,7 @@ const (
 	CategoryPodVulnerability          IssueCategory = "PodVulnerability"
 	CategoryClusterSecurityRisk       IssueCategory = "ClusterSecurityRisk"
 	CategoryFalcoSecurityAlert        IssueCategory = "FalcoSecurityAlert"
+	CategoryPrometheusAlert           IssueCategory = "PrometheusAlert"
 	CategoryAppUpdateAvailable        IssueCategory = "AppUpdateAvailable"
 
 	// Generic events
@@ -138,7 +139,7 @@ func AllIssueCategories() []IssueCategory {
 		CategoryConfigMapUnused, CategoryConfigMapTooLarge, CategoryConfigMapReferenceMissing,
 		CategoryWebhookServiceMissing, CategoryWebhookNoActivePods, CategoryWebhookTargetMissing,
 		CategorySecurityPrivilege, CategorySecurityClusterBinding, CategoryEKSClusterHealth,
-		CategoryPodVulnerability, CategoryClusterSecurityRisk, CategoryFalcoSecurityAlert, CategoryAppUpdateAvailable,
+		CategoryPodVulnerability, CategoryClusterSecurityRisk, CategoryFalcoSecurityAlert, CategoryPrometheusAlert, CategoryAppUpdateAvailable,
 		CategoryWarningEvent, CategoryGatewayClassNotAccepted, CategoryGatewayNotAccepted,
 		CategoryGatewayNotProgrammed, CategoryGatewayListenerInvalid, CategoryGatewaySpecInvalid,
 		CategoryHTTPRouteNoParent, CategoryHTTPRouteParentNotAccepted, CategoryHTTPRouteRefsNotResolved,
@@ -191,7 +192,7 @@ func ResolveFindingGroup(category IssueCategory) FindingGroup {
 		CategoryGatewaySpecInvalid, CategoryHTTPRouteNoParent, CategoryHTTPRouteParentNotAccepted,
 		CategoryHTTPRouteRefsNotResolved, CategoryHTTPRouteBackendMissing, CategoryHTTPRouteBackendInvalid,
 		CategoryReferenceGrantInvalid, CategoryReferenceGrantMissing, CategoryOLMResourceUnhealthy,
-		CategoryIntegrationResourceUnhealthy, CategoryDynamicMalformed:
+		CategoryIntegrationResourceUnhealthy, CategoryDynamicMalformed, CategoryPrometheusAlert:
 		return GroupErrors
 
 	default:

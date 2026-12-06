@@ -37,6 +37,7 @@ type Diagnosis struct {
 	SandboxRuntime   string           `json:"sandbox_runtime,omitempty"`
 	ProposedCommands []string         `json:"proposed_commands,omitempty"`
 	GitOpsPatch      string           `json:"gitops_patch,omitempty"`
+	TargetRepo       string           `json:"target_repo,omitempty"`
 	VerificationPlan string           `json:"verification_plan,omitempty"`
 	RollbackPlan     string           `json:"rollback_plan,omitempty"`
 	AgentJobName     string           `json:"agent_job_name,omitempty"`

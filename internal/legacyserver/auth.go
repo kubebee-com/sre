@@ -266,7 +266,9 @@ func isPublicEndpoint(path string) bool {
 		path == "/api/auth/me" ||
 		path == "/api/auth/logout" ||
 		path == "/api/webhooks/falco" ||
-		path == "/api/v1/webhooks/falco"
+		path == "/api/v1/webhooks/falco" ||
+		path == "/api/webhooks/alertmanager" ||
+		path == "/api/v1/webhooks/alertmanager"
 }
 
 func isProposalDeepLinkPath(path string) (string, bool) {

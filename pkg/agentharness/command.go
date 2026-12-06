@@ -8,7 +8,7 @@ import (
 	"github.com/kubebee-com/sre/pkg/scanner"
 )
 
-const solutionJSONSchema = `{"type":"object","required":["summary","root_cause","remediation_plan","action_type","proposed_commands","verification_plan","rollback_plan","confidence_score"],"properties":{"summary":{"type":"string"},"root_cause":{"type":"string"},"remediation_plan":{"type":"string"},"action_type":{"type":"string","enum":["AgentRemediation","GitOpsPR","RestartPod","RolloutRestart","ScaleWorkload","Manual"]},"proposed_commands":{"type":"array","items":{"type":"string"}},"gitops_patch":{"type":"string"},"verification_plan":{"type":"string"},"rollback_plan":{"type":"string"},"confidence_score":{"type":"number","minimum":0,"maximum":1}}}`
+const solutionJSONSchema = `{"type":"object","required":["summary","root_cause","remediation_plan","action_type","proposed_commands","verification_plan","rollback_plan","confidence_score"],"properties":{"summary":{"type":"string"},"root_cause":{"type":"string"},"remediation_plan":{"type":"string"},"action_type":{"type":"string","enum":["AgentRemediation","GitOpsPR","RestartPod","RolloutRestart","ScaleWorkload","Manual"]},"proposed_commands":{"type":"array","items":{"type":"string"}},"gitops_patch":{"type":"string"},"target_repo":{"type":"string"},"verification_plan":{"type":"string"},"rollback_plan":{"type":"string"},"confidence_score":{"type":"number","minimum":0,"maximum":1}}}`
 
 // CommandSpec is a concrete, injection-safe invocation of a harness CLI.
 type CommandSpec struct {
@@ -27,7 +27,7 @@ func BuildCommandSpec(cfg Config, harness HarnessKind, phase Phase, prompt strin
 		return CommandSpec{}, err
 	}
 	switch phase {
-	case PhasePlan, PhaseApply:
+	case PhasePlan, PhasePR, PhaseApply:
 	default:
 		return CommandSpec{}, fmt.Errorf("unsupported agent phase %q", phase)
 	}
@@ -35,7 +35,7 @@ func BuildCommandSpec(cfg Config, harness HarnessKind, phase Phase, prompt strin
 	switch kind {
 	case HarnessCodex:
 		sandboxFlag := "read-only"
-		if phase == PhaseApply {
+		if phase == PhaseApply || phase == PhasePR {
 			sandboxFlag = "workspace-write"
 		}
 		if norm.SandboxMode == SandboxModeK8sJob {
@@ -64,7 +64,7 @@ func BuildCommandSpec(cfg Config, harness HarnessKind, phase Phase, prompt strin
 
 	case HarnessAgy:
 		mode := "plan"
-		if phase == PhaseApply {
+		if phase == PhaseApply || phase == PhasePR {
 			mode = "accept-edits"
 		}
 		args := []string{"--print", "--mode", mode, "--sandbox", "--output-format", "json"}
@@ -140,10 +140,11 @@ func BuildPlanPromptWithRequest(req SolutionRequest, gitopsRepo string, secretVa
 	var b strings.Builder
 	b.WriteString("You are Kubebee SRE's autonomous investigation agent running in READ-ONLY planning mode.\n")
 	b.WriteString("DO NOT mutate the Kubernetes cluster, delete resources, read Secrets/exec/portforward, or push Git commits.\n")
-	b.WriteString("Inspect the cluster using read-only kubectl commands (get, describe, logs, events) and any mounted SRE skills/MCPs (/usr/local/share/sre-skills/) to find the verified root cause and produce a concrete, minimal, safe remediation solution for human approval.\n\n")
+	b.WriteString("Inspect the cluster using read-only kubectl commands (get, describe, logs, events), read-only observability MCP tools (prom_query, prom_alerts, alertmanager_alerts when available), and mounted SRE skills (/usr/local/share/sre-skills/) to find the verified root cause and produce a concrete, minimal, safe remediation solution.\n\n")
 	if strings.TrimSpace(gitopsRepo) != "" {
-		b.WriteString("GitOps repository (read-only checkout at /workspace/gitops when mounted): " + redactor.SanitizeText(gitopsRepo) + "\n")
-		b.WriteString("Inspect manifests under /workspace/gitops (or read-only remote) when proposing GitOps changes.\n\n")
+		b.WriteString("Primary GitOps repository (read-only checkout at /workspace/gitops when mounted): " + redactor.SanitizeText(gitopsRepo) + "\n")
+		b.WriteString("Additional configured repositories (when present) are mounted under /workspace/repos/<repo-key>.\n")
+		b.WriteString("Inspect manifests/code under /workspace/gitops (or /workspace/repos/<repo-key>) when proposing GitOps or application code changes, and set target_repo to the matching repo key when proposing action_type=\"GitOpsPR\".\n\n")
 	}
 	if req.Issue != nil {
 		issue := req.Issue
@@ -239,6 +240,98 @@ func BuildApplyPrompt(req ApplyRequest, gitopsRepo string, secretValues ...strin
 		b.WriteString(fmt.Sprintf("\nRollback Plan (if verification fails):\n%s\n", redactor.SanitizeText(req.RollbackPlan)))
 	}
 	b.WriteString("\nVerify target workload health after remediation (e.g. kubectl get/rollout status/events) and output a concise summary of actions taken, PR URL (if any), and live verification results.\n")
+	return b.String()
+}
+
+// BuildPRPrompt builds the autonomous PhasePR prompt: Kubernetes access is
+// strictly READ-ONLY, while Git access is scoped to pushing a single
+// deterministic sre-fix/* branch and opening/updating a GitHub PR for human review.
+func BuildPRPrompt(req PRRequest, repo GitRepoConfig, denyPaths []string, secretValues ...string) string {
+	redactor := sanitizer.RedactorForSecrets(secretValues...)
+	var b strings.Builder
+	b.WriteString("You are Kubebee SRE's autonomous pull-request agent running in PhasePR mode (READ-ONLY Kubernetes + branch-scoped GitOps PR).\n")
+	b.WriteString("SECURITY & GUARDRAIL RULES:\n")
+	b.WriteString("- Kubernetes API access is strictly READ-ONLY. Never attempt live cluster mutations.\n")
+	b.WriteString("- Never push directly to main/master or any branch outside the configured sre-fix/* prefix.\n")
+	b.WriteString("- Never modify secrets, vault files, SSH/kube keys, or GitHub Actions workflows.\n")
+	if len(denyPaths) > 0 {
+		b.WriteString("- Forbidden path patterns: " + strings.Join(denyPaths, ", ") + "\n")
+	}
+	b.WriteString("- Keep changes minimal, idiomatic, and directly scoped to fixing the verified root cause.\n\n")
+
+	workDir := "/workspace/gitops"
+	if repo.Key != "" && repo.Key != "default" {
+		workDir = "/workspace/repos/" + repo.Key
+	}
+	b.WriteString("=== TARGET REPOSITORY & BRANCH ===\n")
+	b.WriteString(fmt.Sprintf("Repo Key: %s\n", redactor.SanitizeText(repo.Key)))
+	b.WriteString(fmt.Sprintf("Repo URL: %s\n", redactor.SanitizeText(repo.URL)))
+	b.WriteString(fmt.Sprintf("Working Copy: %s (also symlinked at /workspace/gitops when default)\n", workDir))
+	b.WriteString(fmt.Sprintf("Base Branch: %s\n", redactor.SanitizeText(repo.BaseBranch)))
+	b.WriteString(fmt.Sprintf("Target Branch (MUST use this exact branch name): %s\n", redactor.SanitizeText(req.Branch)))
+	b.WriteString(fmt.Sprintf("Open as Draft PR: %v\n", req.Draft))
+	if req.AutoMerge {
+		b.WriteString("Auto-merge eligible: true (pass --auto-merge to sre-gitops-pr if changes are low-risk and tests pass)\n")
+	}
+	if strings.TrimSpace(repo.TestCommand) != "" {
+		b.WriteString(fmt.Sprintf("Required pre-PR validation command: %s\n", redactor.SanitizeText(repo.TestCommand)))
+	}
+	b.WriteString("==================================\n\n")
+
+	if req.Issue != nil {
+		b.WriteString("=== ISSUE CONTEXT ===\n")
+		b.WriteString(fmt.Sprintf("Proposal ID: %s\n", redactor.SanitizeText(req.ProposalID)))
+		b.WriteString(fmt.Sprintf("Issue ID: %s\n", redactor.SanitizeText(req.Issue.ID)))
+		b.WriteString(fmt.Sprintf("Target: %s %s/%s\n", redactor.SanitizeText(req.Issue.Kind), redactor.SanitizeText(req.Issue.Namespace), redactor.SanitizeText(req.Issue.Name)))
+		b.WriteString(fmt.Sprintf("Category: %s | Severity: %s\n", redactor.SanitizeText(string(req.Issue.Category)), redactor.SanitizeText(string(req.Issue.Severity))))
+		b.WriteString(fmt.Sprintf("Summary: %s\n", redactor.SanitizeText(req.Issue.Summary)))
+		if strings.TrimSpace(req.Issue.Details) != "" {
+			b.WriteString(fmt.Sprintf("Details:\n%s\n", redactor.SanitizeText(req.Issue.Details)))
+		}
+		b.WriteString("=====================\n\n")
+	}
+
+	b.WriteString("=== VERIFIED PHASE-1 PLAN ===\n")
+	if strings.TrimSpace(req.Summary) != "" {
+		b.WriteString("Summary: " + redactor.SanitizeText(req.Summary) + "\n")
+	}
+	if strings.TrimSpace(req.RootCause) != "" {
+		b.WriteString("Root Cause: " + redactor.SanitizeText(req.RootCause) + "\n")
+	}
+	if strings.TrimSpace(req.RemediationPlan) != "" {
+		b.WriteString("Remediation Plan:\n" + redactor.SanitizeText(req.RemediationPlan) + "\n")
+	}
+	if strings.TrimSpace(req.GitOpsPatch) != "" {
+		b.WriteString("\nProposed Patch / Diff:\n" + redactor.SanitizeText(req.GitOpsPatch) + "\n")
+	}
+	if strings.TrimSpace(req.VerificationPlan) != "" {
+		b.WriteString("\nVerification Plan:\n" + redactor.SanitizeText(req.VerificationPlan) + "\n")
+	}
+	if strings.TrimSpace(req.RollbackPlan) != "" {
+		b.WriteString("\nRollback Plan:\n" + redactor.SanitizeText(req.RollbackPlan) + "\n")
+	}
+	b.WriteString("=============================\n\n")
+
+	b.WriteString("WORKFLOW STEPS:\n")
+	b.WriteString(fmt.Sprintf("1. cd %s (fall back to /workspace/gitops if %s does not exist).\n", workDir, workDir))
+	b.WriteString(fmt.Sprintf("2. Fetch/sync base branch %s and create/reset branch %s (`git checkout -B %s`).\n", repo.BaseBranch, req.Branch, req.Branch))
+	b.WriteString("3. Apply the minimal verified fix to the real repository files (re-check live files if the proposed diff needs line-number adjustment).\n")
+	b.WriteString("4. Run repository validation checks (`helm template`, `kubectl kustomize`, or configured test command) and `git diff` to verify zero secrets or forbidden files are touched.\n")
+	b.WriteString(fmt.Sprintf("5. Commit with a clear conventional message and push: `git push -u origin %s --force-with-lease`.\n", req.Branch))
+	draftFlag := ""
+	if req.Draft {
+		draftFlag = " --draft"
+	}
+	repoFlag := ""
+	if repo.Key != "" {
+		repoFlag = " --repo " + repo.Key
+	}
+	autoMergeFlag := ""
+	if req.AutoMerge {
+		autoMergeFlag = " --auto-merge"
+	}
+	b.WriteString(fmt.Sprintf("6. Open or update the PR using `/usr/local/bin/sre-gitops-pr%s%s%s --title \"<concise title>\" --body \"<root cause, diff summary, verification results, rollback>\" --head %s --base %s`.\n", repoFlag, draftFlag, autoMergeFlag, req.Branch, repo.BaseBranch))
+	b.WriteString("7. Print the exact JSON response returned by `sre-gitops-pr` wrapped between ===SRE_PR_RESULT_BEGIN=== and ===SRE_PR_RESULT_END===.\n")
 	return b.String()
 }
 

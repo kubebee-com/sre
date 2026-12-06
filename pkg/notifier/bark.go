@@ -403,6 +403,9 @@ func (n *BarkNotifier) NotifyProposalCreated(ctx context.Context, p *remediation
 	if err != nil {
 		return err
 	}
+	if prLink := strings.TrimSpace(redactor.SanitizeURL(p.PRURL)); prLink != "" {
+		deepLink = prLink
+	}
 
 	sanitized := sanitizeBarkProposal(redactor, p)
 	prefix := ""
@@ -433,6 +436,77 @@ func (n *BarkNotifier) NotifyProposalCreated(ctx context.Context, p *remediation
 	}, encKey, encIV)
 }
 
+// NotifyPROpened sends a Bark push notification linking directly to an
+// autonomously opened GitHub Pull Request so the operator can review & merge
+// in one tap without requiring double approval.
+func (n *BarkNotifier) NotifyPROpened(ctx context.Context, p *remediation.Proposal) error {
+	if n == nil {
+		return nil
+	}
+	targets, redactor, group, sound, encKey, encIV, client, publicURL, publicErr, configErr := n.snapshot()
+	if configErr != nil {
+		return configErr
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	if p == nil {
+		return fmt.Errorf("proposal is required")
+	}
+	prURL := strings.TrimSpace(redactor.SanitizeURL(p.PRURL))
+	if prURL == "" {
+		return fmt.Errorf("proposal PR URL is required")
+	}
+	sanitized := sanitizeBarkProposal(redactor, p)
+	prTag := "PR"
+	if sanitized.PRDraft {
+		prTag = "Draft PR"
+	}
+	numSuffix := ""
+	if sanitized.PRNumber > 0 {
+		numSuffix = fmt.Sprintf(" #%d", sanitized.PRNumber)
+	}
+	title := truncateRunes(fmt.Sprintf("[%s%s] SRE: %s/%s", prTag, numSuffix, sanitized.Kind, sanitized.Name), maxBarkTitleRunes)
+
+	var lines []string
+	lines = append(lines, fmt.Sprintf("Target: %s/%s/%s", fallbackString(sanitized.Namespace, "cluster"), sanitized.Kind, sanitized.Name))
+	if sanitized.PRRepo != "" || sanitized.PRBranch != "" {
+		lines = append(lines, fmt.Sprintf("Repo: %s | Branch: %s", fallbackString(sanitized.PRRepo, "default"), sanitized.PRBranch))
+	}
+	if sanitized.Diagnosis != nil {
+		if sanitized.Diagnosis.Summary != "" {
+			lines = append(lines, "Summary: "+sanitized.Diagnosis.Summary)
+		}
+		if sanitized.Diagnosis.RootCause != "" {
+			lines = append(lines, "Root cause: "+sanitized.Diagnosis.RootCause)
+		}
+		if sanitized.Diagnosis.VerificationPlan != "" {
+			lines = append(lines, "Verify: "+sanitized.Diagnosis.VerificationPlan)
+		}
+	}
+	lines = append(lines, "PR: "+prURL)
+	if publicErr == nil && strings.TrimSpace(publicURL) != "" {
+		if dashLink, err := barkProposalURL(publicURL, redactor, p.ID); err == nil && dashLink != "" {
+			lines = append(lines, "Dashboard: "+dashLink)
+		}
+	}
+	body := truncateRunes(strings.Join(lines, "\n"), maxBarkBodyRunes)
+
+	level := "active"
+	if sanitized.Diagnosis != nil && (sanitized.Diagnosis.Severity == "CRITICAL" || sanitized.Diagnosis.Severity == "HIGH") {
+		level = "timeSensitive"
+	}
+	return n.dispatchTargets(ctx, targets, redactor, client, barkMessage{
+		Title:     title,
+		Body:      body,
+		Group:     group,
+		Sound:     sound,
+		Level:     level,
+		URL:       prURL,
+		IsArchive: 1,
+	}, encKey, encIV)
+}
+
 // NotifyExecutionResult sends Bark push feedback when a proposal finishes execution or fails.
 func (n *BarkNotifier) NotifyExecutionResult(ctx context.Context, p *remediation.Proposal) error {
 	if n == nil {
@@ -454,6 +528,9 @@ func (n *BarkNotifier) NotifyExecutionResult(ctx context.Context, p *remediation
 	deepLink, err := barkProposalURL(publicURL, redactor, p.ID)
 	if err != nil {
 		return err
+	}
+	if prLink := strings.TrimSpace(redactor.SanitizeURL(p.PRURL)); prLink != "" {
+		deepLink = prLink
 	}
 
 	sanitized := sanitizeBarkProposal(redactor, p)
@@ -1272,6 +1349,11 @@ type sanitizedBarkProposal struct {
 	Status             remediation.ProposalStatus
 	ExecutionResult    string
 	ExecutionError     string
+	PRURL              string
+	PRNumber           int
+	PRBranch           string
+	PRRepo             string
+	PRDraft            bool
 	VerificationStatus string
 	VerificationError  string
 }
@@ -1288,6 +1370,11 @@ func sanitizeBarkProposal(redactor *sanitizer.Redactor, p *remediation.Proposal)
 		Status:             p.Status,
 		ExecutionResult:    redactor.SanitizeStructuredText(p.ExecutionResult),
 		ExecutionError:     redactor.SanitizeStructuredText(p.ExecutionError),
+		PRURL:              redactor.SanitizeURL(p.PRURL),
+		PRNumber:           p.PRNumber,
+		PRBranch:           redactor.SanitizeStructuredText(p.PRBranch),
+		PRRepo:             redactor.SanitizeStructuredText(p.PRRepo),
+		PRDraft:            p.PRDraft,
 		VerificationStatus: redactor.SanitizeStructuredText(string(p.VerificationStatus)),
 		VerificationError:  redactor.SanitizeStructuredText(p.VerificationError),
 	}
