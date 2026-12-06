@@ -144,7 +144,11 @@ func BuildPlanPromptWithRequest(req SolutionRequest, gitopsRepo string, secretVa
 	if strings.TrimSpace(gitopsRepo) != "" {
 		b.WriteString("Primary GitOps repository (read-only checkout at /workspace/gitops when mounted): " + redactor.SanitizeText(gitopsRepo) + "\n")
 		b.WriteString("Additional configured repositories (when present) are mounted under /workspace/repos/<repo-key>.\n")
-		b.WriteString("Inspect manifests/code under /workspace/gitops (or /workspace/repos/<repo-key>) when proposing GitOps or application code changes, and set target_repo to the matching repo key when proposing action_type=\"GitOpsPR\".\n\n")
+		b.WriteString("FLUXCD GITOPS-FIRST PERSISTENCE POLICY:\n")
+		b.WriteString("- This cluster is declaratively reconciled via FluxCD GitOps. Imperative cluster patches (`kubectl patch/edit/scale`) on Flux-managed resources cause drift and are overwritten on the next Flux reconciliation.\n")
+		b.WriteString("- Inspect FluxCD ownership metadata (`kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name`, `meta.helm.sh/release-name`) to locate the exact source manifest, Helm values, or application code under /workspace/gitops or /workspace/repos/<repo-key>.\n")
+		b.WriteString("- ALWAYS prefer action_type=\"GitOpsPR\" with a concrete minimal unified diff in gitops_patch and matching target_repo for ANY durable fix (resource requests/limits, PDBs, probes, Helm values, CronJobs, NetworkPolicies, Ingresses, image versions, or application code).\n")
+		b.WriteString("- Reserve action_type=\"AgentRemediation\" ONLY for strictly ephemeral cluster-only actions that cannot be persisted in Git (e.g., deleting a single wedged pod when the manifest is already correct, or cordoning a failed node).\n\n")
 	}
 	if req.Issue != nil {
 		issue := req.Issue
@@ -199,7 +203,7 @@ func BuildPlanPromptWithRequest(req SolutionRequest, gitopsRepo string, secretVa
 	}
 	b.WriteString("Return ONLY a single valid JSON object matching this schema:\n")
 	b.WriteString(solutionJSONSchema + "\n")
-	b.WriteString("Use action_type=\"AgentRemediation\" when executing the proposed_commands requires agent execution upon human approval, or action_type=\"GitOpsPR\" when submitting a GitOps PR upon human approval is sufficient.\n")
+	b.WriteString("Prefer action_type=\"GitOpsPR\" (with gitops_patch and target_repo) whenever the fix can be persisted declaratively in Git for FluxCD reconciliation; use action_type=\"AgentRemediation\" only when ephemeral live cluster execution is strictly required.\n")
 	return b.String()
 }
 
@@ -228,8 +232,9 @@ func BuildApplyPrompt(req ApplyRequest, gitopsRepo string, secretValues ...strin
 	}
 	if strings.TrimSpace(req.GitOpsPatch) != "" {
 		b.WriteString(fmt.Sprintf("\nApproved GitOps Patch:\n%s\n", redactor.SanitizeText(req.GitOpsPatch)))
-		b.WriteString("\nGitOps PR Workflow Rules:\n")
-		b.WriteString("- Use the GitOps working copy at /workspace/gitops.\n")
+		b.WriteString("\nGitOps PR Workflow Rules (FluxCD-Managed Cluster):\n")
+		b.WriteString("- Persist durable configuration and manifest changes through GitOps rather than leaving imperative kubectl drift that FluxCD will revert.\n")
+		b.WriteString("- Use the matching working copy at /workspace/gitops (or /workspace/repos/<repo-key>).\n")
 		b.WriteString("- Create a dedicated branch prefixed with sre-fix/ (never commit or push directly to main/master).\n")
 		b.WriteString("- Commit the approved change, push the branch via the guardrail GitOps remote, and open a PR using `/usr/local/bin/sre-gitops-pr` or `POST ${SRE_GITOPS_PROXY_URL}/gitops/pr`.\n")
 	}

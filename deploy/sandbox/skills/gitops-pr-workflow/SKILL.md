@@ -5,6 +5,8 @@ description: Safe branch-scoped GitOps & multi-repo remediation Pull Request wor
 
 # GitOps & Multi-Repo PR Remediation Workflow
 
+> **FluxCD GitOps-First Rule**: Because this cluster is reconciled by FluxCD, durable fixes (resource limits, PDBs, Helm values, CronJobs, NetworkPolicies, Ingresses, image versions, and app code) MUST be persisted through a GitOps PR rather than imperative `kubectl patch` mutations that FluxCD will revert.
+
 1. **Phase 1 (`plan` — read-only)**:
    - `/workspace/gitops` (default repo) and `/workspace/repos/<repo-key>` (additional allowlisted repos) are mounted **read-only**.
    - Inspect manifests, Helm charts, or application code and return `action_type: "GitOpsPR"`, a minimal unified diff in `gitops_patch`, and `target_repo` matching the repository key when targeting a non-default repository.

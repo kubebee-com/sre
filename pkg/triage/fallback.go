@@ -150,7 +150,7 @@ func ruleSpecFor(category scanner.IssueCategory) ruleSpec {
 	case scanner.CategoryHPAMetricInvalid:
 		return manual("HPA metric is invalid", "One or more autoscaler metric specifications cannot be evaluated.", "Correct the metric source and target type through the autoscaler configuration.", "hpa")
 	case scanner.CategoryPDBDisruptionsBlocked:
-		return manual("Pod disruption budget blocks disruption", "The budget has no available disruption allowance for the selected pods.", "Allow unhealthy pods to recover before draining or upgrading the node.", "pdb")
+		return ruleSpec{"Pod disruption budget blocks disruption", "The budget has no available disruption allowance for the selected pods (including single-replica PDBs that permanently block node drains).", "Adjust replica count or update/disable the single-replica PDB via a GitOps PR so FluxCD persists the fix and unblocks node drains.", ActionGitOpsPR, "pdb", "describe"}
 	case scanner.CategoryPDBSelectorInvalid:
 		return manual("Pod disruption budget selector is invalid", "The PDB selector cannot express a valid set of protected pods.", "Correct the selector and verify the intended availability policy.", "pdb")
 	case scanner.CategoryPDBNoMatchingPods:
