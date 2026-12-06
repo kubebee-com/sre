@@ -88,7 +88,7 @@ func (s *Server) handleSupportBundle(w http.ResponseWriter, r *http.Request) {
 			s.writeOperationError(w, r, http.StatusBadRequest, "resource could not be queried", err)
 			return
 		}
-		safeResource, err := scanner.SanitizeResourceForKind(kind, resource, s.redactor)
+		safeResource, err := scanner.SanitizeResourceForKind(kind, resource, s.currentRedactor())
 		if err != nil {
 			if errors.Is(err, scanner.ErrSecretResource) {
 				s.writeError(w, http.StatusBadRequest, "Secret resources cannot be exported")

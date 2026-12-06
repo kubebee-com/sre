@@ -786,3 +786,73 @@ func TestLoadConfigBarkAndAgentSolverDefaultsEnvFlagsAndRedaction(t *testing.T) 
 		t.Fatal("Validate() expected error for invalid BarkEncryptionIV length")
 	}
 }
+
+func TestConfigRedactsProxyURLsAndOmitsSecretsFromJSONAndYAML(t *testing.T) {
+	cfg := Config{
+		OpenAIAPIKey:              "sk-canary-openai-key",
+		OpenAIProxyURL:            "https://proxyuser:proxypass@openai-proxy.internal:8443/v1",
+		OpenAIHeaders:             []string{"Authorization: Bearer canary-header-secret"},
+		AgentSolverEgressProxyURL: "http://egressuser:egresspass@egress-proxy.sre.svc:3128",
+		WebhookURL:                "https://hooks.slack.com/services/T1/B2/canary-webhook",
+		APIToken:                  "canary-api-token",
+		OIDCClientSecret:          "canary-oidc-secret",
+		DatabaseURL:               "postgres://dbuser:canary-db-pass@db.sre.svc:5432/sre",
+		AlertmanagerURL:           "https://amuser:canary-am-pass@alertmanager.sre.svc:9093",
+		CacheEncryptionKey:        "canary-cache-enc-key",
+	}
+
+	formatted := fmt.Sprintf("%+v", cfg)
+	jsonBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("json.Marshal(cfg) error = %v", err)
+	}
+	yamlBytes, err := yaml.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("yaml.Marshal(cfg) error = %v", err)
+	}
+
+	for _, secret := range []string{
+		"sk-canary-openai-key",
+		"proxyuser", "proxypass", "openai-proxy.internal",
+		"canary-header-secret",
+		"egressuser", "egresspass", "egress-proxy.sre.svc",
+		"canary-webhook",
+		"canary-api-token",
+		"canary-oidc-secret",
+		"canary-db-pass",
+		"canary-am-pass", "alertmanager.sre.svc",
+		"canary-cache-enc-key",
+	} {
+		for label, blob := range map[string]string{
+			"fmt":  formatted,
+			"json": string(jsonBytes),
+			"yaml": string(yamlBytes),
+		} {
+			if strings.Contains(blob, secret) {
+				t.Fatalf("%s leaked %q in %s", label, secret, blob)
+			}
+		}
+	}
+
+	var decodedJSON map[string]any
+	if err := json.Unmarshal(jsonBytes, &decodedJSON); err != nil {
+		t.Fatalf("json.Unmarshal error = %v", err)
+	}
+	var decodedYAML map[string]any
+	if err := yaml.Unmarshal(yamlBytes, &decodedYAML); err != nil {
+		t.Fatalf("yaml.Unmarshal error = %v", err)
+	}
+	for _, field := range []string{
+		"OpenAIAPIKey", "OpenAIProxyURL", "OpenAIHeaders",
+		"AgentSolverEgressProxyURL", "WebhookURL", "APIToken",
+		"OIDCClientSecret", "DatabaseURL", "AlertmanagerURL",
+		"CacheEncryptionKey",
+	} {
+		if _, ok := decodedJSON[field]; ok {
+			t.Fatalf("JSON unexpectedly serialized secret/proxy field %s: %s", field, string(jsonBytes))
+		}
+		if _, ok := decodedYAML[field]; ok {
+			t.Fatalf("YAML unexpectedly serialized secret/proxy field %s: %s", field, string(yamlBytes))
+		}
+	}
+}

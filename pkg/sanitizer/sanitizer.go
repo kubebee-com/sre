@@ -32,6 +32,7 @@ var (
 	headerAssignmentRegex    = regexp.MustCompile(`(?i)(?:[\"']?(?:authorization|proxy-authorization|x-api-keys?|api-keys?)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;{}\x5b\x5d]+)`)
 	sensitiveAssignmentRegex = regexp.MustCompile(`(?i)(?:[\"']?(?:access[_-]?tokens?|api[_-]?keys?|apikeys?|auths?|client[_-]?secrets?|credential(?:s)?|pass(?:words?|wd|phrases?)?|private[_-]?keys?|refresh[_-]?tokens?|secrets?(?:[_-]?keys?)?|tokens?)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;{}\x5b\x5d]+)`)
 	yamlSecretValueRegex     = regexp.MustCompile(`(?im)(?:^|\n)[ \t-]*name\s*:\s*[^\r\n]*(?:password|secret|token|api[_-]?key|credential|private[_-]?key)[^\r\n]*\r?\n[ \t]*value\s*:\s*(?:\"[^\"]*\"|'[^']*'|[^\r\n#]+)`)
+	urlUserInfoRegex         = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@"'` + "`" + `<>]*:[^/\s@"'` + "`" + `<>]+@`)
 )
 
 // RedactionReport describes what a redactor removed without retaining removed values.
@@ -118,6 +119,30 @@ func RedactorForSecrets(secretValues ...string) *Redactor {
 	return NewRedactor(secretValues...)
 }
 
+// WithSecrets returns a new Redactor combining r's configured literal secrets
+// with any additional secret values.
+func (r *Redactor) WithSecrets(extra ...string) *Redactor {
+	if len(extra) == 0 {
+		if r != nil {
+			return r
+		}
+		return DefaultRedactor()
+	}
+	combined := make([]string, 0, len(extra))
+	if r != nil && len(r.literalSecrets) > 0 {
+		combined = append(combined, r.literalSecrets...)
+	}
+	for _, secret := range extra {
+		if secret != "" {
+			combined = append(combined, secret)
+		}
+	}
+	if len(combined) == 0 {
+		return DefaultRedactor()
+	}
+	return NewRedactor(combined...)
+}
+
 // SanitizeText strips sensitive credentials, tokens, and keys from text.
 func SanitizeText(input string) string {
 	return DefaultRedactor().SanitizeText(input)
@@ -178,10 +203,27 @@ func (r *Redactor) SanitizeTextWithReport(input string) (string, RedactionReport
 	out = replaceMatches(out, bearerRegex, "Bearer "+redactedToken, &report)
 	out = replaceMatches(out, jwtRegex, redactedJWT, &report)
 	out = replaceMatches(out, knownKeyRegex, redactedValue, &report)
+	out = replaceURLUserInfo(out, urlUserInfoRegex, &report)
 	out = replaceYAMLSecretValues(out, &report)
 	out = replaceAssignments(out, headerAssignmentRegex, &report)
 	out = replaceAssignments(out, sensitiveAssignmentRegex, &report)
 	return out, report
+}
+
+func replaceURLUserInfo(input string, pattern *regexp.Regexp, report *RedactionReport) string {
+	return pattern.ReplaceAllStringFunc(input, func(match string) string {
+		schemeIdx := strings.Index(match, "://")
+		if schemeIdx < 0 {
+			return match
+		}
+		prefix := match[:schemeIdx+3]
+		userInfo := match[schemeIdx+3 : len(match)-1]
+		if strings.HasPrefix(userInfo, "[REDACTED") {
+			return match
+		}
+		report.add(1)
+		return prefix + redactedValue + "@"
+	})
 }
 
 func replaceMatches(input string, pattern *regexp.Regexp, replacement string, report *RedactionReport) string {

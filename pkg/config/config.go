@@ -84,12 +84,12 @@ type Config struct {
 	OpenAIMode                    string
 	OpenAIWireAPI                 string
 	OpenAIReasoningEffort         string
-	OpenAIAPIKey                  string
+	OpenAIAPIKey                  string `json:"-" yaml:"-"`
 	OpenAIModel                   string
 	OpenAIAPIEndpoint             string
 	OpenAIOrganization            string
-	OpenAIProxyURL                string
-	OpenAIHeaders                 []string
+	OpenAIProxyURL                string   `json:"-" yaml:"-"`
+	OpenAIHeaders                 []string `json:"-" yaml:"-"`
 	HarnessCommand                string
 	AgentSolverEnabled            bool
 	AgentSolverHarness            string
@@ -113,13 +113,13 @@ type Config struct {
 	AgentSolverRuntimeFallback    string
 	AgentSolverProxyEnabled       bool
 	AgentSolverProxyImage         string
-	AgentSolverEgressProxyURL     string
+	AgentSolverEgressProxyURL     string `json:"-" yaml:"-"`
 	AgentSolverAllowedEgressHosts []string
 	AgentSolverGitOpsBaseBranch   string
 	AgentSolverGitOpsBranchPrefix string
 	AgentSolverGitOpsToken        string `json:"-" yaml:"-"`
 	AgentSolverVerifyTimeout      time.Duration
-	WebhookURL                    string
+	WebhookURL                    string   `json:"-" yaml:"-"`
 	BarkURL                       string   `json:"-" yaml:"-"`
 	BarkDeviceKeys                []string `json:"-" yaml:"-"`
 	BarkProxyURL                  string   `json:"-" yaml:"-"`
@@ -129,11 +129,11 @@ type Config struct {
 	BarkEncryptionIV              string `json:"-" yaml:"-"`
 	BarkAllowedHTTPSHosts         []string
 	BarkAllowedInternalHosts      []string
-	AlertmanagerURL               string
+	AlertmanagerURL               string `json:"-" yaml:"-"`
 	AlertmanagerMinSeverity       string
 	AlertmanagerIncludePosture    bool
 	PublicURL                     string
-	APIToken                      string
+	APIToken                      string `json:"-" yaml:"-"`
 	RequireAPIToken               bool
 	OIDCIssuer                    string
 	OIDCClientID                  string
@@ -157,7 +157,7 @@ type Config struct {
 	ScanTimeout                   time.Duration
 	HistoryDir                    string
 	CacheDir                      string
-	CacheEncryptionKey            string
+	CacheEncryptionKey            string `json:"-" yaml:"-"`
 	CacheTTL                      time.Duration
 	CacheMaxEntries               int
 	CacheMaxValueBytes            int
@@ -207,6 +207,7 @@ func (c Config) redactedForLog() any {
 	redacted := printableConfig(c)
 	redactString(&redacted.DatabaseURL)
 	redactString(&redacted.OpenAIAPIKey)
+	redactString(&redacted.OpenAIProxyURL)
 	redactString(&redacted.APIToken)
 	redactString(&redacted.OIDCClientSecret)
 	redactString(&redacted.WebhookURL)
@@ -215,6 +216,7 @@ func (c Config) redactedForLog() any {
 	redactString(&redacted.BarkProxyURL)
 	redactString(&redacted.BarkEncryptionKey)
 	redactString(&redacted.BarkEncryptionIV)
+	redactString(&redacted.AgentSolverEgressProxyURL)
 	redactString(&redacted.AgentSolverGitOpsToken)
 	redactString(&redacted.AlertmanagerURL)
 	redactString(&redacted.CacheEncryptionKey)

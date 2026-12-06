@@ -17,9 +17,19 @@ var (
 	ErrInvalidJSON     = errors.New("invalid JSON payload")
 )
 
+// AuthenticateRequest validates the incoming Falco webhook request. When expectedToken
+// is non-empty, callers must present it via X-Falco-Token or Authorization Bearer.
+// When expectedToken is blank, cluster-internal requests are allowed (native Falco
+// http_output does not support custom headers), while ?token= query params are always rejected.
 func AuthenticateRequest(r *http.Request, expectedToken string) bool {
+	if r == nil {
+		return false
+	}
+	if r.URL != nil && r.URL.Query().Has("token") {
+		return false
+	}
+	expectedToken = strings.TrimSpace(expectedToken)
 	if expectedToken == "" {
-		// When no secret is configured, permit requests (e.g. in-cluster webhook forwarding)
 		return true
 	}
 
@@ -29,9 +39,6 @@ func AuthenticateRequest(r *http.Request, expectedToken string) bool {
 		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 			token = strings.TrimSpace(auth[7:])
 		}
-	}
-	if token == "" {
-		token = r.URL.Query().Get("token")
 	}
 
 	if token == "" {

@@ -131,3 +131,30 @@ func TestRedactorSanitizeValueRedactsConfiguredLiteralsInMapKeys(t *testing.T) {
 		t.Fatalf("SanitizeValue() leaked configured map key: %s", encoded)
 	}
 }
+
+func TestSanitizeTextWithReportRedactsURLUserinfo(t *testing.T) {
+	input := strings.Join([]string{
+		"proxy=https://alice:super-secret-pass@proxy.internal:8443/v1",
+		"dsn=postgres://dbuser:db-pass!@db.internal:5432/sre?sslmode=require",
+		"tokenurl=https://:pat-secret-9999@git.internal/repo.git",
+		"safe=https://example.com:8080/users/@alice",
+	}, " ")
+
+	got, report := SanitizeTextWithReport(input)
+	for _, secret := range []string{"alice:super-secret-pass", "super-secret-pass", "dbuser:db-pass!", "db-pass!", "pat-secret-9999"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("SanitizeTextWithReport() leaked %q: %s", secret, got)
+		}
+	}
+	if !strings.Contains(got, "https://example.com:8080/users/@alice") {
+		t.Fatalf("SanitizeTextWithReport() altered safe port+path URL: %s", got)
+	}
+	if report.RedactedCount < 3 {
+		t.Fatalf("RedactedCount = %d, want >= 3", report.RedactedCount)
+	}
+
+	again, secondReport := SanitizeTextWithReport(got)
+	if again != got || secondReport.RedactedCount != 0 {
+		t.Fatalf("SanitizeTextWithReport() not idempotent: got=%q second=%q report=%+v", got, again, secondReport)
+	}
+}

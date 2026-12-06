@@ -642,3 +642,40 @@ func TestRemediationAgentExecutionTimeout(t *testing.T) {
 		t.Fatalf("remediationAgentExecutionTimeout(15m) = %s, want %s", got, want)
 	}
 }
+
+func TestProviderSecretValuesIncludesProxyAlertmanagerAndFalcoSecret(t *testing.T) {
+	const (
+		falcoSecret     = "falco-webhook-secret-canary-9999"
+		openAIProxy     = "https://oaiuser:oaipass-9999@openai-proxy.internal:8443/proxy-path-9999?token=oai-tok-9999"
+		egressProxy     = "http://eguser:egpass-8888@egress-proxy.internal:3128/egress-path-8888"
+		alertmanagerURL = "https://amuser:ampass-7777@alertmanager.internal:9093/api/v2/alerts?token=am-tok-7777"
+	)
+	t.Setenv("SRE_FALCO_WEBHOOK_SECRET", falcoSecret)
+
+	cfg := &config.Config{
+		OpenAIProxyURL:            openAIProxy,
+		AgentSolverEgressProxyURL: egressProxy,
+		AlertmanagerURL:           alertmanagerURL,
+	}
+
+	raw := strings.Join([]string{
+		"falco=" + falcoSecret,
+		"oai=" + openAIProxy,
+		"egress=" + egressProxy,
+		"am=" + alertmanagerURL,
+		"oaipass-9999",
+		"egpass-8888",
+		"ampass-7777",
+	}, " ")
+	scrubbed := sanitizeLog(cfg, raw)
+	for _, secret := range []string{
+		falcoSecret, openAIProxy, egressProxy, alertmanagerURL,
+		"oaipass-9999", "oai-tok-9999",
+		"egpass-8888",
+		"ampass-7777", "am-tok-7777",
+	} {
+		if strings.Contains(scrubbed, secret) {
+			t.Fatalf("sanitizeLog() leaked %q: %s", secret, scrubbed)
+		}
+	}
+}

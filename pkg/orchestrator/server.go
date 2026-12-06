@@ -44,7 +44,7 @@ type Config struct {
 	Verifier       Verifier
 	Investigations *investigation.Service
 	PublicURL      string
-	FalcoSecret    string
+	FalcoSecret    string `json:"-" yaml:"-"`
 }
 type Server struct {
 	requests   chan struct{}
@@ -177,7 +177,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if strings.HasPrefix(r.URL.Path, "/api/") {
+	if strings.HasPrefix(r.URL.Path, "/api/") && !(r.Method == http.MethodPost && r.URL.Path == "/api/webhooks/falco") {
 		p, csrf, err := s.authenticate(r)
 		if err != nil {
 			writeError(w, 401, "sign in required")

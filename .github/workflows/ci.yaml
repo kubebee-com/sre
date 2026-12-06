@@ -47,6 +47,17 @@ jobs:
         with:
           fetch-depth: 2
 
+      - name: Scan repository for committed secrets
+        run: |
+          set -euo pipefail
+          scan_dir="$(mktemp -d)"
+          trap 'rm -rf "$scan_dir"' EXIT
+          curl --fail --location --retry 3 -o "$scan_dir/gitleaks.tar.gz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $scan_dir/gitleaks.tar.gz" | sha256sum --check
+          tar -xzf "$scan_dir/gitleaks.tar.gz" -C "$scan_dir" gitleaks
+          "$scan_dir/gitleaks" dir . --redact=100 --no-banner --ignore-gitleaks-allow --max-archive-depth 2
+
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
         with:
@@ -299,6 +310,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.REGISTRY }}/kubebee-com/sre-${{ matrix.component }}:${{ steps.meta.outputs.version }}
+          scanners: 'vuln,secret'
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true

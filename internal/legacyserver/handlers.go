@@ -137,9 +137,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	redactor := s.currentRedactor()
 	providerName := ""
 	if s.triage != nil {
-		providerName = s.redactor.SanitizeText(s.triage.Name())
+		providerName = redactor.SanitizeText(s.triage.Name())
 	}
 	errorCounts := s.statusErrorSnapshot()
 	resp := StatusResponse{
@@ -160,16 +161,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeStatusJSON(w http.ResponseWriter, status int, response StatusResponse) {
-	response.OpenAIProvider = s.redactor.SanitizeText(response.OpenAIProvider)
-	response.Version = s.redactor.SanitizeText(response.Version)
+	redactor := s.currentRedactor()
+	response.OpenAIProvider = redactor.SanitizeText(response.OpenAIProvider)
+	response.Version = redactor.SanitizeText(response.Version)
 	settings := response.Settings
 	for index := range settings.AllowedOrigins {
-		settings.AllowedOrigins[index] = s.redactor.SanitizeURL(settings.AllowedOrigins[index])
+		settings.AllowedOrigins[index] = redactor.SanitizeURL(settings.AllowedOrigins[index])
 	}
 	response.Settings = settings
 	payload, err := json.Marshal(response)
 	if err != nil {
-		writeErrorWithRedactor(w, http.StatusInternalServerError, "response serialization failed", s.redactor)
+		writeErrorWithRedactor(w, http.StatusInternalServerError, "response serialization failed", redactor)
 		return
 	}
 	if s.maxResponseBytes > 0 && int64(len(payload)) > s.maxResponseBytes {
@@ -326,9 +328,10 @@ func (s *Server) handleListIssues(w http.ResponseWriter, r *http.Request) {
 		matched = scanner.FoldIssues(matched)
 	}
 
+	redactor := s.currentRedactor()
 	filtered := make([]*scanner.SanitizedIssue, 0, len(matched))
 	for _, issue := range matched {
-		filtered = append(filtered, scanner.SanitizeIssueWithRedactor(issue, s.redactor))
+		filtered = append(filtered, scanner.SanitizeIssueWithRedactor(issue, redactor))
 	}
 
 	s.writeJSON(w, http.StatusOK, filtered)
@@ -364,10 +367,11 @@ func (s *Server) handleListIssueCategories(w http.ResponseWriter, r *http.Reques
 		}
 		matched = append(matched, issue)
 	}
+	redactor := s.currentRedactor()
 	summaries := scanner.SummarizeCategories(matched)
 	for index := range summaries {
 		for nsIdx, itemNS := range summaries[index].Namespaces {
-			summaries[index].Namespaces[nsIdx] = s.redactor.SanitizeText(itemNS)
+			summaries[index].Namespaces[nsIdx] = redactor.SanitizeText(itemNS)
 		}
 	}
 	s.writeJSON(w, http.StatusOK, summaries)
@@ -497,13 +501,13 @@ func (s *Server) handleIssueAction(w http.ResponseWriter, r *http.Request) {
 	extendAgentWriteDeadline(w, s.agentSolver)
 	solution, err := s.agentSolver.CreateSolution(r.Context(), issue, harness)
 	if err != nil {
-		s.writeError(w, http.StatusBadGateway, s.redactor.SanitizeText(err.Error()))
+		s.writeError(w, http.StatusBadGateway, s.currentRedactor().SanitizeText(err.Error()))
 		return
 	}
 	diagnosis := solution.ToDiagnosis(issue)
 	proposal, err := s.engine.CreateProposalForActor(issue, diagnosis, actor)
 	if err != nil {
-		s.writeError(w, http.StatusConflict, s.redactor.SanitizeText(err.Error()))
+		s.writeError(w, http.StatusConflict, s.currentRedactor().SanitizeText(err.Error()))
 		return
 	}
 	s.writeJSON(w, http.StatusCreated, s.sanitizeProposalResponse(proposal))
@@ -619,11 +623,12 @@ func (s *Server) handleGetProposalDetail(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	redactor := s.currentRedactor()
 	sanitizedProposal := s.sanitizeProposalResponse(proposal)
 	matchedIssue := s.findIssueForProposal(proposal)
 	var sanitizedIssue *scanner.SanitizedIssue
 	if matchedIssue != nil {
-		sanitizedIssue = scanner.SanitizeIssueWithRedactor(matchedIssue, s.redactor)
+		sanitizedIssue = scanner.SanitizeIssueWithRedactor(matchedIssue, redactor)
 	}
 
 	evidence := map[string]interface{}{
@@ -669,9 +674,9 @@ func (s *Server) handleGetProposalDetail(w http.ResponseWriter, r *http.Request,
 	auditEvents, _ := s.engine.ListAuditEvents(proposal.ID)
 	redactedAudit := make([]remediation.AuditEvent, 0, len(auditEvents))
 	for _, ev := range auditEvents {
-		ev.Actor = s.redactor.SanitizeText(ev.Actor)
-		ev.Reason = s.redactor.SanitizeText(ev.Reason)
-		ev.Message = s.redactor.SanitizeText(ev.Message)
+		ev.Actor = redactor.SanitizeText(ev.Actor)
+		ev.Reason = redactor.SanitizeText(ev.Reason)
+		ev.Message = redactor.SanitizeText(ev.Message)
 		redactedAudit = append(redactedAudit, ev)
 	}
 
@@ -762,7 +767,7 @@ func (s *Server) handleSuggestProposal(w http.ResponseWriter, r *http.Request, i
 		case errors.Is(err, remediation.ErrProposalExpired), errors.Is(err, remediation.ErrInvalidTransition), errors.Is(err, remediation.ErrStalePrecondition):
 			status = http.StatusConflict
 		}
-		s.writeError(w, status, s.redactor.SanitizeText(err.Error()))
+		s.writeError(w, status, s.currentRedactor().SanitizeText(err.Error()))
 		return
 	}
 
@@ -770,7 +775,7 @@ func (s *Server) handleSuggestProposal(w http.ResponseWriter, r *http.Request, i
 	if s.reSolveProposal != nil {
 		extendAgentWriteDeadline(w, s.agentSolver)
 		if err := s.reSolveProposal(r.Context(), id, guidance, resolvedHarness, actor); err != nil {
-			s.writeOperationError(w, r, http.StatusBadGateway, s.redactor.SanitizeText(err.Error()), err)
+			s.writeOperationError(w, r, http.StatusBadGateway, s.currentRedactor().SanitizeText(err.Error()), err)
 			return
 		}
 		reInvestigated = true
@@ -841,7 +846,7 @@ func (s *Server) handleIgnoreProposal(w http.ResponseWriter, r *http.Request, id
 		case errors.Is(err, remediation.ErrInvalidTransition), errors.Is(err, remediation.ErrStalePrecondition):
 			status = http.StatusConflict
 		}
-		s.writeError(w, status, s.redactor.SanitizeText(err.Error()))
+		s.writeError(w, status, s.currentRedactor().SanitizeText(err.Error()))
 		return
 	}
 
@@ -866,17 +871,18 @@ func (s *Server) handleSuppressions(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusServiceUnavailable, "suppression storage unavailable")
 		return
 	}
+	redactor := s.currentRedactor()
 	sanitized := make([]*remediation.SuppressionRule, 0, len(rules))
 	for _, rule := range rules {
 		if rule == nil {
 			continue
 		}
 		copyRule := *rule
-		copyRule.ControllerKey = s.redactor.SanitizeText(copyRule.ControllerKey)
-		copyRule.Namespace = s.redactor.SanitizeText(copyRule.Namespace)
-		copyRule.Name = s.redactor.SanitizeText(copyRule.Name)
-		copyRule.Reason = s.redactor.SanitizeText(copyRule.Reason)
-		copyRule.CreatedBy = s.redactor.SanitizeText(copyRule.CreatedBy)
+		copyRule.ControllerKey = redactor.SanitizeText(copyRule.ControllerKey)
+		copyRule.Namespace = redactor.SanitizeText(copyRule.Namespace)
+		copyRule.Name = redactor.SanitizeText(copyRule.Name)
+		copyRule.Reason = redactor.SanitizeText(copyRule.Reason)
+		copyRule.CreatedBy = redactor.SanitizeText(copyRule.CreatedBy)
 		sanitized = append(sanitized, &copyRule)
 	}
 	s.writeJSON(w, http.StatusOK, sanitized)
@@ -909,7 +915,7 @@ func (s *Server) handleSuppressionAction(w http.ResponseWriter, r *http.Request)
 		} else if errors.Is(err, remediation.ErrActorRequired) {
 			status = http.StatusUnauthorized
 		}
-		s.writeError(w, status, s.redactor.SanitizeText(err.Error()))
+		s.writeError(w, status, s.currentRedactor().SanitizeText(err.Error()))
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -1004,7 +1010,7 @@ func (s *Server) handleAllowlistedQueryResource(w http.ResponseWriter, r *http.R
 		s.writeError(w, status, message)
 		return
 	}
-	safeResource, err := scanner.SanitizeResourceForKind(request.Kind, resource, s.redactor)
+	safeResource, err := scanner.SanitizeResourceForKind(request.Kind, resource, s.currentRedactor())
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "resource projection failed")
 		return
@@ -1341,8 +1347,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	redactor := s.currentRedactor()
 	if matchingIssue != nil {
-		matchingIssue = scanner.SanitizeIssueWithRedactor(matchingIssue, s.redactor).AsIssue()
+		matchingIssue = scanner.SanitizeIssueWithRedactor(matchingIssue, redactor).AsIssue()
 	}
 	if s.triage == nil {
 		s.writeError(w, http.StatusServiceUnavailable, "AI response unavailable")
@@ -1351,7 +1358,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	extendWriteDeadline(w, defaultChatHandlerTimeout)
 	ctx, cancel := context.WithTimeout(r.Context(), defaultChatHandlerTimeout)
 	defer cancel()
-	reply, err := s.triage.Explain(ctx, s.redactor.SanitizeText(req.Message), matchingIssue)
+	reply, err := s.triage.Explain(ctx, redactor.SanitizeText(req.Message), matchingIssue)
 	if err != nil {
 		s.writeOperationError(w, r, http.StatusInternalServerError, "AI response unavailable", err)
 		return
@@ -1392,7 +1399,8 @@ func (s *Server) handleTestNotification(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if err := s.bark.SendTestNotification(r.Context(), req.BarkURL); err != nil {
-			s.writeError(w, http.StatusBadRequest, fmt.Sprintf("bark notification delivery failed: %s", s.redactor.SanitizeText(err.Error())))
+			errRedactor := s.currentRedactor().WithSecrets(notifier.ExtractBarkURLSecrets(req.BarkURL)...)
+			s.writeError(w, http.StatusBadRequest, fmt.Sprintf("bark notification delivery failed: %s", notifier.SanitizeBarkErrorText(err, errRedactor, req.BarkURL)))
 			return
 		}
 		s.writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -1410,7 +1418,8 @@ func (s *Server) handleTestNotification(w http.ResponseWriter, r *http.Request) 
 
 	err := s.notifier.SendTestNotification(r.Context(), req.WebhookURL)
 	if err != nil {
-		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("notification delivery failed: %v", err))
+		errRedactor := s.currentRedactor().WithSecrets(notifier.ExtractWebhookURLSecrets(req.WebhookURL)...)
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("notification delivery failed: %s", notifier.SanitizeWebhookErrorText(err, errRedactor, req.WebhookURL)))
 		return
 	}
 
@@ -1428,7 +1437,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		settings := s.statusSettings()
 		providerName := ""
 		if s.triage != nil {
-			providerName = s.redactor.SanitizeText(s.triage.Name())
+			providerName = s.currentRedactor().SanitizeText(s.triage.Name())
 		}
 		s.writeJSON(w, http.StatusOK, map[string]interface{}{
 			"openai_provider":             providerName,
@@ -1477,11 +1486,13 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSON(w, r, &req) {
 			return
 		}
+		configUpdated := false
 		if s.notifier != nil && req.WebhookURL != nil {
 			if err := s.notifier.SetWebhookURL(*req.WebhookURL); err != nil {
 				s.writeError(w, http.StatusBadRequest, "webhook URL is not allowed")
 				return
 			}
+			configUpdated = true
 		}
 		hasBarkUpdate := req.BarkURL != nil || req.ClearBarkURL ||
 			req.BarkDeviceKeys != nil || req.ClearBarkDeviceKeys ||
@@ -1505,9 +1516,20 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 				ProxyURL:             req.BarkProxyURL,
 				ClearProxyURL:        req.ClearBarkProxyURL,
 			}); err != nil {
-				s.writeError(w, http.StatusBadRequest, s.redactor.SanitizeText(err.Error()))
+				errRedactor := s.currentRedactor()
+				if req.BarkURL != nil {
+					errRedactor = errRedactor.WithSecrets(notifier.ExtractBarkURLSecrets(*req.BarkURL)...)
+				}
+				if req.BarkProxyURL != nil {
+					errRedactor = errRedactor.WithSecrets(notifier.ExtractWebhookURLSecrets(*req.BarkProxyURL)...)
+				}
+				s.writeError(w, http.StatusBadRequest, errRedactor.SanitizeText(err.Error()))
 				return
 			}
+			configUpdated = true
+		}
+		if configUpdated {
+			s.refreshRedactor()
 		}
 		settings := s.statusSettings()
 		s.writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -1533,12 +1555,12 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, data interface{}) 
 			return
 		}
 	}
-	writeJSONWithRedactor(w, status, data, s.redactor)
+	writeJSONWithRedactor(w, status, data, s.currentRedactor())
 }
 
 func (s *Server) writeError(w http.ResponseWriter, status int, message string) {
 	s.recordBoundaryError(status)
-	writeErrorWithRedactor(w, status, message, s.redactor)
+	writeErrorWithRedactor(w, status, message, s.currentRedactor())
 }
 
 func (s *Server) recordBoundaryError(status int) {
@@ -1661,7 +1683,7 @@ func (s *Server) sanitizeProposalResponses(proposals []*remediation.Proposal) []
 }
 
 func (s *Server) sanitizeProposalResponse(proposal *remediation.Proposal) *remediation.SanitizedProposal {
-	return proposal.SanitizedWithRedactor(s.redactor)
+	return proposal.SanitizedWithRedactor(s.currentRedactor())
 }
 
 func requestActor(s *Server, r *http.Request) string {
@@ -1737,7 +1759,7 @@ func (s *Server) handleFalcoWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	secret := os.Getenv("SRE_FALCO_WEBHOOK_SECRET")
+	secret := strings.TrimSpace(os.Getenv("SRE_FALCO_WEBHOOK_SECRET"))
 	events, err := falco.ParseWebhookPayload(w, r, secret)
 	if err != nil {
 		switch {
@@ -1748,7 +1770,7 @@ func (s *Server) handleFalcoWebhook(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, falco.ErrInvalidJSON):
 			s.writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		default:
-			s.writeError(w, http.StatusBadRequest, "unable to process webhook: "+err.Error())
+			s.writeError(w, http.StatusBadRequest, "unable to process webhook")
 		}
 		return
 	}

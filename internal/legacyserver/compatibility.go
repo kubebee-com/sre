@@ -178,7 +178,7 @@ func (s *Server) handleQueryResource(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, status, message)
 		return
 	}
-	safeResource, err := scanner.SanitizeResourceForKind(request.Kind, resource, s.redactor)
+	safeResource, err := scanner.SanitizeResourceForKind(request.Kind, resource, s.currentRedactor())
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "resource projection failed")
 		return

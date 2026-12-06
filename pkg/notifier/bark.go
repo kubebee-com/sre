@@ -251,6 +251,32 @@ func (n *BarkNotifier) PreconfiguredServerURL() string {
 	return strings.Join(servers, ", ")
 }
 
+// SecretValues returns configured Bark credentials, device keys, and URL secrets.
+func (n *BarkNotifier) SecretValues() []string {
+	if n == nil {
+		return nil
+	}
+	n.mu.RLock()
+	rawURL := n.rawURL
+	proxyURL := n.proxyURL
+	keys := append([]string(nil), n.deviceKeys...)
+	encKey := n.encryptionKey
+	encIV := n.encryptionIV
+	n.mu.RUnlock()
+
+	var secrets []string
+	secrets = append(secrets, keys...)
+	if encKey != "" {
+		secrets = append(secrets, encKey)
+	}
+	if encIV != "" {
+		secrets = append(secrets, encIV)
+	}
+	secrets = append(secrets, ExtractBarkURLSecrets(rawURL)...)
+	secrets = append(secrets, ExtractWebhookURLSecrets(proxyURL)...)
+	return dedupStrings(secrets)
+}
+
 // MaskedProxyURL returns the redacted proxy URL display string when configured.
 func (n *BarkNotifier) MaskedProxyURL() string {
 	if n == nil {
@@ -483,24 +509,37 @@ func (n *BarkNotifier) SendTestNotification(ctx context.Context, overrideURL str
 		n.mu.RUnlock()
 
 		resolved, parsedKeys, baseServers, err := resolveBarkTargets(overrideURL, keys, httpsHosts, internalHosts, allowLoopback)
+		overrideRedactor := buildBarkRedactor(secrets, overrideURL, parsedKeys, encKey, encIV)
 		if err != nil {
-			return err
+			if errors.Is(err, ErrInvalidBarkURL) {
+				detail := strings.TrimPrefix(err.Error(), ErrInvalidBarkURL.Error())
+				detail = strings.TrimPrefix(detail, ": ")
+				if detail == "" {
+					return ErrInvalidBarkURL
+				}
+				return fmt.Errorf("%w: %s", ErrInvalidBarkURL, SanitizeBarkErrorText(errors.New(detail), overrideRedactor, overrideURL))
+			}
+			return errors.New(SanitizeBarkErrorText(err, overrideRedactor, overrideURL))
 		}
 		if len(resolved) == 0 {
 			if len(baseServers) > 0 {
-				return fmt.Errorf("bark device keys are required for %s", strings.Join(baseServers, ", "))
+				maskedServers := make([]string, 0, len(baseServers))
+				for _, serverURL := range baseServers {
+					maskedServers = append(maskedServers, overrideRedactor.SanitizeURL(serverURL))
+				}
+				return fmt.Errorf("bark device keys are required for %s", strings.Join(maskedServers, ", "))
 			}
 			return fmt.Errorf("no Bark targets resolved")
 		}
 		targets = resolved
-		redactor = buildBarkRedactor(secrets, overrideURL, parsedKeys, encKey, encIV)
+		redactor = overrideRedactor
 	} else {
 		if configErr != nil {
 			return configErr
 		}
 		if len(targets) == 0 {
 			if base := n.PreconfiguredServerURL(); base != "" {
-				return fmt.Errorf("bark device keys are required for %s", base)
+				return fmt.Errorf("bark device keys are required for %s", redactor.SanitizeURL(base))
 			}
 			return fmt.Errorf("no Bark targets configured")
 		}
@@ -561,6 +600,7 @@ func (n *BarkNotifier) applyOptions(opts BarkOptions, atomic bool) error {
 	if opts.EncryptionIV != "" {
 		rawSecrets = append(rawSecrets, opts.EncryptionIV)
 	}
+	rawSecrets = append(rawSecrets, ExtractWebhookURLSecrets(opts.ProxyURL)...)
 	prelimRedactor := buildBarkRedactor(rawSecrets, opts.URL, deviceKeys, opts.EncryptionKey, opts.EncryptionIV)
 
 	normalizedPublicURL, publicURLError := normalizePublicURL(opts.PublicURL)
@@ -668,7 +708,7 @@ func (n *BarkNotifier) dispatchTargets(
 	for _, target := range targets {
 		payloadBytes, err := n.encodeTargetPayload(target, msg, redactor, encKey, encIV)
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %s", maskBarkTarget(target), redactor.SanitizeText(err.Error())))
+			errs = append(errs, fmt.Sprintf("%s: %s", maskBarkTarget(target), SanitizeBarkErrorText(err, redactor, target.endpointURL)))
 			continue
 		}
 		if len(payloadBytes) > maxBarkPayloadBytes {
@@ -676,7 +716,7 @@ func (n *BarkNotifier) dispatchTargets(
 			continue
 		}
 		if err := sendJSONPost(ctx, client, target.endpointURL, payloadBytes, redactor, "bark"); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %s", maskBarkTarget(target), redactor.SanitizeText(err.Error())))
+			errs = append(errs, fmt.Sprintf("%s: %s", maskBarkTarget(target), SanitizeBarkErrorText(err, redactor, target.endpointURL)))
 		}
 	}
 	if len(errs) > 0 {
@@ -1241,15 +1281,15 @@ func sanitizeBarkProposal(redactor *sanitizer.Redactor, p *remediation.Proposal)
 		redactor = sanitizer.DefaultRedactor()
 	}
 	out := &sanitizedBarkProposal{
-		ID:                 redactor.SanitizeText(p.ID),
-		Namespace:          redactor.SanitizeText(p.Namespace),
-		Kind:               redactor.SanitizeText(p.Kind),
-		Name:               redactor.SanitizeText(p.Name),
+		ID:                 redactor.SanitizeStructuredText(p.ID),
+		Namespace:          redactor.SanitizeStructuredText(p.Namespace),
+		Kind:               redactor.SanitizeStructuredText(p.Kind),
+		Name:               redactor.SanitizeStructuredText(p.Name),
 		Status:             p.Status,
-		ExecutionResult:    redactor.SanitizeText(p.ExecutionResult),
-		ExecutionError:     redactor.SanitizeText(p.ExecutionError),
-		VerificationStatus: redactor.SanitizeText(string(p.VerificationStatus)),
-		VerificationError:  redactor.SanitizeText(p.VerificationError),
+		ExecutionResult:    redactor.SanitizeStructuredText(p.ExecutionResult),
+		ExecutionError:     redactor.SanitizeStructuredText(p.ExecutionError),
+		VerificationStatus: redactor.SanitizeStructuredText(string(p.VerificationStatus)),
+		VerificationError:  redactor.SanitizeStructuredText(p.VerificationError),
 	}
 	if p.Diagnosis != nil {
 		out.Diagnosis = p.Diagnosis.SanitizedWithRedactor(redactor)
@@ -1301,6 +1341,20 @@ func ExtractBarkURLSecrets(rawURL string) []string {
 		seg := strings.Trim(parsed.Path, "/")
 		if seg != "" && !strings.EqualFold(seg, "push") && len(seg) >= 4 {
 			secrets = append(secrets, seg)
+			for _, part := range strings.Split(seg, "/") {
+				part = strings.TrimSpace(part)
+				lower := strings.ToLower(part)
+				if len(part) >= 4 && lower != "push" && lower != "api" && lower != "v1" && lower != "v2" {
+					secrets = append(secrets, part)
+				}
+			}
+		}
+		for _, vals := range parsed.Query() {
+			for _, v := range vals {
+				if trimmed := strings.TrimSpace(v); len(trimmed) >= 4 {
+					secrets = append(secrets, trimmed)
+				}
+			}
 		}
 	}
 	return dedupStrings(secrets)
@@ -1341,12 +1395,27 @@ func normalizeBarkScheme(raw string) string {
 	}
 }
 
-func maskBarkTarget(target barkTarget) string {
-	parsed, err := url.Parse(target.endpointURL)
-	if err != nil || parsed == nil {
+func maskBarkEndpointURL(rawURL string) string {
+	parsed, err := url.Parse(normalizeBarkScheme(strings.TrimSpace(rawURL)))
+	if err != nil || parsed == nil || parsed.Hostname() == "" {
 		return "[REDACTED-BARK-URL]"
 	}
-	base := fmt.Sprintf("%s://%s%s", parsed.Scheme, parsed.Host, parsed.Path)
+	cleanPath := strings.Trim(parsed.Path, "/")
+	switch {
+	case cleanPath == "":
+		return fmt.Sprintf("%s://%s", parsed.Scheme, parsed.Host)
+	case strings.EqualFold(cleanPath, "push"):
+		return fmt.Sprintf("%s://%s/push", parsed.Scheme, parsed.Host)
+	default:
+		return fmt.Sprintf("%s://%s/•••", parsed.Scheme, parsed.Host)
+	}
+}
+
+func maskBarkTarget(target barkTarget) string {
+	base := maskBarkEndpointURL(target.endpointURL)
+	if base == "[REDACTED-BARK-URL]" {
+		return base
+	}
 	if target.deviceKey == "" {
 		return base
 	}
@@ -1361,7 +1430,14 @@ func maskBarkSecret(secret string) string {
 	if len(secret) <= 8 {
 		return "•••"
 	}
-	return "•••" + secret[len(secret)-4:]
+	visible := len(secret) / 4
+	if visible > 4 {
+		visible = 4
+	}
+	if visible < 1 {
+		return "•••"
+	}
+	return "•••" + secret[len(secret)-visible:]
 }
 
 func splitBarkCSV(raw string) []string {

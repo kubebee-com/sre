@@ -70,7 +70,7 @@ func newOIDCVerifier(ctx context.Context, issuer, audience string, client *http.
 	return &OIDCVerifier{verifier: provider.Verifier(&oidc.Config{ClientID: audience, SupportedSigningAlgs: []string{"RS256", "ES256"}}), issuer: issuer, audience: audience, endpoint: provider.Endpoint()}, nil
 }
 func (v *OIDCVerifier) Verify(ctx context.Context, raw string) (Principal, error) {
-	if len(raw) == 0 || len(raw) > 16384 {
+	if v == nil || v.verifier == nil || len(raw) == 0 || len(raw) > 16384 {
 		return Principal{}, ErrUnauthenticated
 	}
 	token, err := v.verifier.Verify(ctx, raw)
@@ -119,9 +119,14 @@ func (v *OIDCVerifier) Verify(ctx context.Context, raw string) (Principal, error
 	return principal, nil
 }
 
-func (v *OIDCVerifier) OAuthEndpoint() oauth2.Endpoint { return v.endpoint }
+func (v *OIDCVerifier) OAuthEndpoint() oauth2.Endpoint {
+	if v == nil {
+		return oauth2.Endpoint{}
+	}
+	return v.endpoint
+}
 func (v *OIDCVerifier) VerifyNonce(ctx context.Context, raw, nonce string) (Principal, error) {
-	if nonce == "" || len(raw) > 16384 {
+	if v == nil || v.verifier == nil || nonce == "" || len(raw) > 16384 {
 		return Principal{}, ErrUnauthenticated
 	}
 	token, err := v.verifier.Verify(ctx, raw)

@@ -76,40 +76,40 @@ func (p *Proposal) SanitizedWithRedactor(redactor *sanitizer.Redactor) *Sanitize
 		redactor = sanitizer.DefaultRedactor()
 	}
 	result := &SanitizedProposal{
-		ID:                    redactor.SanitizeText(p.ID),
-		IssueID:               redactor.SanitizeText(p.IssueID),
-		CreatedBy:             redactor.SanitizeText(p.CreatedBy),
+		ID:                    redactor.SanitizeStructuredText(p.ID),
+		IssueID:               redactor.SanitizeStructuredText(p.IssueID),
+		CreatedBy:             redactor.SanitizeStructuredText(p.CreatedBy),
 		CreatedAt:             p.CreatedAt,
 		UpdatedAt:             p.UpdatedAt,
-		Namespace:             redactor.SanitizeText(p.Namespace),
-		Kind:                  redactor.SanitizeText(p.Kind),
-		Name:                  redactor.SanitizeText(p.Name),
-		Category:              redactor.SanitizeText(p.Category),
-		Group:                 redactor.SanitizeText(p.Group),
-		ControllerKey:         redactor.SanitizeText(p.ControllerKey),
-		Signature:             redactor.SanitizeText(p.Signature),
-		TargetUID:             redactor.SanitizeText(p.TargetUID),
-		TargetResourceVersion: redactor.SanitizeText(p.TargetResourceVersion),
+		Namespace:             redactor.SanitizeStructuredText(p.Namespace),
+		Kind:                  redactor.SanitizeStructuredText(p.Kind),
+		Name:                  redactor.SanitizeStructuredText(p.Name),
+		Category:              redactor.SanitizeStructuredText(p.Category),
+		Group:                 redactor.SanitizeStructuredText(p.Group),
+		ControllerKey:         redactor.SanitizeStructuredText(p.ControllerKey),
+		Signature:             redactor.SanitizeStructuredText(p.Signature),
+		TargetUID:             redactor.SanitizeStructuredText(p.TargetUID),
+		TargetResourceVersion: redactor.SanitizeStructuredText(p.TargetResourceVersion),
 		Revision:              p.Revision,
 		SolutionRevision:      p.SolutionRevision,
 		InvestigationComplete: p.InvestigationComplete,
 		ExpiresAt:             p.ExpiresAt,
 		Status:                p.Status,
-		UserGuidance:          redactor.SanitizeText(p.UserGuidance),
-		SuggestedBy:           redactor.SanitizeText(p.SuggestedBy),
+		UserGuidance:          redactor.SanitizeStructuredText(p.UserGuidance),
+		SuggestedBy:           redactor.SanitizeStructuredText(p.SuggestedBy),
 		SuggestedAt:           p.SuggestedAt,
-		SuppressionRuleID:     redactor.SanitizeText(p.SuppressionRuleID),
-		IgnoredBy:             redactor.SanitizeText(p.IgnoredBy),
+		SuppressionRuleID:     redactor.SanitizeStructuredText(p.SuppressionRuleID),
+		IgnoredBy:             redactor.SanitizeStructuredText(p.IgnoredBy),
 		IgnoredAt:             p.IgnoredAt,
-		IgnoreReason:          redactor.SanitizeText(p.IgnoreReason),
+		IgnoreReason:          redactor.SanitizeStructuredText(p.IgnoreReason),
 		IgnoreExpiresAt:       p.IgnoreExpiresAt,
-		ApprovedBy:            redactor.SanitizeText(p.ApprovedBy),
+		ApprovedBy:            redactor.SanitizeStructuredText(p.ApprovedBy),
 		ApprovedAt:            p.ApprovedAt,
-		RejectedBy:            redactor.SanitizeText(p.RejectedBy),
+		RejectedBy:            redactor.SanitizeStructuredText(p.RejectedBy),
 		RejectedAt:            p.RejectedAt,
-		RejectionReason:       redactor.SanitizeText(p.RejectionReason),
-		ExecutionResult:       redactor.SanitizeText(p.ExecutionResult),
-		ExecutionError:        redactor.SanitizeText(p.ExecutionError),
+		RejectionReason:       redactor.SanitizeStructuredText(p.RejectionReason),
+		ExecutionResult:       redactor.SanitizeStructuredText(p.ExecutionResult),
+		ExecutionError:        redactor.SanitizeStructuredText(p.ExecutionError),
 		VerificationStatus:    p.VerificationStatus,
 		VerificationError:     sanitizeAndBoundVerificationError(redactor, p.VerificationError),
 	}
@@ -121,10 +121,10 @@ func (p *Proposal) SanitizedWithRedactor(redactor *sanitizer.Redactor) *Sanitize
 		for i, rev := range p.Revisions {
 			srev := SanitizedProposalRevision{
 				SolutionRevision: rev.SolutionRevision,
-				UserGuidance:     redactor.SanitizeText(rev.UserGuidance),
-				SuggestedBy:      redactor.SanitizeText(rev.SuggestedBy),
-				RejectedBy:       redactor.SanitizeText(rev.RejectedBy),
-				RejectionReason:  redactor.SanitizeText(rev.RejectionReason),
+				UserGuidance:     redactor.SanitizeStructuredText(rev.UserGuidance),
+				SuggestedBy:      redactor.SanitizeStructuredText(rev.SuggestedBy),
+				RejectedBy:       redactor.SanitizeStructuredText(rev.RejectedBy),
+				RejectionReason:  redactor.SanitizeStructuredText(rev.RejectionReason),
 				RecordedAt:       rev.RecordedAt,
 			}
 			if rev.Diagnosis != nil {
@@ -146,28 +146,28 @@ func (p Proposal) MarshalJSON() ([]byte, error) {
 func (p SanitizedProposal) MarshalJSON() ([]byte, error) {
 	redactor := sanitizer.DefaultRedactor()
 	copy := p
-	copy.ID = redactor.SanitizeText(copy.ID)
-	copy.IssueID = redactor.SanitizeText(copy.IssueID)
-	copy.CreatedBy = redactor.SanitizeText(copy.CreatedBy)
-	copy.Namespace = redactor.SanitizeText(copy.Namespace)
-	copy.Kind = redactor.SanitizeText(copy.Kind)
-	copy.Name = redactor.SanitizeText(copy.Name)
-	copy.Category = redactor.SanitizeText(copy.Category)
-	copy.Group = redactor.SanitizeText(copy.Group)
-	copy.ControllerKey = redactor.SanitizeText(copy.ControllerKey)
-	copy.Signature = redactor.SanitizeText(copy.Signature)
-	copy.TargetUID = redactor.SanitizeText(copy.TargetUID)
-	copy.TargetResourceVersion = redactor.SanitizeText(copy.TargetResourceVersion)
-	copy.UserGuidance = redactor.SanitizeText(copy.UserGuidance)
-	copy.SuggestedBy = redactor.SanitizeText(copy.SuggestedBy)
-	copy.SuppressionRuleID = redactor.SanitizeText(copy.SuppressionRuleID)
-	copy.IgnoredBy = redactor.SanitizeText(copy.IgnoredBy)
-	copy.IgnoreReason = redactor.SanitizeText(copy.IgnoreReason)
-	copy.ApprovedBy = redactor.SanitizeText(copy.ApprovedBy)
-	copy.RejectedBy = redactor.SanitizeText(copy.RejectedBy)
-	copy.RejectionReason = redactor.SanitizeText(copy.RejectionReason)
-	copy.ExecutionResult = redactor.SanitizeText(copy.ExecutionResult)
-	copy.ExecutionError = redactor.SanitizeText(copy.ExecutionError)
+	copy.ID = redactor.SanitizeStructuredText(copy.ID)
+	copy.IssueID = redactor.SanitizeStructuredText(copy.IssueID)
+	copy.CreatedBy = redactor.SanitizeStructuredText(copy.CreatedBy)
+	copy.Namespace = redactor.SanitizeStructuredText(copy.Namespace)
+	copy.Kind = redactor.SanitizeStructuredText(copy.Kind)
+	copy.Name = redactor.SanitizeStructuredText(copy.Name)
+	copy.Category = redactor.SanitizeStructuredText(copy.Category)
+	copy.Group = redactor.SanitizeStructuredText(copy.Group)
+	copy.ControllerKey = redactor.SanitizeStructuredText(copy.ControllerKey)
+	copy.Signature = redactor.SanitizeStructuredText(copy.Signature)
+	copy.TargetUID = redactor.SanitizeStructuredText(copy.TargetUID)
+	copy.TargetResourceVersion = redactor.SanitizeStructuredText(copy.TargetResourceVersion)
+	copy.UserGuidance = redactor.SanitizeStructuredText(copy.UserGuidance)
+	copy.SuggestedBy = redactor.SanitizeStructuredText(copy.SuggestedBy)
+	copy.SuppressionRuleID = redactor.SanitizeStructuredText(copy.SuppressionRuleID)
+	copy.IgnoredBy = redactor.SanitizeStructuredText(copy.IgnoredBy)
+	copy.IgnoreReason = redactor.SanitizeStructuredText(copy.IgnoreReason)
+	copy.ApprovedBy = redactor.SanitizeStructuredText(copy.ApprovedBy)
+	copy.RejectedBy = redactor.SanitizeStructuredText(copy.RejectedBy)
+	copy.RejectionReason = redactor.SanitizeStructuredText(copy.RejectionReason)
+	copy.ExecutionResult = redactor.SanitizeStructuredText(copy.ExecutionResult)
+	copy.ExecutionError = redactor.SanitizeStructuredText(copy.ExecutionError)
 	copy.VerificationError = sanitizeAndBoundVerificationError(redactor, copy.VerificationError)
 	if copy.Diagnosis != nil {
 		copy.Diagnosis = copy.Diagnosis.AsDiagnosis().SanitizedWithRedactor(redactor)
@@ -175,10 +175,10 @@ func (p SanitizedProposal) MarshalJSON() ([]byte, error) {
 	if len(copy.Revisions) > 0 {
 		revs := make([]SanitizedProposalRevision, len(copy.Revisions))
 		for i, rev := range copy.Revisions {
-			rev.UserGuidance = redactor.SanitizeText(rev.UserGuidance)
-			rev.SuggestedBy = redactor.SanitizeText(rev.SuggestedBy)
-			rev.RejectedBy = redactor.SanitizeText(rev.RejectedBy)
-			rev.RejectionReason = redactor.SanitizeText(rev.RejectionReason)
+			rev.UserGuidance = redactor.SanitizeStructuredText(rev.UserGuidance)
+			rev.SuggestedBy = redactor.SanitizeStructuredText(rev.SuggestedBy)
+			rev.RejectedBy = redactor.SanitizeStructuredText(rev.RejectedBy)
+			rev.RejectionReason = redactor.SanitizeStructuredText(rev.RejectionReason)
 			if rev.Diagnosis != nil {
 				rev.Diagnosis = rev.Diagnosis.AsDiagnosis().SanitizedWithRedactor(redactor)
 			}
@@ -193,7 +193,7 @@ func sanitizeAndBoundVerificationError(redactor *sanitizer.Redactor, message str
 	if redactor == nil {
 		redactor = sanitizer.DefaultRedactor()
 	}
-	message = redactor.SanitizeText(message)
+	message = redactor.SanitizeStructuredText(message)
 	if len(message) <= maxExecutionErrorBytes {
 		return message
 	}

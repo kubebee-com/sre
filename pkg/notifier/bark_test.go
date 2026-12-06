@@ -487,3 +487,52 @@ func TestBarkNotifierBaseServerWithoutKeysGracefulPreconfigAndProxyURL(t *testin
 		}
 	}
 }
+
+func TestBarkNotifierMasksMultiSegmentProxyPathsAndErrors(t *testing.T) {
+	const (
+		pathTenant   = "tenant-secret-alpha"
+		pathToken    = "device-token-secret-9999"
+		overridePath = "override-proxy-secret-4321"
+	)
+	bn := NewBarkNotifier(BarkOptions{
+		URL:               "https://bark.kubeb.com/" + pathTenant + "/" + pathToken,
+		PublicURL:         "https://sre.kubeb.com",
+		AllowedHTTPSHosts: []string{"bark.kubeb.com"},
+		HTTPTransport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, errors.New("dial failed to " + r.URL.String())
+		}),
+	})
+
+	targets := bn.MaskedTargets()
+	if len(targets) != 1 || targets[0] != "https://bark.kubeb.com/•••" {
+		t.Fatalf("MaskedTargets() = %#v, want [https://bark.kubeb.com/•••]", targets)
+	}
+	maskedURL := bn.MaskedURL()
+	if maskedURL != "https://bark.kubeb.com/•••" {
+		t.Fatalf("MaskedURL() = %q, want https://bark.kubeb.com/•••", maskedURL)
+	}
+	for _, secret := range []string{pathTenant, pathToken} {
+		if strings.Contains(maskedURL, secret) {
+			t.Fatalf("MaskedURL() leaked %q: %q", secret, maskedURL)
+		}
+	}
+
+	if err := bn.SendTestNotification(context.Background(), ""); err == nil {
+		t.Fatal("expected dispatch failure")
+	} else {
+		for _, secret := range []string{pathTenant, pathToken} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("SendTestNotification() error leaked %q: %s", secret, err.Error())
+			}
+		}
+		if !strings.Contains(err.Error(), "https://bark.kubeb.com/•••") {
+			t.Fatalf("SendTestNotification() error missing masked host prefix: %s", err.Error())
+		}
+	}
+
+	if err := bn.SendTestNotification(context.Background(), "https://bark.kubeb.com/proxy/"+overridePath); err == nil {
+		t.Fatal("expected override dispatch failure")
+	} else if strings.Contains(err.Error(), overridePath) || strings.Contains(err.Error(), "/proxy/") {
+		t.Fatalf("override SendTestNotification() error leaked path/secret: %s", err.Error())
+	}
+}

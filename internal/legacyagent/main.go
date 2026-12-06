@@ -253,7 +253,7 @@ func LegacyMain() {
 	// 1. Initialize Kubernetes Client
 	k8sClient, kubeRESTConfig, err := buildKubeClients(cfg.Kubeconfig)
 	if err != nil {
-		log.Fatalf("Failed to initialize Kubernetes client: %v", err)
+		log.Fatalf("Failed to initialize Kubernetes client: %s", sanitizeLog(cfg, err.Error()))
 	}
 
 	// 2. Initialize Triage Provider and the shared private metrics registry.
@@ -1544,6 +1544,9 @@ func providerSecretValues(cfg *config.Config) []string {
 	}
 	values := []string{
 		cfg.OpenAIAPIKey,
+		cfg.OpenAIProxyURL,
+		cfg.AgentSolverEgressProxyURL,
+		cfg.AlertmanagerURL,
 		cfg.APIToken,
 		cfg.OIDCClientSecret,
 		cfg.WebhookURL,
@@ -1552,6 +1555,7 @@ func providerSecretValues(cfg *config.Config) []string {
 		cfg.AgentSolverGitOpsToken,
 		cfg.BarkEncryptionKey,
 		cfg.BarkEncryptionIV,
+		os.Getenv("SRE_FALCO_WEBHOOK_SECRET"),
 	}
 	values = append(values, notifier.ExtractBarkURLSecrets(cfg.BarkURL)...)
 	for _, k := range cfg.BarkDeviceKeys {
@@ -1559,6 +1563,9 @@ func providerSecretValues(cfg *config.Config) []string {
 			values = append(values, k)
 		}
 	}
+	values = append(values, urlSecretVariants(cfg.OpenAIProxyURL)...)
+	values = append(values, urlSecretVariants(cfg.AgentSolverEgressProxyURL)...)
+	values = append(values, urlSecretVariants(cfg.AlertmanagerURL)...)
 	values = append(values, urlSecretVariants(cfg.WebhookURL)...)
 	values = append(values, urlSecretVariants(cfg.DatabaseURL)...)
 	values = append(values, urlSecretVariants(cfg.BarkProxyURL)...)

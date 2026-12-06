@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,12 +27,19 @@ type WebhookNotifier struct {
 	publicURL      string
 	publicURLError error
 	client         *http.Client
+	baseSecrets    []string
 	redactor       *sanitizer.Redactor
 	urlError       error
 }
 
 func NewWebhookNotifier(webhookURL, publicURL string, secretValues ...string) *WebhookNotifier {
-	redactor := sanitizer.RedactorForSecrets(secretValues...)
+	baseSecrets := make([]string, 0, len(secretValues))
+	for _, secret := range secretValues {
+		if secret != "" {
+			baseSecrets = append(baseSecrets, secret)
+		}
+	}
+	redactor := buildWebhookRedactor(baseSecrets, webhookURL)
 	normalizedPublicURL, publicURLError := normalizePublicURL(publicURL)
 	if normalizedPublicURL != "" {
 		normalizedPublicURL = redactor.SanitizeURL(normalizedPublicURL)
@@ -40,14 +48,17 @@ func NewWebhookNotifier(webhookURL, publicURL string, secretValues ...string) *W
 		publicURL:      normalizedPublicURL,
 		publicURLError: publicURLError,
 		client:         newWebhookHTTPClient(),
+		baseSecrets:    baseSecrets,
 		redactor:       redactor,
 	}
 	if err := notifier.setWebhookURL(webhookURL); err != nil {
 		// Preserve the configured value for redacted diagnostics while keeping
 		// delivery fail-closed through destination().
+		trimmed := strings.TrimSpace(webhookURL)
 		notifier.mu.Lock()
-		notifier.webhookURL = strings.TrimSpace(webhookURL)
+		notifier.webhookURL = trimmed
 		notifier.urlError = err
+		notifier.redactor = buildWebhookRedactor(notifier.baseSecrets, trimmed)
 		notifier.mu.Unlock()
 	}
 	return notifier
@@ -72,8 +83,20 @@ func (n *WebhookNotifier) setWebhookURL(value string) error {
 	n.mu.Lock()
 	n.webhookURL = value
 	n.urlError = nil
+	n.redactor = buildWebhookRedactor(n.baseSecrets, value)
 	n.mu.Unlock()
 	return nil
+}
+
+// SecretValues returns credential-bearing values extracted from the current webhook destination.
+func (n *WebhookNotifier) SecretValues() []string {
+	if n == nil {
+		return nil
+	}
+	n.mu.RLock()
+	value := n.webhookURL
+	n.mu.RUnlock()
+	return ExtractWebhookURLSecrets(value)
 }
 
 func (n *WebhookNotifier) GetWebhookURL() string {
@@ -146,20 +169,26 @@ func (n *WebhookNotifier) NotifyExecutionResult(ctx context.Context, p *remediat
 
 // SendTestNotification validates the webhook connection with a test message
 func (n *WebhookNotifier) SendTestNotification(ctx context.Context, targetURL string) error {
-	url := targetURL
-	if url == "" {
+	if n == nil {
+		return fmt.Errorf("webhook notifier is unavailable")
+	}
+	targetURL = strings.TrimSpace(targetURL)
+	var extraSecrets []string
+	if targetURL == "" {
 		var err error
-		url, _, err = n.destination()
+		targetURL, _, err = n.destination()
 		if err != nil {
 			return err
 		}
+	} else {
+		extraSecrets = ExtractWebhookURLSecrets(targetURL)
 	}
-	if url == "" {
+	if targetURL == "" {
 		return fmt.Errorf("no webhook URL configured")
 	}
 
 	text := "🚀 **Kubebee SRE Agent**: Webhook notification integration test successful! Connected to cluster."
-	return n.dispatchGeneric(ctx, url, text, 0x3182CE) // Blue
+	return n.dispatchGenericWithSecrets(ctx, targetURL, text, 0x3182CE, extraSecrets) // Blue
 }
 
 func (n *WebhookNotifier) dispatchProposal(ctx context.Context, url string, p *sanitizedProposal) error {
@@ -304,6 +333,11 @@ func (n *WebhookNotifier) dispatchTeamsProposal(ctx context.Context, url string,
 }
 
 func (n *WebhookNotifier) dispatchGeneric(ctx context.Context, url string, message string, color int) error {
+	return n.dispatchGenericWithSecrets(ctx, url, message, color, nil)
+}
+
+func (n *WebhookNotifier) dispatchGenericWithSecrets(ctx context.Context, url string, message string, color int, extraSecrets []string) error {
+	redactor := n.redactorOrDefault().WithSecrets(extraSecrets...)
 	switch webhookProviderForURL(url) {
 	case webhookProviderDiscord:
 		payload := map[string]interface{}{
@@ -314,19 +348,23 @@ func (n *WebhookNotifier) dispatchGeneric(ctx context.Context, url string, messa
 				},
 			},
 		}
-		return n.postJSON(ctx, url, payload)
+		return n.postJSONWithRedactor(ctx, url, payload, redactor)
 	case webhookProviderTeams:
-		return n.dispatchTeamsGeneric(ctx, url, message, color)
+		return n.dispatchTeamsGenericWithRedactor(ctx, url, message, color, redactor)
 	}
 
 	// Slack and generic webhooks use the Slack-compatible payload.
 	payload := map[string]interface{}{
 		"text": message,
 	}
-	return n.postJSON(ctx, url, payload)
+	return n.postJSONWithRedactor(ctx, url, payload, redactor)
 }
 
 func (n *WebhookNotifier) dispatchTeamsGeneric(ctx context.Context, url string, message string, color int) error {
+	return n.dispatchTeamsGenericWithRedactor(ctx, url, message, color, n.redactorOrDefault())
+}
+
+func (n *WebhookNotifier) dispatchTeamsGenericWithRedactor(ctx context.Context, url string, message string, color int, redactor *sanitizer.Redactor) error {
 	payload := map[string]interface{}{
 		"@type":      "MessageCard",
 		"@context":   "http://schema.org/extensions",
@@ -334,17 +372,23 @@ func (n *WebhookNotifier) dispatchTeamsGeneric(ctx context.Context, url string, 
 		"summary":    "Kubebee SRE Agent notification",
 		"text":       message,
 	}
-	return n.postJSON(ctx, url, payload)
+	return n.postJSONWithRedactor(ctx, url, payload, redactor)
 }
 
 func (n *WebhookNotifier) postJSON(ctx context.Context, url string, data interface{}) error {
-	redactor := n.redactorOrDefault()
+	return n.postJSONWithRedactor(ctx, url, data, n.redactorOrDefault())
+}
+
+func (n *WebhookNotifier) postJSONWithRedactor(ctx context.Context, url string, data interface{}, redactor *sanitizer.Redactor) error {
+	if redactor == nil {
+		redactor = n.redactorOrDefault()
+	}
 	if err := validateWebhookURL(url); err != nil {
 		return err
 	}
 	body, err := json.Marshal(data)
 	if err != nil {
-		return fmt.Errorf("marshal webhook payload: %s", redactor.SanitizeText(err.Error()))
+		return fmt.Errorf("marshal webhook payload: %s", sanitizePostError(err, url, redactor, "webhook"))
 	}
 	body = []byte(redactor.SanitizeJSON(string(body)))
 	if len(body) > maxWebhookPayloadBytes {
@@ -369,6 +413,11 @@ func sendJSONPost(ctx context.Context, client *http.Client, targetURL string, bo
 	if redactor == nil {
 		redactor = sanitizer.DefaultRedactor()
 	}
+	if label == "bark" {
+		redactor = redactor.WithSecrets(ExtractBarkURLSecrets(targetURL)...)
+	} else {
+		redactor = redactor.WithSecrets(ExtractWebhookURLSecrets(targetURL)...)
+	}
 	// Notifications are POSTs, so retries are deliberately limited to transient
 	// failures and a small fixed attempt budget to bound duplicate delivery.
 	for attempt := 1; attempt <= maxWebhookAttempts; attempt++ {
@@ -377,7 +426,7 @@ func sendJSONPost(ctx context.Context, client *http.Client, targetURL string, bo
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 		if err != nil {
-			return fmt.Errorf("create %s request: %s", label, redactor.SanitizeText(err.Error()))
+			return fmt.Errorf("create %s request: %s", label, sanitizePostError(err, targetURL, redactor, label))
 		}
 		req.Header.Set("Content-Type", "application/json")
 
@@ -391,7 +440,7 @@ func sendJSONPost(ctx context.Context, client *http.Client, targetURL string, bo
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return fmt.Errorf("dispatch %s: %w", label, ctxErr)
 				}
-				return fmt.Errorf("dispatch %s: %s", label, redactor.SanitizeText(err.Error()))
+				return fmt.Errorf("dispatch %s: %s", label, sanitizePostError(err, targetURL, redactor, label))
 			}
 			if attempt < maxWebhookAttempts {
 				if waitErr := waitWebhookRetry(ctx, webhookRetryDelay(attempt, "")); waitErr != nil {
@@ -399,7 +448,7 @@ func sendJSONPost(ctx context.Context, client *http.Client, targetURL string, bo
 				}
 				continue
 			}
-			return fmt.Errorf("dispatch %s: %s", label, redactor.SanitizeText(err.Error()))
+			return fmt.Errorf("dispatch %s: %s", label, sanitizePostError(err, targetURL, redactor, label))
 		}
 
 		statusCode := resp.StatusCode
@@ -659,22 +708,162 @@ type sanitizedProposal struct {
 }
 
 func (n *WebhookNotifier) redactorOrDefault() *sanitizer.Redactor {
-	if n != nil && n.redactor != nil {
-		return n.redactor
+	if n == nil {
+		return sanitizer.DefaultRedactor()
+	}
+	n.mu.RLock()
+	redactor := n.redactor
+	n.mu.RUnlock()
+	if redactor != nil {
+		return redactor
 	}
 	return sanitizer.DefaultRedactor()
+}
+
+var embeddedURLRegex = regexp.MustCompile(`(?i)\b(?:https?|barks?)://[^\s"'` + "`" + `<>]+`)
+
+// ExtractWebhookURLSecrets returns credential-bearing components (userinfo,
+// token-bearing path segments, and sensitive query parameters) from a webhook URL.
+func ExtractWebhookURLSecrets(rawURL string) []string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed == nil {
+		return nil
+	}
+	var secrets []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" {
+			secrets = append(secrets, s)
+		}
+	}
+	if parsed.User != nil {
+		add(parsed.User.String())
+		u := parsed.User.Username()
+		if pw, ok := parsed.User.Password(); ok {
+			if u != "" {
+				add(u + ":" + pw)
+			}
+			if len(pw) >= 4 {
+				add(pw)
+			}
+		}
+	}
+	segments := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+	afterSecretPrefix := false
+	for _, seg := range segments {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		lower := strings.ToLower(seg)
+		if lower == "services" || lower == "webhooks" || lower == "incomingwebhook" || lower == "webhook" || lower == "hook" || lower == "token" || lower == "secret" || lower == "signature" || lower == "sig" {
+			afterSecretPrefix = true
+			continue
+		}
+		if afterSecretPrefix {
+			if len(seg) >= 4 {
+				add(seg)
+			}
+			continue
+		}
+		switch lower {
+		case "api", "v1", "v2", "hooks", "notify", "events":
+			continue
+		}
+		if len(seg) >= 4 {
+			add(seg)
+		}
+	}
+	for key, vals := range parsed.Query() {
+		sensitiveKey := sanitizer.IsSensitiveField(key)
+		for _, v := range vals {
+			trimmed := strings.TrimSpace(v)
+			if sensitiveKey && len(trimmed) >= 4 {
+				add(trimmed)
+			} else if len(trimmed) >= 16 {
+				add(trimmed)
+			}
+		}
+	}
+	return dedupStrings(secrets)
+}
+
+func buildWebhookRedactor(baseSecrets []string, webhookURL string) *sanitizer.Redactor {
+	urlSecrets := ExtractWebhookURLSecrets(webhookURL)
+	if len(baseSecrets) == 0 && len(urlSecrets) == 0 {
+		return sanitizer.DefaultRedactor()
+	}
+	combined := make([]string, 0, len(baseSecrets)+len(urlSecrets))
+	combined = append(combined, baseSecrets...)
+	combined = append(combined, urlSecrets...)
+	return sanitizer.RedactorForSecrets(combined...)
+}
+
+// SanitizeWebhookErrorText redacts embedded URLs, userinfo, and secret tokens from webhook errors.
+func SanitizeWebhookErrorText(err error, redactor *sanitizer.Redactor, extraURLs ...string) string {
+	return sanitizeErrorWithLabel(err, redactor, "webhook", extraURLs...)
+}
+
+// SanitizeBarkErrorText redacts embedded URLs, custom paths, and secret tokens from Bark errors.
+func SanitizeBarkErrorText(err error, redactor *sanitizer.Redactor, extraURLs ...string) string {
+	return sanitizeErrorWithLabel(err, redactor, "bark", extraURLs...)
+}
+
+func sanitizePostError(err error, targetURL string, redactor *sanitizer.Redactor, label string) string {
+	return sanitizeErrorWithLabel(err, redactor, label, targetURL)
+}
+
+func sanitizeErrorWithLabel(err error, redactor *sanitizer.Redactor, label string, extraURLs ...string) string {
+	if err == nil {
+		return ""
+	}
+	if redactor == nil {
+		redactor = sanitizer.DefaultRedactor()
+	}
+	msg := err.Error()
+
+	maskSingleURL := func(raw string) string {
+		if label == "bark" {
+			masked := maskBarkEndpointURL(raw)
+			if masked == "[REDACTED-BARK-URL]" {
+				return masked
+			}
+			return redactor.SanitizeURL(masked)
+		}
+		return redactor.SanitizeURL(raw)
+	}
+
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.URL != "" {
+		msg = strings.ReplaceAll(msg, urlErr.URL, maskSingleURL(urlErr.URL))
+	}
+	for _, raw := range extraURLs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, raw, maskSingleURL(raw))
+	}
+	msg = embeddedURLRegex.ReplaceAllStringFunc(msg, func(match string) string {
+		return maskSingleURL(match)
+	})
+	return redactor.SanitizeText(msg)
 }
 
 func (n *WebhookNotifier) sanitizeProposal(p *remediation.Proposal) *sanitizedProposal {
 	redactor := n.redactorOrDefault()
 	result := &sanitizedProposal{
-		ID:              redactor.SanitizeText(p.ID),
-		Namespace:       redactor.SanitizeText(p.Namespace),
-		Kind:            redactor.SanitizeText(p.Kind),
-		Name:            redactor.SanitizeText(p.Name),
+		ID:              redactor.SanitizeStructuredText(p.ID),
+		Namespace:       redactor.SanitizeStructuredText(p.Namespace),
+		Kind:            redactor.SanitizeStructuredText(p.Kind),
+		Name:            redactor.SanitizeStructuredText(p.Name),
 		Status:          p.Status,
-		ExecutionResult: redactor.SanitizeText(p.ExecutionResult),
-		ExecutionError:  redactor.SanitizeText(p.ExecutionError),
+		ExecutionResult: redactor.SanitizeStructuredText(p.ExecutionResult),
+		ExecutionError:  redactor.SanitizeStructuredText(p.ExecutionError),
 	}
 	if p.Diagnosis != nil {
 		result.Diagnosis = p.Diagnosis.SanitizedWithRedactor(redactor)

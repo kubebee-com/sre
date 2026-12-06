@@ -158,7 +158,7 @@ func (a *oidcAuthenticator) callbackURL(r *http.Request) string {
 
 func (a *oidcAuthenticator) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err := a.ensureVerifier(r.Context()); err != nil {
-		http.Error(w, "SSO identity provider unavailable: "+err.Error(), http.StatusServiceUnavailable)
+		http.Error(w, "SSO identity provider unavailable", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -246,7 +246,7 @@ func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Reques
 
 	token, err := oauthCfg.Exchange(ctx, code, oauth2.VerifierOption(challenge.verifier))
 	if err != nil {
-		http.Error(w, "token exchange failed: "+err.Error(), http.StatusUnauthorized)
+		http.Error(w, "token exchange failed", http.StatusUnauthorized)
 		return
 	}
 
@@ -258,7 +258,7 @@ func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Reques
 
 	principal, err := verifier.VerifyNonce(ctx, rawIDToken, challenge.nonce)
 	if err != nil {
-		http.Error(w, "identity verification failed: "+err.Error(), http.StatusUnauthorized)
+		http.Error(w, "identity verification failed", http.StatusUnauthorized)
 		return
 	}
 

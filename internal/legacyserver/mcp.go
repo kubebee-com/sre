@@ -272,8 +272,9 @@ func (s *Server) mcpTriageIssue(ctx context.Context, req *mcp.GetPromptRequest) 
 	if issue == nil {
 		return nil, s.safeMCPError(errors.New("issue was not found in the current scan"))
 	}
-	safeIssue := scanner.SanitizeIssueWithRedactor(issue, s.redactor)
-	safeValue, err := safeJSONValue(safeIssue, s.redactor)
+	redactor := s.currentRedactor()
+	safeIssue := scanner.SanitizeIssueWithRedactor(issue, redactor)
+	safeValue, err := safeJSONValue(safeIssue, redactor)
 	if err != nil {
 		return nil, errors.New("issue could not be serialized")
 	}
@@ -294,11 +295,12 @@ func (s *Server) mcpIssuesResource(ctx context.Context, req *mcp.ReadResourceReq
 	if err := s.requireMCPActor(ctx); err != nil {
 		return nil, err
 	}
+	redactor := s.currentRedactor()
 	active := s.issueSnapshot()
 	issues := make([]*scanner.SanitizedIssue, 0, len(active))
 	for _, issue := range active {
 		if issue != nil {
-			issues = append(issues, scanner.SanitizeIssueWithRedactor(issue, s.redactor))
+			issues = append(issues, scanner.SanitizeIssueWithRedactor(issue, redactor))
 		}
 	}
 	if len(issues) > mcpMaxItems {
@@ -356,7 +358,7 @@ func (s *Server) mcpJSONResource(req *mcp.ReadResourceRequest, value interface{}
 	if uri == "" {
 		return nil, errors.New("resource URI is required")
 	}
-	safeValue, err := safeJSONValue(value, s.redactor)
+	safeValue, err := safeJSONValue(value, s.currentRedactor())
 	if err != nil {
 		return nil, errors.New("resource could not be serialized")
 	}
@@ -464,7 +466,7 @@ func (s *Server) mcpQuery(ctx context.Context, _ *mcp.CallToolRequest, input mcp
 	if err != nil {
 		return nil, nil, s.safeMCPError(err)
 	}
-	data, err := scanner.SanitizeResourceForKind(input.Kind, resource, s.redactor)
+	data, err := scanner.SanitizeResourceForKind(input.Kind, resource, s.currentRedactor())
 	if err != nil {
 		return nil, nil, errors.New("resource could not be serialized")
 	}
@@ -622,7 +624,7 @@ func (s *Server) validateMCPResponse(encoded []byte) error {
 }
 
 func (s *Server) safeMCPMap(value map[string]interface{}) (map[string]interface{}, error) {
-	safeValue, err := safeJSONValue(value, s.redactor)
+	safeValue, err := safeJSONValue(value, s.currentRedactor())
 	if err != nil {
 		return nil, err
 	}
@@ -644,12 +646,13 @@ func (s *Server) requireMCPActor(ctx context.Context) error {
 }
 
 func (s *Server) safeMCPReport(report *scanner.ScanReport) map[string]interface{} {
+	redactor := s.currentRedactor()
 	issues := make([]*scanner.SanitizedIssue, 0)
 	if report != nil {
 		issues = make([]*scanner.SanitizedIssue, 0, len(report.Issues))
 		for _, issue := range report.Issues {
 			if issue != nil {
-				issues = append(issues, scanner.SanitizeIssueWithRedactor(issue, s.redactor))
+				issues = append(issues, scanner.SanitizeIssueWithRedactor(issue, redactor))
 			}
 		}
 	}
@@ -688,10 +691,7 @@ func safeJSONValue(value interface{}, redactor interface{ SanitizeValue(interfac
 }
 
 func (s *Server) safeMCPError(err error) error {
-	redactor := sanitizer.DefaultRedactor()
-	if s != nil && s.redactor != nil {
-		redactor = s.redactor
-	}
+	redactor := s.currentRedactor()
 	return fmt.Errorf("request failed: %s", safeErrorTextWithRedactor(err, redactor))
 }
 

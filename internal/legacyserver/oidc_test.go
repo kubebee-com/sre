@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/kubebee-com/sre/pkg/identity"
+	"golang.org/x/oauth2"
 )
 
 func TestOIDCAuthenticatorSessionLifecycle(t *testing.T) {
@@ -237,5 +239,83 @@ func TestOIDCCallbackURLResolution(t *testing.T) {
 				t.Errorf("callbackURL() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestOIDCErrorsDoNotLeakRawUpstreamDetails(t *testing.T) {
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := dead.URL
+	dead.Close()
+
+	unavailableAuth := &oidcAuthenticator{
+		issuer:     deadURL,
+		clientID:   "sre",
+		challenges: make(map[string]loginChallenge),
+		sessions:   make(map[string]browserSession),
+	}
+	loginRec := httptest.NewRecorder()
+	unavailableAuth.handleLogin(loginRec, httptest.NewRequest(http.MethodGet, "/auth/login", nil))
+	if loginRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("handleLogin() status = %d, want 503", loginRec.Code)
+	}
+	if strings.TrimSpace(loginRec.Body.String()) != "SSO identity provider unavailable" || strings.Contains(loginRec.Body.String(), deadURL) {
+		t.Fatalf("handleLogin() leaked internal error details: %q", loginRec.Body.String())
+	}
+
+	const upstreamSecret = "upstream-oauth-secret-detail-9999"
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_client","error_description":"` + upstreamSecret + `"}`))
+	}))
+	defer tokenServer.Close()
+
+	exchangeAuth := &oidcAuthenticator{
+		verifier: &identity.OIDCVerifier{},
+		oauthCfg: &oauth2.Config{
+			ClientID: "sre",
+			Endpoint: oauth2.Endpoint{AuthURL: tokenServer.URL + "/auth", TokenURL: tokenServer.URL + "/token"},
+		},
+		challenges: map[string]loginChallenge{
+			"state-1": {verifier: "ver", nonce: "nonce-1", expires: time.Now().Add(time.Minute)},
+		},
+		sessions: make(map[string]browserSession),
+	}
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state=state-1&code=bad-code", nil)
+	cbReq.AddCookie(&http.Cookie{Name: "sre-login-state", Value: "state-1"})
+	cbRec := httptest.NewRecorder()
+	exchangeAuth.handleCallback(cbRec, cbReq)
+	if cbRec.Code != http.StatusUnauthorized {
+		t.Fatalf("handleCallback() exchange failure status = %d, want 401", cbRec.Code)
+	}
+	if strings.TrimSpace(cbRec.Body.String()) != "token exchange failed" || strings.Contains(cbRec.Body.String(), upstreamSecret) {
+		t.Fatalf("handleCallback() leaked exchange details: %q", cbRec.Body.String())
+	}
+
+	idTokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok","token_type":"Bearer","id_token":"malformed-id-token-canary"}`))
+	}))
+	defer idTokenServer.Close()
+
+	verifyAuth := &oidcAuthenticator{
+		verifier: &identity.OIDCVerifier{},
+		oauthCfg: &oauth2.Config{
+			ClientID: "sre",
+			Endpoint: oauth2.Endpoint{AuthURL: idTokenServer.URL + "/auth", TokenURL: idTokenServer.URL + "/token"},
+		},
+		challenges: map[string]loginChallenge{
+			"state-2": {verifier: "ver", nonce: "nonce-2", expires: time.Now().Add(time.Minute)},
+		},
+		sessions: make(map[string]browserSession),
+	}
+	vReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state=state-2&code=ok-code", nil)
+	vReq.AddCookie(&http.Cookie{Name: "sre-login-state", Value: "state-2"})
+	vRec := httptest.NewRecorder()
+	verifyAuth.handleCallback(vRec, vReq)
+	if vRec.Code != http.StatusUnauthorized {
+		t.Fatalf("handleCallback() verification failure status = %d, want 401", vRec.Code)
+	}
+	if strings.TrimSpace(vRec.Body.String()) != "identity verification failed" {
+		t.Fatalf("handleCallback() leaked verification details: %q", vRec.Body.String())
 	}
 }

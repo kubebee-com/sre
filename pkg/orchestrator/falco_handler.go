@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/kubebee-com/sre/pkg/falco"
@@ -17,9 +18,9 @@ import (
 // It authenticates via token, applies privacy projection, and creates or updates
 // incidents with sealed immutable evidence.
 func (s *Server) falcoWebhook(w http.ResponseWriter, r *http.Request) {
-	secret := s.config.FalcoSecret
+	secret := strings.TrimSpace(s.config.FalcoSecret)
 	if secret == "" {
-		secret = os.Getenv("SRE_FALCO_WEBHOOK_SECRET")
+		secret = strings.TrimSpace(os.Getenv("SRE_FALCO_WEBHOOK_SECRET"))
 	}
 
 	events, err := falco.ParseWebhookPayload(w, r, secret)
@@ -32,7 +33,7 @@ func (s *Server) falcoWebhook(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, falco.ErrInvalidJSON):
 			writeError(w, http.StatusBadRequest, "invalid JSON payload")
 		default:
-			writeError(w, http.StatusBadRequest, "unable to process webhook: "+err.Error())
+			writeError(w, http.StatusBadRequest, "unable to process webhook")
 		}
 		return
 	}

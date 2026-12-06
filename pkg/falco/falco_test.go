@@ -139,4 +139,38 @@ func TestFalcoWebhookAuthentication(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error on oversized payload, got nil")
 	}
+
+	// 6. Cluster-internal unauthenticated mode when expected secret is empty or whitespace,
+	// while still rejecting ?token= query parameters.
+	for _, emptySecret := range []string{"", "   "} {
+		req = httptest.NewRequest(http.MethodPost, "/api/webhooks/falco", strings.NewReader(`{"rule":"test"}`))
+		w = httptest.NewRecorder()
+		events, err := ParseWebhookPayload(w, req, emptySecret)
+		if err != nil {
+			t.Fatalf("expected cluster-internal acceptance for empty secret %q, got %v", emptySecret, err)
+		}
+		if len(events) != 1 || events[0].Rule != "test" {
+			t.Fatalf("expected 1 parsed event for empty secret %q, got %+v", emptySecret, events)
+		}
+
+		qEmptyReq := httptest.NewRequest(http.MethodPost, "/api/webhooks/falco?token=abc", strings.NewReader(`{"rule":"test"}`))
+		qEmptyW := httptest.NewRecorder()
+		if _, err := ParseWebhookPayload(qEmptyW, qEmptyReq, emptySecret); err != ErrUnauthorized {
+			t.Fatalf("expected ErrUnauthorized for ?token= even with empty secret %q, got %v", emptySecret, err)
+		}
+	}
+
+	// 7. Reject URL query parameter ?token= even with matching secret or valid header
+	req = httptest.NewRequest(http.MethodPost, "/api/webhooks/falco?token="+secret, strings.NewReader(`{"rule":"test"}`))
+	w = httptest.NewRecorder()
+	if _, err := ParseWebhookPayload(w, req, secret); err != ErrUnauthorized {
+		t.Fatalf("expected ErrUnauthorized for query ?token=, got %v", err)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/webhooks/falco?token="+secret, strings.NewReader(`{"rule":"test"}`))
+	req.Header.Set("X-Falco-Token", secret)
+	w = httptest.NewRecorder()
+	if _, err := ParseWebhookPayload(w, req, secret); err != ErrUnauthorized {
+		t.Fatalf("expected ErrUnauthorized when ?token= query param is present alongside header, got %v", err)
+	}
 }

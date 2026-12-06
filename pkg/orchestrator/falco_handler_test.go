@@ -2,11 +2,25 @@ package orchestrator
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/kubebee-com/sre/pkg/authorization"
+	"github.com/kubebee-com/sre/pkg/identity"
+	"github.com/kubebee-com/sre/pkg/storage/postgres"
 )
+
+type failingBodyReader struct {
+	err error
+}
+
+func (r failingBodyReader) Read([]byte) (int, error) { return 0, r.err }
+func (r failingBodyReader) Close() error             { return nil }
 
 func TestFalcoWebhookHandler(t *testing.T) {
 	srv := &Server{
@@ -79,5 +93,82 @@ func TestFalcoWebhookHandler(t *testing.T) {
 	}
 	if resp["events_processed"].(float64) != 2 {
 		t.Errorf("expected 2 processed events, got %v", resp["events_processed"])
+	}
+}
+
+func TestFalcoWebhookServeHTTPRoutingFailClosedAndGenericErrors(t *testing.T) {
+	scope := identity.Scope{OrganizationID: "org1", ClusterID: "cluster1", ApplicationID: "app1"}
+	policy, err := authorization.NewPolicy([]authorization.Binding{{Scope: scope, Group: "team", Role: authorization.Owner}})
+	if err != nil {
+		t.Fatalf("NewPolicy() error = %v", err)
+	}
+
+	const falcoSecret = "secret-falco-servehttp-1234"
+	srv, err := New(Config{
+		DB:     &postgres.Store{},
+		Policy: policy,
+		Verifier: verifierFunc(func(_ context.Context, _ string) (identity.Principal, error) {
+			return identity.Principal{}, identity.ErrUnauthenticated
+		}),
+		PublicURL:   "https://sre.example",
+		FalcoSecret: falcoSecret,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// 1. POST /api/webhooks/falco succeeds with X-Falco-Token without OIDC JWT
+	srv.config.DB = nil // avoid nil-DB dereference inside falcoWebhook after New() validation
+	req := httptest.NewRequest(http.MethodPost, "/api/webhooks/falco", bytes.NewReader([]byte(`{"rule":"Shell","priority":"Warning","output":"alert"}`)))
+	req.Header.Set("X-Falco-Token", falcoSecret)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /api/webhooks/falco with X-Falco-Token status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+
+	// 2. Query ?token= rejected via ServeHTTP
+	qReq := httptest.NewRequest(http.MethodPost, "/api/webhooks/falco?token="+falcoSecret, bytes.NewReader([]byte(`{"rule":"Shell"}`)))
+	qW := httptest.NewRecorder()
+	srv.ServeHTTP(qW, qReq)
+	if qW.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /api/webhooks/falco?token= status = %d, want 401", qW.Code)
+	}
+
+	// 3. Empty FalcoSecret falls back to cluster-internal mode (still rejects ?token=)
+	t.Setenv("SRE_FALCO_WEBHOOK_SECRET", "")
+	srv.config.FalcoSecret = ""
+	emptyReq := httptest.NewRequest(http.MethodPost, "/api/webhooks/falco", bytes.NewReader([]byte(`{"rule":"Shell"}`)))
+	emptyW := httptest.NewRecorder()
+	srv.ServeHTTP(emptyW, emptyReq)
+	if emptyW.Code != http.StatusOK {
+		t.Fatalf("POST /api/webhooks/falco with empty secret status = %d, want 200: %s", emptyW.Code, emptyW.Body.String())
+	}
+	emptyQueryReq := httptest.NewRequest(http.MethodPost, "/api/webhooks/falco?token=abc", bytes.NewReader([]byte(`{"rule":"Shell"}`)))
+	emptyQueryW := httptest.NewRecorder()
+	srv.ServeHTTP(emptyQueryW, emptyQueryReq)
+	if emptyQueryW.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /api/webhooks/falco?token= with empty secret status = %d, want 401", emptyQueryW.Code)
+	}
+
+	// 4. Unauthenticated non-webhook /api/ endpoint still requires sign-in
+	apiReq := httptest.NewRequest(http.MethodGet, "/api/incidents", nil)
+	apiW := httptest.NewRecorder()
+	srv.ServeHTTP(apiW, apiReq)
+	if apiW.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/incidents unauthenticated status = %d, want 401", apiW.Code)
+	}
+
+	// 5. Internal body read error does not forward raw err.Error()
+	srv.config.FalcoSecret = falcoSecret
+	errReq := httptest.NewRequest(http.MethodPost, "/api/webhooks/falco", failingBodyReader{err: errors.New("internal-stream-canary-9999")})
+	errReq.Header.Set("X-Falco-Token", falcoSecret)
+	errW := httptest.NewRecorder()
+	srv.ServeHTTP(errW, errReq)
+	if errW.Code != http.StatusBadRequest {
+		t.Fatalf("failing body status = %d, want 400", errW.Code)
+	}
+	if strings.Contains(errW.Body.String(), "internal-stream-canary-9999") || !strings.Contains(errW.Body.String(), "unable to process webhook") {
+		t.Fatalf("falcoWebhook leaked internal error or changed generic message: %s", errW.Body.String())
 	}
 }

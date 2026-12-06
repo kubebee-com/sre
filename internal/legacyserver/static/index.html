@@ -1068,7 +1068,7 @@
         <h3 class="text-sm font-semibold text-white">Configure Incoming Webhook URL</h3>
         <p class="text-xs text-gray-400">Paste your Slack, Discord, or Microsoft Teams webhook endpoint below:</p>
         <div class="flex gap-2">
-          <input type="text" id="settings-webhook-url" placeholder="https://hooks.slack.com/services/... or https://discord.com/api/webhooks/..." class="flex-1 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+          <input type="password" id="settings-webhook-url" autocomplete="off" placeholder="https://hooks.slack.com/services/... or https://discord.com/api/webhooks/..." class="flex-1 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
           <button type="button" data-action="save-webhook" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-md transition">Save</button>
         </div>
         <div>
@@ -1101,7 +1101,7 @@
           </div>
           <div>
             <label for="settings-bark-proxy-url" class="text-gray-300 font-semibold">Bark HTTP Proxy URL (optional, leave blank to keep existing)</label>
-            <input type="text" id="settings-bark-proxy-url" autocomplete="off" placeholder="http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+            <input type="password" id="settings-bark-proxy-url" autocomplete="off" placeholder="http://vpn-gateway-home.home-egress-gateway.svc.cluster.local:8888" class="mt-1 w-full px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
             <div class="mt-1 flex flex-wrap items-center justify-between gap-2 text-gray-400">
               <label class="flex items-center gap-2"><input type="checkbox" id="settings-bark-clear-proxy"> Clear saved Bark proxy URL</label>
               <span id="settings-bark-proxy-preview" class="font-mono text-gray-400"></span>

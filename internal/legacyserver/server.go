@@ -180,6 +180,7 @@ type Server struct {
 	trustedClientIPHeader string
 	trustedProxyNetworks  []*net.IPNet
 	readiness             func() bool
+	redactorMu            sync.RWMutex
 	redactor              *sanitizer.Redactor
 	redactionSecrets      []string
 	metrics               *metrics.Registry
@@ -329,8 +330,15 @@ func NewServer(
 	}
 	trustedProxyNetworks := parseTrustedProxyCIDRs(opts.TrustedProxyCIDRs)
 	allSecrets := append([]string(nil), opts.RedactionSecrets...)
+	if webhookNotifier != nil {
+		allSecrets = append(allSecrets, webhookNotifier.SecretValues()...)
+	}
 	barkSecrets := append(notifier.ExtractBarkURLSecrets(opts.BarkURL), opts.BarkEncryptionKey, opts.BarkEncryptionIV)
 	barkSecrets = append(barkSecrets, opts.BarkDeviceKeys...)
+	barkSecrets = append(barkSecrets, notifier.ExtractWebhookURLSecrets(opts.BarkProxyURL)...)
+	if opts.Bark != nil {
+		barkSecrets = append(barkSecrets, opts.Bark.SecretValues()...)
+	}
 	for _, secret := range barkSecrets {
 		if strings.TrimSpace(secret) != "" {
 			allSecrets = append(allSecrets, secret)
@@ -1196,4 +1204,35 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]bool{"signed_out": true})
+}
+
+func (s *Server) currentRedactor() *sanitizer.Redactor {
+	if s == nil {
+		return sanitizer.DefaultRedactor()
+	}
+	s.redactorMu.RLock()
+	redactor := s.redactor
+	s.redactorMu.RUnlock()
+	if redactor != nil {
+		return redactor
+	}
+	return sanitizer.DefaultRedactor()
+}
+
+func (s *Server) refreshRedactor() {
+	if s == nil {
+		return
+	}
+	s.redactorMu.Lock()
+	secrets := append([]string(nil), s.redactionSecrets...)
+	if s.notifier != nil {
+		secrets = append(secrets, s.notifier.SecretValues()...)
+	}
+	if s.bark != nil {
+		secrets = append(secrets, s.bark.SecretValues()...)
+	}
+	redactor := sanitizer.RedactorForSecrets(secrets...)
+	s.redactor = redactor
+	s.redactorMu.Unlock()
+	sanitizer.ConfigureDefaultRedactor(secrets...)
 }

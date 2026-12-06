@@ -2,6 +2,7 @@ package notifier
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -162,5 +163,45 @@ func TestWebhookNotifierAllowsLoopbackFixture(t *testing.T) {
 	}
 	if err := notifier.SendTestNotification(context.Background(), ""); err != nil {
 		t.Fatalf("SendTestNotification(loopback) error = %v", err)
+	}
+}
+
+func TestWebhookErrorPathsAndSetWebhookURLUpdateRedactor(t *testing.T) {
+	const (
+		initialSecret = "initial-webhook-secret-1111"
+		updatedSecret = "updated-webhook-secret-9999"
+		adhocSecret   = "adhoc-webhook-secret-8888"
+		querySecret   = "query-webhook-secret-7777"
+	)
+	n := NewWebhookNotifier("https://hooks.slack.com/services/T1/B1/"+initialSecret, "https://sre.example.test")
+	n.client = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("transport failed for " + req.URL.String())
+		}),
+	}
+
+	if err := n.SetWebhookURL("https://discord.com/api/webhooks/987654321/" + updatedSecret); err != nil {
+		t.Fatalf("SetWebhookURL() error = %v", err)
+	}
+	if got := n.GetWebhookURL(); strings.Contains(got, updatedSecret) {
+		t.Fatalf("GetWebhookURL() leaked updated secret: %q", got)
+	}
+	err := n.SendTestNotification(context.Background(), "")
+	if err == nil {
+		t.Fatal("expected SendTestNotification failure")
+	}
+	if strings.Contains(err.Error(), updatedSecret) {
+		t.Fatalf("SendTestNotification error leaked updated secret: %s", err.Error())
+	}
+
+	adhocURL := "https://custom.hook.example/" + adhocSecret + "?token=" + querySecret
+	err = n.SendTestNotification(context.Background(), adhocURL)
+	if err == nil {
+		t.Fatal("expected adhoc SendTestNotification failure")
+	}
+	for _, secret := range []string{adhocSecret, querySecret} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("adhoc SendTestNotification error leaked %q: %s", secret, err.Error())
+		}
 	}
 }
