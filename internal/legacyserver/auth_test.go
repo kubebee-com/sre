@@ -1210,41 +1210,43 @@ func TestShutdownTimeoutRetainsLifecycleUntilActiveHandlerStops(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("first Start() did not finish after handler cleanup")
 	}
+	verifyRetryStartsAndStopsCleanly := func(resultCh <-chan error, cancel context.CancelFunc) {
+		select {
+		case <-secondServeReached:
+		case <-time.After(time.Second):
+			t.Fatal("retry Start() did not reach the new generation after handler cleanup")
+		}
+		readyDeadline := time.Now().Add(2 * time.Second)
+		for !s.ready.Load() && time.Now().Before(readyDeadline) {
+			select {
+			case err := <-resultCh:
+				t.Fatalf("retry Start() exited before becoming ready: %v", err)
+			default:
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !s.ready.Load() {
+			t.Fatal("retry Start() did not become ready after reaching Serve")
+		}
+		cancel()
+		select {
+		case err := <-resultCh:
+			if err != nil {
+				t.Fatalf("retry Start() error = %v, want nil", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("retry Start() did not stop after cancellation")
+		}
+	}
 	if secondCompleted {
 		thirdCtx, cancelThird := context.WithCancel(context.Background())
 		thirdResult := make(chan error, 1)
 		go func() {
 			thirdResult <- s.Start(thirdCtx)
 		}()
-		select {
-		case <-secondServeReached:
-		case <-time.After(time.Second):
-			t.Fatal("retry Start() did not reach the new generation after handler cleanup")
-		}
-		cancelThird()
-		select {
-		case err := <-thirdResult:
-			if err != nil {
-				t.Fatalf("retry Start() error = %v, want nil", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("retry Start() did not stop after cancellation")
-		}
+		verifyRetryStartsAndStopsCleanly(thirdResult, cancelThird)
 	} else {
-		select {
-		case <-secondServeReached:
-		case <-time.After(time.Second):
-			t.Fatal("retry Start() did not reach the new generation after handler cleanup")
-		}
-		cancelSecond()
-		select {
-		case err := <-secondResult:
-			if err != nil {
-				t.Fatalf("retry Start() error = %v, want nil", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("retry Start() did not stop after cancellation")
-		}
+		verifyRetryStartsAndStopsCleanly(secondResult, cancelSecond)
 	}
 	select {
 	case <-requestResult:
