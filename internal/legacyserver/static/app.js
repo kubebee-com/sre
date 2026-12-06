@@ -5,6 +5,7 @@ let activeIssues = [];
 let cleanablePods = [];
 let activeProposalID = '';
 let activeProposalDetail = null;
+let lastModalTrigger = null;
 let agentSolverState = { enabled: false, defaultHarness: 'codex', harnesses: ['codex', 'agy'], runtimeClass: 'gvisor', mode: 'k8s-job' };
 const API_TOKEN_STORAGE_KEY = 'sre-agent-api-token';
 const THEME_STORAGE_KEY = 'sre-dashboard-theme';
@@ -57,6 +58,13 @@ function initializeDashboard() {
       if (targetID) {
         switchTab('approvals');
         openProposalDetail(targetID, { syncURL: false });
+      }
+    });
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        refreshActiveTab();
       }
     });
   }
@@ -404,10 +412,16 @@ function switchTab(tab) {
     const tabBtn = document.getElementById(`tab-${t}`);
     if (t === tab) {
       if (el) el.classList.remove('hidden');
-      if (tabBtn) tabBtn.classList.add('active');
+      if (tabBtn) {
+        tabBtn.classList.add('active');
+        if (typeof tabBtn.setAttribute === 'function') tabBtn.setAttribute('aria-selected', 'true');
+      }
     } else {
       if (el) el.classList.add('hidden');
-      if (tabBtn) tabBtn.classList.remove('active');
+      if (tabBtn) {
+        tabBtn.classList.remove('active');
+        if (typeof tabBtn.setAttribute === 'function') tabBtn.setAttribute('aria-selected', 'false');
+      }
     }
   });
   document.querySelectorAll('#global-nav [data-action="nav-section"], #left-nav [data-action="nav-section"]').forEach(button => {
@@ -420,6 +434,7 @@ function switchTab(tab) {
 }
 
 function refreshActiveTab() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   loadStatus();
   if (currentTab === 'approvals') loadProposals();
   if (currentTab === 'anomalies') loadIssues();
@@ -1538,13 +1553,14 @@ function showLogsModal(title, content) {
   const titleElement = document.getElementById('modal-title');
   const contentElement = document.getElementById('modal-content');
   if (!modal || !titleElement || !contentElement) return;
+  lastModalTrigger = (typeof document !== 'undefined' && document.activeElement instanceof Element) ? document.activeElement : null;
   titleElement.textContent = title || 'Resource Logs';
   contentElement.textContent = content || 'No sanitized logs were collected.';
   modal.classList.remove('hidden');
   modal.setAttribute('aria-hidden', 'false');
   document.body.classList.add('dashboard-modal-open');
-  const closeButton = modal.querySelector('[data-action="close-modal"]');
-  if (closeButton) closeButton.focus();
+  const closeButton = typeof modal.querySelector === 'function' ? modal.querySelector('[data-action="close-modal"]') : null;
+  if (closeButton && typeof closeButton.focus === 'function') closeButton.focus();
 }
 
 function closeModal() {
@@ -1553,6 +1569,10 @@ function closeModal() {
   modal.classList.add('hidden');
   modal.setAttribute('aria-hidden', 'true');
   document.body.classList.remove('dashboard-modal-open');
+  if (lastModalTrigger && typeof lastModalTrigger.focus === 'function') {
+    lastModalTrigger.focus();
+  }
+  lastModalTrigger = null;
 }
 
 function getSeverityBadge(severity) {

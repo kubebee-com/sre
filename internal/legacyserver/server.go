@@ -23,11 +23,28 @@ import (
 	"github.com/kubebee-com/sre/pkg/scanner"
 	"github.com/kubebee-com/sre/pkg/scanplan"
 	triagepkg "github.com/kubebee-com/sre/pkg/triage"
+	"github.com/kubebee-com/sre/pkg/webhttp"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 //go:embed static/*
 var staticFS embed.FS
+
+var (
+	legacyDashboardCSPOnce  sync.Once
+	legacyDashboardCSPValue string
+)
+
+func legacyDashboardCSP() string {
+	legacyDashboardCSPOnce.Do(func() {
+		indexHTML, _ := staticFS.ReadFile("static/index.html")
+		bootstrapHTML, _ := staticFS.ReadFile("static/bootstrap.html")
+		appJS, _ := staticFS.ReadFile("static/app.js")
+		hashes := webhttp.InlineScriptSHA256Sources([][]byte{bootstrapHTML, indexHTML}, appJS)
+		legacyDashboardCSPValue = webhttp.BuildStrictDashboardCSP(hashes)
+	})
+	return legacyDashboardCSPValue
+}
 
 type ServerOptions struct {
 	Playbooks                *playbook.Service
@@ -837,7 +854,7 @@ func (s *Server) newHandler() (http.Handler, error) {
 	mux.HandleFunc("/static/index.html", func(w http.ResponseWriter, r *http.Request) {
 		serveEmbeddedHTML(w, r, "static/index.html")
 	})
-	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticContent))))
+	mux.Handle("/static/", http.StripPrefix("/static/", webhttp.NewEmbeddedStaticHandler(staticContent, "private, no-cache", "Authorization", "Cookie")))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		_, isProposalDeepLink := isProposalDeepLinkPath(r.URL.Path)
 		if r.URL.Path != "/" && (!isProposalDeepLink || (r.Method != http.MethodGet && r.Method != http.MethodHead)) {
@@ -853,7 +870,9 @@ func (s *Server) newHandler() (http.Handler, error) {
 		serveEmbeddedHTML(w, r, page)
 	})
 
-	return s.structuredAPIErrorMiddleware(s.boundaryMiddleware(mux)), nil
+	handler := s.structuredAPIErrorMiddleware(s.boundaryMiddleware(mux))
+	handler = webhttp.SecurityHeadersMiddleware(legacyDashboardCSP(), handler)
+	return webhttp.GzipMiddleware(handler), nil
 }
 
 func (s *Server) structuredAPIErrorMiddleware(next http.Handler) http.Handler {
@@ -862,6 +881,7 @@ func (s *Server) structuredAPIErrorMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		webhttp.NoStoreIfUnset(w)
 		capture := &apiErrorCaptureWriter{ResponseWriter: w}
 		next.ServeHTTP(capture, r)
 		capture.finish(s)
@@ -941,11 +961,11 @@ func serveEmbeddedHTML(w http.ResponseWriter, r *http.Request, page string) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	if r.Method == http.MethodGet {
-		_, _ = w.Write(content)
+	cacheControl := "private, no-cache"
+	if page == "static/bootstrap.html" {
+		cacheControl = "no-store"
 	}
+	webhttp.ServeBytes(w, r, "text/html; charset=utf-8", cacheControl, []string{"Authorization", "Cookie"}, content)
 }
 
 func (s *Server) UpdateScanResults(issues []*scanner.Issue) {

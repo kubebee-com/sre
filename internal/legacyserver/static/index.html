@@ -3,7 +3,13 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Kubebee SRE Agent dashboard for Kubernetes cluster anomaly triage, AI-assisted root-cause analysis, and audited remediation approvals.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f8fb">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d1117">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2310b981' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3C/svg%3E">
   <title>Kubebee SRE Agent — Autonomous Cluster Triage & Remediation</title>
+  <script>try{var _t=localStorage.getItem('sre-dashboard-theme');if(_t==='light'||_t==='dark'||_t==='system'){document.documentElement.dataset.theme=_t;}}catch(_){}</script>
   <style>
     body { background-color: #0d1117; color: #c9d1d9; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
     .card { background-color: #161b22; border: 1px solid #30363d; border-radius: 8px; }
@@ -445,10 +451,20 @@
       .dashboard-tabs { gap: 10px; }
       .dashboard-tabs button { white-space: nowrap; }
     }
-    html { color-scheme: light; }
+    html { color-scheme: light; scrollbar-gutter: stable; }
     html[data-theme="dark"] { color-scheme: dark; }
     @media (prefers-color-scheme: dark) {
     html[data-theme="system"] { color-scheme: dark; }
+    }
+    .skip-link { position: absolute; left: -9999px; top: auto; width: 1px; height: 1px; overflow: hidden; }
+    .skip-link:focus-visible { position: fixed; left: 12px; top: 12px; width: auto; height: auto; overflow: visible; padding: 8px 14px; border-radius: 6px; background: var(--blue); color: #fff; font-weight: 600; z-index: 100; outline: 2px solid #fff; outline-offset: 2px; text-decoration: none; }
+    :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+    button, select, summary, a { touch-action: manipulation; }
+    #stat-issues, #stat-pending, #stat-completed, #stat-analyzers, #overview-critical, #overview-high, #overview-evidence, #overview-review, .nav-count, #tab-badge-pending, #metric-error-count, #metric-scan-errors, #metric-analyzer-errors, #metric-provider-errors, #metric-token-prompt, #metric-token-completion, #metric-token-total, table { font-variant-numeric: tabular-nums; }
+    #issues-container > .card, #proposals-container > .card, #analyzers-grid > .card, #playbook-catalog > .card { content-visibility: auto; contain-intrinsic-size: auto 96px; }
+    @media (prefers-reduced-motion: reduce) {
+      #scan-spinner[aria-busy="true"] { animation: none !important; }
+      .transition { transition: none !important; }
     }
     body { background: var(--page-bg); color: var(--ink); }
     body > header .text-gray-400 { color: var(--utility-muted) !important; }
@@ -460,7 +476,7 @@
     .workspace-layout .text-gray-200 { color: var(--utility-primary) !important; }
     .workspace-layout .text-gray-300 { color: var(--utility-secondary) !important; }
     .workspace-layout .text-gray-400 { color: var(--utility-muted) !important; }
-    .workspace-layout .text-gray-500 { color: var(--utility-faint) !important; }
+    .workspace-layout .text-gray-500, .workspace-layout .text-gray-600 { color: var(--utility-faint) !important; }
     .workspace-layout .text-blue-400 { color: var(--info-text) !important; }
     .workspace-layout .text-amber-300, .workspace-layout .text-amber-400 { color: var(--warning-text) !important; }
     .workspace-layout .text-emerald-400 { color: var(--success-text) !important; }
@@ -484,6 +500,7 @@
   </style>
 </head>
 <body class="min-h-screen flex flex-col">
+  <a href="#main-content" class="skip-link">Skip to main content</a>
   <!-- Top Navigation -->
   <header class="border-b border-[#30363d] px-6 py-4 flex items-center justify-between bg-[#161b22] sticky top-0 z-30">
     <div class="flex items-center space-x-3">
@@ -575,7 +592,7 @@
         <button type="button" data-action="nav-section" data-tab="audit"><span>Audit trail</span></button>
       </div>
     </aside>
-    <main class="max-w-7xl w-full mx-auto px-6 py-6 space-y-6 flex-1">
+    <main id="main-content" tabindex="-1" class="max-w-7xl w-full mx-auto px-6 py-6 space-y-6 flex-1">
       <section class="shell-context" id="cluster-context" aria-label="Cluster context">
         <div>
           <p class="uppercase font-semibold">Triage Center / Cluster context</p>
@@ -633,34 +650,34 @@
     </div>
 
     <!-- Navigation Tabs -->
-    <div class="dashboard-tabs border-b border-[#30363d] flex space-x-6 text-sm overflow-x-auto">
-      <button type="button" data-action="nav-section" data-tab="approvals" id="tab-approvals" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition active flex items-center gap-2">
+    <div class="dashboard-tabs border-b border-[#30363d] flex space-x-6 text-sm overflow-x-auto" role="tablist" aria-label="Dashboard sections">
+      <button type="button" role="tab" aria-selected="true" aria-controls="section-approvals" data-action="nav-section" data-tab="approvals" id="tab-approvals" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition active flex items-center gap-2">
         <span aria-hidden="true">Review</span>
         <span>Pending Approvals</span>
         <span id="tab-badge-pending" class="px-1.5 py-0.2 rounded-full text-xs bg-amber-500/20 text-amber-300 font-mono hidden">0</span>
       </button>
-      <button type="button" data-action="nav-section" data-tab="anomalies" id="tab-anomalies" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
+      <button type="button" role="tab" aria-selected="false" aria-controls="section-anomalies" data-action="nav-section" data-tab="anomalies" id="tab-anomalies" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
         <span aria-hidden="true">!</span>
         <span>Cluster Anomalies</span>
       </button>
-      <button type="button" data-action="nav-section" data-tab="metrics" id="tab-metrics" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
+      <button type="button" role="tab" aria-selected="false" aria-controls="section-metrics" data-action="nav-section" data-tab="metrics" id="tab-metrics" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
         <span aria-hidden="true">M</span>
         <span>Metrics</span>
       </button>
-      <button type="button" data-action="nav-section" data-tab="analyzers" id="tab-analyzers" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
+      <button type="button" role="tab" aria-selected="false" aria-controls="section-analyzers" data-action="nav-section" data-tab="analyzers" id="tab-analyzers" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
         <span aria-hidden="true">A</span>
         <span>Analyzers Matrix</span>
       </button>
-      <button type="button" data-action="nav-section" data-tab="hygiene" id="tab-hygiene" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
+      <button type="button" role="tab" aria-selected="false" aria-controls="section-hygiene" data-action="nav-section" data-tab="hygiene" id="tab-hygiene" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
         <span aria-hidden="true">H</span>
         <span>Pod Hygiene & Cleanup</span>
       </button>
-      <button type="button" data-action="nav-section" data-tab="chat" id="tab-chat" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
+      <button type="button" role="tab" aria-selected="false" aria-controls="section-chat" data-action="nav-section" data-tab="chat" id="tab-chat" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
         <span aria-hidden="true">AI</span>
         <span>SRE AI Assistant</span>
       </button>
-      <button data-action="playbook-tab" id="tab-playbooks" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition">Playbooks</button>
-      <button type="button" data-action="nav-section" data-tab="settings" id="tab-settings" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
+      <button type="button" role="tab" aria-selected="false" aria-controls="section-playbooks" data-action="playbook-tab" id="tab-playbooks" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition">Playbooks</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="section-settings" data-action="nav-section" data-tab="settings" id="tab-settings" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
         <span aria-hidden="true">G</span>
         <span>Settings</span>
       </button>
@@ -674,7 +691,7 @@
           <p class="text-xs text-gray-400">Human-in-the-Loop: No write actions will execute without explicit SRE authorization.</p>
         </div>
         <div class="flex items-center gap-2">
-          <select id="proposal-group-filter" data-action="proposal-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
+          <select id="proposal-group-filter" aria-label="Filter proposals by category" data-action="proposal-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
             <option value="">All Categories</option>
             <option value="Vulnerability">🛡️ Vulnerability</option>
             <option value="Upgrade">🚀 Upgrade</option>
@@ -682,7 +699,7 @@
             <option value="Errors">⚠️ Errors</option>
             <option value="Improvement">💡 Improvement</option>
           </select>
-          <select id="proposal-status-filter" data-action="proposal-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
+          <select id="proposal-status-filter" aria-label="Filter proposals by status" data-action="proposal-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
             <option value="">All statuses</option>
             <option value="PENDING_APPROVAL">Pending approval</option>
             <option value="SUGGESTED">Suggested (Re-investigating)</option>
@@ -721,8 +738,8 @@
           <p class="text-xs text-gray-400">Telemetry aggregated from pods, nodes, PVCs, services, and workloads.</p>
         </div>
         <div class="flex items-center gap-2">
-          <input type="text" id="filter-search" data-action="issue-filter" placeholder="Search name/namespace..." class="px-3 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500 w-48">
-          <select id="filter-group" data-action="issue-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
+          <input type="text" id="filter-search" aria-label="Search anomalies by name or namespace" data-action="issue-filter" placeholder="Search name/namespace..." class="px-3 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500 w-48">
+          <select id="filter-group" aria-label="Filter anomalies by category" data-action="issue-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
             <option value="">All Categories</option>
             <option value="Vulnerability">🛡️ Vulnerability</option>
             <option value="Upgrade">🚀 Upgrade</option>
@@ -730,10 +747,10 @@
             <option value="Errors">⚠️ Errors</option>
             <option value="Improvement">💡 Improvement</option>
           </select>
-          <select id="filter-category" data-action="issue-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
+          <select id="filter-category" aria-label="Filter anomalies by issue type" data-action="issue-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
             <option value="">All Issue Types</option>
           </select>
-          <select id="filter-severity" data-action="issue-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
+          <select id="filter-severity" aria-label="Filter anomalies by severity" data-action="issue-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
             <option value="">All Severities</option>
             <option value="CRITICAL">Critical</option>
             <option value="HIGH">High</option>
@@ -870,13 +887,13 @@
           <table class="w-full text-left text-xs">
             <thead class="bg-[#21262d] text-gray-400 uppercase tracking-wider font-semibold">
               <tr>
-                <th class="p-3 w-10"><input type="checkbox" id="check-all-pods" data-action="toggle-pods"></th>
-                <th class="p-3">Namespace</th>
-                <th class="p-3">Pod Name</th>
-                <th class="p-3">Phase / Reason</th>
-                <th class="p-3">Restarts</th>
-                <th class="p-3">Age</th>
-                <th class="p-3 text-right">Action</th>
+                <th scope="col" class="p-3 w-10"><input type="checkbox" id="check-all-pods" aria-label="Select all cleanable pods" data-action="toggle-pods"></th>
+                <th scope="col" class="p-3">Namespace</th>
+                <th scope="col" class="p-3">Pod Name</th>
+                <th scope="col" class="p-3">Phase / Reason</th>
+                <th scope="col" class="p-3">Restarts</th>
+                <th scope="col" class="p-3">Age</th>
+                <th scope="col" class="p-3 text-right">Action</th>
               </tr>
             </thead>
             <tbody id="cleanable-pods-tbody" class="divide-y divide-[#30363d]">
@@ -903,7 +920,7 @@
           </div>
         </div>
         <div class="p-3 border-t border-[#30363d] bg-[#161b22] flex gap-2">
-          <input type="text" id="chat-input" data-action="chat-input" placeholder="Ask SRE AI about a cluster issue..." class="flex-1 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+          <input type="text" id="chat-input" aria-label="Ask SRE AI about a cluster issue" data-action="chat-input" placeholder="Ask SRE AI about a cluster issue..." class="flex-1 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
           <button type="button" data-action="chat-send" id="btn-chat-send" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-md transition flex items-center gap-1.5">
             <span>Send</span>
             <span aria-hidden="true">-></span>
@@ -1069,7 +1086,7 @@
         <h3 class="text-sm font-semibold text-white">Configure Incoming Webhook URL</h3>
         <p class="text-xs text-gray-400">Paste your Slack, Discord, or Microsoft Teams webhook endpoint below:</p>
         <div class="flex gap-2">
-          <input type="password" id="settings-webhook-url" autocomplete="off" placeholder="https://hooks.slack.com/services/... or https://discord.com/api/webhooks/..." class="flex-1 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+          <input type="password" id="settings-webhook-url" aria-label="Incoming webhook URL" autocomplete="off" placeholder="https://hooks.slack.com/services/... or https://discord.com/api/webhooks/..." class="flex-1 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
           <button type="button" data-action="save-webhook" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-md transition">Save</button>
         </div>
         <div>
@@ -1198,6 +1215,7 @@
     }
 
     let cachedDashboardAuthConfig = null;
+    let cachedDashboardAuthMePromise = null;
     async function dashboardGetAuthConfig() {
       if (cachedDashboardAuthConfig) return cachedDashboardAuthConfig;
       try {
@@ -1210,24 +1228,29 @@
       return null;
     }
 
+    function dashboardFetchAuthMe() {
+      if (cachedDashboardAuthMePromise) return cachedDashboardAuthMePromise;
+      const token = dashboardGetStoredToken();
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      cachedDashboardAuthMePromise = fetch('/api/auth/me', { credentials: 'same-origin', headers })
+        .then(res => (res.ok ? res.json() : null))
+        .catch(() => null);
+      return cachedDashboardAuthMePromise;
+    }
+
     async function dashboardCheckUser() {
       try {
-        const token = dashboardGetStoredToken();
-        const headers = token ? { Authorization: `Bearer ${token}` } : {};
-        const res = await fetch('/api/auth/me', { credentials: 'same-origin', headers });
-        if (res.ok) {
-          const data = await res.json();
-          if (data.authenticated) {
-            try {
-              sessionStorage.removeItem('sre-oidc-auto-attempted');
-            } catch (err) {}
-            const badge = document.getElementById('user-badge');
-            const nameEl = document.getElementById('user-name');
-            if (badge && nameEl) {
-              nameEl.textContent = data.email || data.preferred_username || data.name || data.actor;
-              badge.classList.remove('hidden');
-              badge.classList.add('flex');
-            }
+        const data = await dashboardFetchAuthMe();
+        if (data && data.authenticated) {
+          try {
+            sessionStorage.removeItem('sre-oidc-auto-attempted');
+          } catch (err) {}
+          const badge = document.getElementById('user-badge');
+          const nameEl = document.getElementById('user-name');
+          if (badge && nameEl) {
+            nameEl.textContent = data.email || data.preferred_username || data.name || data.actor;
+            badge.classList.remove('hidden');
+            badge.classList.add('flex');
           }
         }
       } catch (e) {}
@@ -1235,6 +1258,7 @@
 
     async function dashboardLoadApp() {
       if (dashboardScriptLoaded) {
+        cachedDashboardAuthMePromise = null;
         await dashboardCheckUser();
         return true;
       }
@@ -1243,6 +1267,7 @@
       dashboardScriptPromise = (async () => {
         const token = dashboardGetStoredToken();
         const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        const mePromise = dashboardFetchAuthMe();
         const response = await fetch('/static/app.js', { credentials: 'same-origin', headers });
         if (response.status === 401) {
           dashboardShowLogin('Authentication required to load the dashboard.');
@@ -1250,10 +1275,12 @@
         }
         if (!response.ok) throw new Error('dashboard script request failed');
 
+        const scriptText = await response.text();
         const script = document.createElement('script');
-        script.textContent = await response.text();
+        script.textContent = scriptText;
         document.body.appendChild(script);
         dashboardScriptLoaded = true;
+        await mePromise;
         await dashboardCheckUser();
         return true;
       })().catch(() => {

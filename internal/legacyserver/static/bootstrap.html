@@ -3,6 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Sign in to Kubebee SRE Agent for autonomous Kubernetes cluster triage and remediation.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0d1117">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2310b981' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3C/svg%3E">
   <title>Kubebee SRE Agent — Sign in</title>
   <style>
     :root { color-scheme: dark; }
@@ -13,32 +17,35 @@
     label { display: block; margin-bottom: 0.5rem; color: #c9d1d9; font-size: 0.75rem; font-weight: 600; }
     input { box-sizing: border-box; width: 100%; padding: 0.625rem 0.75rem; border: 1px solid #30363d; border-radius: 6px; background: #0d1117; color: #f0f6fc; font-size: 0.875rem; }
     input:focus { outline: 2px solid #388bfd; outline-offset: 1px; }
-    button, .sso-btn { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem; width: 100%; padding: 0.625rem 0.75rem; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; font-size: 0.875rem; font-weight: 600; text-decoration: none; }
+    button, .sso-btn { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem; width: 100%; padding: 0.625rem 0.75rem; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; font-size: 0.875rem; font-weight: 600; text-decoration: none; touch-action: manipulation; }
     button:hover, .sso-btn:hover { background: #3b82f6; }
+    button:focus-visible, .sso-btn:focus-visible { outline: 2px solid #58a6ff; outline-offset: 2px; }
     button:disabled { cursor: wait; opacity: 0.7; }
     .divider { display: flex; align-items: center; text-align: center; margin: 1.25rem 0; color: #8b949e; font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; }
     .divider::before, .divider::after { content: ''; flex: 1; border-bottom: 1px solid #30363d; }
     .divider:not(:empty)::before { margin-right: .75em; }
     .divider:not(:empty)::after { margin-left: .75em; }
     .hidden { display: none !important; }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
   </style>
 </head>
 <body>
   <main>
     <div style="display: flex; align-items: center; gap: 0.75rem; margin-bottom: 1.25rem;">
-      <div style="width: 2.25rem; height: 2.25rem; border-radius: 6px; background: rgba(16, 185, 129, 0.15); border: 1px solid #10b981; display: flex; align-items: center; justify-content: center; color: #10b981;">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+      <div style="width: 2.25rem; height: 2.25rem; flex: 0 0 auto; border-radius: 6px; background: rgba(16, 185, 129, 0.15); border: 1px solid #10b981; display: flex; align-items: center; justify-content: center; color: #10b981;">
+        <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
       </div>
       <div>
         <h1 style="margin: 0; font-size: 1.125rem; color: #fff;">Kubebee SRE Agent</h1>
-        <div style="font-size: 0.75rem; color: #8b949e;">Autonomous Cluster Triage & Remediation</div>
+        <div style="font-size: 0.75rem; color: #8b949e;">Autonomous Cluster Triage &amp; Remediation</div>
       </div>
     </div>
     <p id="bootstrap-message" aria-live="polite">Sign in to access the cluster dashboard.</p>
+    <noscript><p>JavaScript is required to load the dashboard or complete single sign-on.</p></noscript>
     
     <div id="sso-container" class="hidden">
       <a href="/auth/login" id="sso-button" class="sso-btn">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path><polyline points="10 17 15 12 10 7"></polyline><line x1="15" y1="12" x2="3" y2="12"></line></svg>
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path><polyline points="10 17 15 12 10 7"></polyline><line x1="15" y1="12" x2="3" y2="12"></line></svg>
         <span id="sso-btn-text">Sign in with Keycloak SSO</span>
       </a>
       <div class="divider">or enter API token</div>

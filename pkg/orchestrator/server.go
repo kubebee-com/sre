@@ -15,6 +15,7 @@ import (
 	"github.com/kubebee-com/sre/pkg/investigation"
 	"github.com/kubebee-com/sre/pkg/messaging"
 	"github.com/kubebee-com/sre/pkg/storage/postgres"
+	"github.com/kubebee-com/sre/pkg/webhttp"
 	"golang.org/x/oauth2"
 	"io/fs"
 	"net/http"
@@ -144,7 +145,7 @@ func New(config Config) (*Server, error) {
 	mux.HandleFunc("POST /api/incidents/{incident}/feedback", s.submitFeedback)
 	mux.HandleFunc("GET /api/incidents/{incident}/items/{item}/feedback", s.feedbackHistory)
 	files, _ := fs.Sub(assets, "static")
-	static := http.FileServer(http.FS(files))
+	static := webhttp.NewEmbeddedStaticHandler(files, "public, no-cache")
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			http.NotFound(w, r)
@@ -152,7 +153,7 @@ func New(config Config) (*Server, error) {
 		}
 		static.ServeHTTP(w, r)
 	})
-	s.handler = mux
+	s.handler = webhttp.GzipMiddleware(mux)
 	return s, nil
 }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -163,10 +164,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "request capacity reached")
 		return
 	}
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Cache-Control", "no-store")
+	webhttp.SetSecurityHeaders(
+		w.Header(),
+		"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+	)
+	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/auth/") || strings.HasPrefix(r.URL.Path, "/agent/") || strings.HasPrefix(r.URL.Path, "/channels/") {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if origin := r.Header.Get("Origin"); origin != "" && origin != strings.TrimRight(s.config.PublicURL, "/") {
 		writeError(w, 403, "origin denied")
 		return

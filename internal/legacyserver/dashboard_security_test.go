@@ -1,11 +1,17 @@
 package legacyserver
 
 import (
+	"compress/gzip"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/kubebee-com/sre/pkg/webhttp"
 )
 
 func TestDashboardIssuePayloadCannotBecomeInlineJavaScript(t *testing.T) {
@@ -329,4 +335,130 @@ func dashboardElementMarkup(t *testing.T, html string, openStart, openEnd int, t
 
 	t.Fatalf("dashboard <%s> element is not closed", tagName)
 	return ""
+}
+
+func TestDashboardModernWebSpecHeadersCompressionETagAndA11y(t *testing.T) {
+	indexBytes, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	bootstrapBytes, err := staticFS.ReadFile("static/bootstrap.html")
+	if err != nil {
+		t.Fatalf("read embedded bootstrap.html: %v", err)
+	}
+	appBytes, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+
+	indexText := string(indexBytes)
+	bootstrapText := string(bootstrapBytes)
+	appText := string(appBytes)
+
+	for _, marker := range []string{
+		`<meta name="description"`,
+		`<meta name="color-scheme"`,
+		`<meta name="theme-color"`,
+		`<link rel="icon" type="image/svg+xml"`,
+		`href="#main-content"`,
+		`id="main-content"`,
+		`scrollbar-gutter: stable`,
+		`font-variant-numeric: tabular-nums`,
+		`content-visibility: auto`,
+		`@media (prefers-reduced-motion: reduce)`,
+		`role="tablist"`,
+		`role="tab"`,
+		`scope="col"`,
+	} {
+		if !strings.Contains(indexText, marker) {
+			t.Errorf("dashboard index.html missing modern web spec marker %q", marker)
+		}
+	}
+	for _, marker := range []string{
+		`<meta name="description"`,
+		`<meta name="color-scheme"`,
+		`<meta name="theme-color"`,
+		`<link rel="icon" type="image/svg+xml"`,
+		`@media (prefers-reduced-motion: reduce)`,
+	} {
+		if !strings.Contains(bootstrapText, marker) {
+			t.Errorf("bootstrap.html missing modern web spec marker %q", marker)
+		}
+	}
+	if !strings.Contains(appText, `visibilityState`) || !strings.Contains(appText, `visibilitychange`) {
+		t.Error("app.js should honor the Page Visibility API to avoid background polling")
+	}
+
+	s := NewServer(0, nil, nil, nil, nil, ServerOptions{APIToken: testAPIToken})
+	h := testHandler(t, s)
+
+	// Unauthenticated root serves bootstrap.html with no-store + strict CSP + security headers.
+	reqRoot := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqRoot.RemoteAddr = "192.0.2.10:1234"
+	reqRoot.Header.Set("Accept-Encoding", "gzip")
+	rrRoot := httptest.NewRecorder()
+	h.ServeHTTP(rrRoot, reqRoot)
+	if rrRoot.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", rrRoot.Code)
+	}
+	if rrRoot.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("GET / bootstrap Cache-Control = %q, want no-store", rrRoot.Header().Get("Cache-Control"))
+	}
+	if rrRoot.Header().Get("Content-Encoding") != "gzip" {
+		t.Errorf("GET / Content-Encoding = %q, want gzip", rrRoot.Header().Get("Content-Encoding"))
+	}
+	if rrRoot.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("missing X-Content-Type-Options: nosniff")
+	}
+	if rrRoot.Header().Get("X-Frame-Options") != "DENY" {
+		t.Errorf("missing X-Frame-Options: DENY")
+	}
+	csp := rrRoot.Header().Get("Content-Security-Policy")
+	scriptHashes := webhttp.InlineScriptSHA256Sources([][]byte{bootstrapBytes, indexBytes}, appBytes)
+	for _, hash := range scriptHashes {
+		if !strings.Contains(csp, hash) {
+			t.Errorf("CSP missing expected script hash %s: %s", hash, csp)
+		}
+	}
+	scriptDirective := strings.SplitN(strings.SplitN(csp, "script-src ", 2)[1], ";", 2)[0]
+	if strings.Contains(scriptDirective, "unsafe-inline") {
+		t.Errorf("script-src must not permit unsafe-inline: %s", scriptDirective)
+	}
+
+	// Authenticated /static/app.js returns gzip + ETag + 304 Not Modified on revalidation.
+	reqJS := httptest.NewRequest(http.MethodGet, "/static/app.js", nil)
+	reqJS.RemoteAddr = "192.0.2.10:1234"
+	reqJS.Header.Set("Authorization", "Bearer "+testAPIToken)
+	reqJS.Header.Set("Accept-Encoding", "gzip")
+	rrJS := httptest.NewRecorder()
+	h.ServeHTTP(rrJS, reqJS)
+	if rrJS.Code != http.StatusOK {
+		t.Fatalf("GET /static/app.js status = %d, want 200", rrJS.Code)
+	}
+	etag := rrJS.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("GET /static/app.js missing ETag")
+	}
+	if cc := rrJS.Header().Get("Cache-Control"); cc != "private, no-cache" {
+		t.Errorf("GET /static/app.js Cache-Control = %q, want private, no-cache", cc)
+	}
+	gr, err := gzip.NewReader(rrJS.Body)
+	if err != nil {
+		t.Fatalf("gzip reader /static/app.js: %v", err)
+	}
+	decoded, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || len(decoded) != len(appBytes) {
+		t.Fatalf("decoded /static/app.js len = %d, want %d (err=%v)", len(decoded), len(appBytes), err)
+	}
+
+	reqJS304 := httptest.NewRequest(http.MethodGet, "/static/app.js", nil)
+	reqJS304.RemoteAddr = "192.0.2.10:1234"
+	reqJS304.Header.Set("Authorization", "Bearer "+testAPIToken)
+	reqJS304.Header.Set("If-None-Match", etag)
+	rrJS304 := httptest.NewRecorder()
+	h.ServeHTTP(rrJS304, reqJS304)
+	if rrJS304.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET /static/app.js status = %d, want 304", rrJS304.Code)
+	}
 }
