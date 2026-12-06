@@ -886,3 +886,51 @@ func TestResolveConfigBarkAndAgentSolverPrecedence(t *testing.T) {
 		t.Fatalf("ResolveConfig() unexpected Bark resolution: %#v", resolved)
 	}
 }
+
+func TestResolveConfigAutoPRMultiRepoAndObservability(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	reposJSON := `[{"key":"myk3s","url":"https://github.com/org/myk3s.git","default":true},{"key":"quantvibe","url":"https://github.com/quant-vibe/quantvibe.git"}]`
+	resolved, _, err := ResolveConfig(ResolveOptions{
+		Path: path,
+		Environment: map[string]string{
+			"SRE_AGENT_SOLVER_ENABLED":                "true",
+			"SRE_AGENT_SOLVER_REPOS_JSON":             reposJSON,
+			"SRE_AGENT_SOLVER_DENY_PATHS":             "data/.vault/**,.github/workflows/**",
+			"SRE_AGENT_SOLVER_AUTO_PR_ENABLED":        "true",
+			"SRE_AGENT_SOLVER_AUTO_PR_DRAFT":          "true",
+			"SRE_AGENT_SOLVER_AUTO_PR_MIN_CONFIDENCE": "0.8",
+			"SRE_AGENT_SOLVER_AUTO_PR_MAX_OPEN":       "7",
+			"SRE_AGENT_SOLVER_AUTO_PR_CLOSE_RESOLVED": "true",
+			"SRE_AGENT_SOLVER_AUTO_PR_AUTO_MERGE":     "false",
+			"SRE_AGENT_SOLVER_PROMETHEUS_URL":         "http://monitoring-prometheus.monitoring.svc.cluster.local:9090",
+			"SRE_ALERTMANAGER_URL":                    "http://monitoring-alertmanager.monitoring.svc.cluster.local:9093",
+			"SRE_ALERTMANAGER_WEBHOOK_SECRET":         "am-secret-val",
+			"SRE_GITHUB_APP_ID":                       "12345",
+			"SRE_GITHUB_APP_INSTALLATION_ID":          "67890",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveConfig() error = %v", err)
+	}
+	if !resolved.AgentSolverAutoPREnabled || !resolved.AgentSolverAutoPRDraft || !resolved.AgentSolverAutoPRCloseResolved || resolved.AgentSolverAutoPRAutoMerge {
+		t.Fatalf("unexpected auto-PR booleans: %+v", resolved)
+	}
+	if resolved.AgentSolverAutoPRMinConfidence != 0.8 || resolved.AgentSolverAutoPRMaxOpen != 7 {
+		t.Fatalf("unexpected auto-PR thresholds: minConf=%v maxOpen=%d", resolved.AgentSolverAutoPRMinConfidence, resolved.AgentSolverAutoPRMaxOpen)
+	}
+	if resolved.AgentSolverReposJSON != reposJSON {
+		t.Fatalf("AgentSolverReposJSON = %q, want %q", resolved.AgentSolverReposJSON, reposJSON)
+	}
+	if !reflect.DeepEqual(resolved.AgentSolverDenyPaths, []string{"data/.vault/**", ".github/workflows/**"}) {
+		t.Fatalf("AgentSolverDenyPaths = %#v", resolved.AgentSolverDenyPaths)
+	}
+	if resolved.AgentSolverPrometheusURL != "http://monitoring-prometheus.monitoring.svc.cluster.local:9090" {
+		t.Fatalf("AgentSolverPrometheusURL = %q", resolved.AgentSolverPrometheusURL)
+	}
+	if resolved.AgentSolverAlertmanagerURL != "http://monitoring-alertmanager.monitoring.svc.cluster.local:9093" {
+		t.Fatalf("AgentSolverAlertmanagerURL fallback = %q", resolved.AgentSolverAlertmanagerURL)
+	}
+	if resolved.AlertmanagerWebhookSecret != "am-secret-val" || resolved.GitHubAppID != "12345" || resolved.GitHubAppInstallationID != "67890" {
+		t.Fatalf("unexpected webhook/github app values")
+	}
+}

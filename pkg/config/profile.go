@@ -721,6 +721,34 @@ func ResolveConfig(options ResolveOptions) (*Config, UserConfig, error) {
 	stringValue(&cfg.AgentSolverGitOpsBaseBranch, "agent-solver-gitops-base-branch", DefaultAgentSolverGitOpsBaseBranch, flags, environment, "SRE_AGENT_SOLVER_GITOPS_BASE_BRANCH")
 	stringValue(&cfg.AgentSolverGitOpsBranchPrefix, "agent-solver-gitops-branch-prefix", DefaultAgentSolverGitOpsBranchPrefix, flags, environment, "SRE_AGENT_SOLVER_GITOPS_BRANCH_PREFIX")
 	stringValue(&cfg.AgentSolverGitOpsToken, "agent-solver-gitops-token", "", flags, environment, "SRE_AGENT_SOLVER_GITOPS_TOKEN")
+	stringValue(&cfg.AgentSolverReposJSON, "agent-solver-repos-json", "", flags, environment, "SRE_AGENT_SOLVER_REPOS_JSON")
+	cfg.AgentSolverDenyPaths = listValue(nil, flags, environment, "agent-solver-deny-paths", "SRE_AGENT_SOLVER_DENY_PATHS")
+	if err := boolValue(&cfg.AgentSolverAutoPREnabled, "agent-solver-auto-pr-enabled", false, flags, environment, "SRE_AGENT_SOLVER_AUTO_PR_ENABLED"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	if err := boolValue(&cfg.AgentSolverAutoPRDraft, "agent-solver-auto-pr-draft", true, flags, environment, "SRE_AGENT_SOLVER_AUTO_PR_DRAFT"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	if err := optionalFloatValue(&cfg.AgentSolverAutoPRMinConfidence, "agent-solver-auto-pr-min-confidence", nil, DefaultAgentSolverAutoPRMinConfidence, flags, environment, "SRE_AGENT_SOLVER_AUTO_PR_MIN_CONFIDENCE"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	if err := intValue(&cfg.AgentSolverAutoPRMaxOpen, "agent-solver-auto-pr-max-open", DefaultAgentSolverAutoPRMaxOpen, flags, environment, "SRE_AGENT_SOLVER_AUTO_PR_MAX_OPEN"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	cfg.AgentSolverAutoPRCategories = listValue(nil, flags, environment, "agent-solver-auto-pr-categories", "SRE_AGENT_SOLVER_AUTO_PR_CATEGORIES")
+	if err := boolValue(&cfg.AgentSolverAutoPRCloseResolved, "agent-solver-auto-pr-close-resolved", true, flags, environment, "SRE_AGENT_SOLVER_AUTO_PR_CLOSE_RESOLVED"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	if err := boolValue(&cfg.AgentSolverAutoPRAutoMerge, "agent-solver-auto-pr-auto-merge", false, flags, environment, "SRE_AGENT_SOLVER_AUTO_PR_AUTO_MERGE"); err != nil {
+		return nil, UserConfig{}, err
+	}
+	cfg.AgentSolverAutoPRAutoMergeCats = listValue(splitCSV(DefaultAgentSolverAutoPRAutoMergeCats), flags, environment, "agent-solver-auto-pr-auto-merge-categories", "SRE_AGENT_SOLVER_AUTO_PR_AUTO_MERGE_CATEGORIES")
+	stringValue(&cfg.AgentSolverPrometheusURL, "agent-solver-prometheus-url", "", flags, environment, "SRE_AGENT_SOLVER_PROMETHEUS_URL")
+	stringValue(&cfg.AgentSolverAlertmanagerURL, "agent-solver-alertmanager-url", "", flags, environment, "SRE_AGENT_SOLVER_ALERTMANAGER_URL")
+	stringValue(&cfg.GitHubAppID, "github-app-id", "", flags, environment, "SRE_GITHUB_APP_ID")
+	stringValue(&cfg.GitHubAppInstallationID, "github-app-installation-id", "", flags, environment, "SRE_GITHUB_APP_INSTALLATION_ID")
+	stringValue(&cfg.GitHubAppPrivateKey, "github-app-private-key", "", flags, environment, "SRE_GITHUB_APP_PRIVATE_KEY")
+	stringValue(&cfg.AlertmanagerWebhookSecret, "alertmanager-webhook-secret", "", flags, environment, "SRE_ALERTMANAGER_WEBHOOK_SECRET")
 	if err := durationValue(&cfg.AgentSolverVerifyTimeout, "agent-solver-verify-timeout", DefaultAgentSolverVerifyTimeout.String(), flags, environment, "SRE_AGENT_SOLVER_VERIFY_TIMEOUT"); err != nil {
 		return nil, UserConfig{}, err
 	}
@@ -738,6 +766,15 @@ func ResolveConfig(options ResolveOptions) (*Config, UserConfig, error) {
 	cfg.BarkAllowedHTTPSHosts = listValue(splitCSV(DefaultBarkAllowedHTTPSHosts), flags, environment, "bark-allowed-https-hosts", "SRE_BARK_ALLOWED_HTTPS_HOSTS")
 	cfg.BarkAllowedInternalHosts = listValue(splitCSV(DefaultBarkAllowedInternalHosts), flags, environment, "bark-allowed-internal-hosts", "SRE_BARK_ALLOWED_INTERNAL_HOSTS")
 	stringValue(&cfg.AlertmanagerURL, "alertmanager-url", "", flags, environment, "SRE_ALERTMANAGER_URL")
+	if strings.TrimSpace(cfg.AgentSolverAlertmanagerURL) == "" {
+		cfg.AgentSolverAlertmanagerURL = strings.TrimSpace(cfg.AlertmanagerURL)
+	}
+	if cfg.AgentSolverAutoPRMinConfidence <= 0 || cfg.AgentSolverAutoPRMinConfidence > 1 {
+		cfg.AgentSolverAutoPRMinConfidence = DefaultAgentSolverAutoPRMinConfidence
+	}
+	if cfg.AgentSolverAutoPRMaxOpen <= 0 {
+		cfg.AgentSolverAutoPRMaxOpen = DefaultAgentSolverAutoPRMaxOpen
+	}
 	stringValue(&cfg.AlertmanagerMinSeverity, "alertmanager-min-severity", "HIGH", flags, environment, "SRE_ALERTMANAGER_MIN_SEVERITY")
 	if err := boolValue(&cfg.AlertmanagerIncludePosture, "alertmanager-include-posture", false, flags, environment, "SRE_ALERTMANAGER_INCLUDE_POSTURE"); err != nil {
 		return nil, UserConfig{}, err

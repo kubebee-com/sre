@@ -663,8 +663,8 @@ func buildAgentSolver(cfg *config.Config, k8sClient kubernetes.Interface, secret
 		log.Printf("Startup: Agent solver enabled (mode=local, default_harness=%s)", solverCfg.DefaultHarness)
 		return agentharness.NewLocalRunner(solverCfg)
 	case agentharness.SandboxModeK8sJob:
-		log.Printf("Startup: Agent solver enabled (mode=k8s-job, default_harness=%s, runtime_class=%s, namespace=%s)",
-			solverCfg.DefaultHarness, solverCfg.RuntimeClassName, solverCfg.Namespace)
+		log.Printf("Startup: Agent solver enabled (mode=k8s-job, default_harness=%s, runtime_class=%s, namespace=%s, auto_pr=%t, draft=%t, repos=%d, obs_prom=%t)",
+			solverCfg.DefaultHarness, solverCfg.RuntimeClassName, solverCfg.Namespace, solverCfg.AutoPREnabled, solverCfg.AutoPRDraft, len(solverCfg.EffectiveRepos()), strings.TrimSpace(solverCfg.PrometheusURL) != "")
 		return agentharness.NewK8sJobRunner(k8sClient, solverCfg)
 	default:
 		return nil
@@ -849,6 +849,14 @@ func configFlagsFromArgs(args []string) map[string]string {
 		"namespace": "namespace", "openai-provider": "openai-provider", "openai-mode": "openai-mode", "openai-wire-api": "openai-wire-api", "openai-reasoning-effort": "openai-reasoning-effort", "openai-api-key": "openai-api-key", "openai-model": "openai-model",
 		"openai-api-endpoint": "openai-api-endpoint", "openai-endpoint-allowlist": "openai-endpoint-allowlist", "openai-organization": "openai-organization", "openai-proxy-url": "openai-proxy-url", "openai-headers": "openai-headers", "custom-headers": "openai-headers",
 		"alertmanager-url": "alertmanager-url", "alertmanager-min-severity": "alertmanager-min-severity", "alertmanager-include-posture": "alertmanager-include-posture",
+		"alertmanager-webhook-secret": "alertmanager-webhook-secret",
+		"agent-solver-repos-json":     "agent-solver-repos-json", "agent-solver-deny-paths": "agent-solver-deny-paths",
+		"agent-solver-auto-pr-enabled": "agent-solver-auto-pr-enabled", "agent-solver-auto-pr-draft": "agent-solver-auto-pr-draft",
+		"agent-solver-auto-pr-min-confidence": "agent-solver-auto-pr-min-confidence", "agent-solver-auto-pr-max-open": "agent-solver-auto-pr-max-open",
+		"agent-solver-auto-pr-categories": "agent-solver-auto-pr-categories", "agent-solver-auto-pr-close-resolved": "agent-solver-auto-pr-close-resolved",
+		"agent-solver-auto-pr-auto-merge": "agent-solver-auto-pr-auto-merge", "agent-solver-auto-pr-auto-merge-categories": "agent-solver-auto-pr-auto-merge-categories",
+		"agent-solver-prometheus-url": "agent-solver-prometheus-url", "agent-solver-alertmanager-url": "agent-solver-alertmanager-url",
+		"github-app-id": "github-app-id", "github-app-installation-id": "github-app-installation-id", "github-app-private-key": "github-app-private-key",
 		"harness-command": "harness-command", "webhook-url": "webhook-url", "public-url": "public-url",
 		"require-api-token": "require-api-token", "allowed-origins": "allowed-origins", "trusted-client-ip-header": "trusted-client-ip-header",
 		"trusted-proxy-cidrs": "trusted-proxy-cidrs", "max-body-bytes": "max-body-bytes", "requests-per-minute": "requests-per-minute",
