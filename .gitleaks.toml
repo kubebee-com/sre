@@ -1,0 +1,121 @@
+# Exact reviewed nonsecret unit-test fixtures only; path AND full extracted value must match.
+# Any other credentials anywhere in these files remain detectable.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (env/key placeholder)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^internal/legacyagent/e2e_auto_investigate_test\\.go$"]
+regexes = ["^1234567890abcdef$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (ad-hoc webhook secret)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^internal/legacyserver/followup_test\\.go$"]
+regexes = ["^adhoc-notify-secret-1234$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (Falco secret)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^internal/legacyserver/followup_test\\.go$"]
+regexes = ["^falco-legacy-secret-1234$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (Bark E2E canary)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^internal/legacyserver/e2e_bark_workflow_test\\.go$"]
+regexes = ["^sk-live-canary-secret-7777$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (inbound webhook secret)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/messaging/inbound_test\\.go$"]
+regexes = ["^test_secret_1234567890$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (clarification env var name)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/orchestrator/clarification_e2e_test\\.go$"]
+regexes = ["^CLARIFICATION_E2E_SECRET$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (messaging approval secret)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/orchestrator/messaging_approval_e2e_test\\.go$"]
+regexes = ["^synthetic_secret_123$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (Falco handler secret)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/orchestrator/falco_handler_test\\.go$"]
+regexes = ["^secret-falco-12345$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (Bark AES-128 test key)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/notifier/bark_test\\.go$"]
+regexes = ["^0123456789abcdef$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (Alertmanager redaction canary)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/notifier/alertmanager_test\\.go$"]
+regexes = ["^diagnosis-secret-0123456789$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (sanitizer redaction canary)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/sanitizer/sanitizer_test\\.go$"]
+regexes = ["^sk-live-1234567890$"]
+
+[[rules.allowlists]]
+description = "Reviewed synthetic test fixture (config AES-128 key)"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/config/config_test\\.go$"]
+regexes = ["^1234567890abcdef$"]
+
+[[rules]]
+id = "jwt"
+
+[[rules.allowlists]]
+description = "Reviewed synthetic JWT fixture in Falco sanitizer test"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/falco/falco_test\\.go$"]
+regexes = ["^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\\.doNotLeakThis$"]
+
+[[rules]]
+id = "curl-auth-header"
+
+[[rules.allowlists]]
+description = "Reviewed synthetic curl Bearer fixture in Falco sanitizer test"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/falco/falco_test\\.go$"]
+regexes = ["^secret_token_12345$"]
+
+[[rules]]
+id = "private-key"
+
+[[rules.allowlists]]
+description = "Reviewed synthetic PEM fixture in sanitizer redaction test"
+condition = "AND"
+regexTarget = "secret"
+paths = ["^pkg/sanitizer/sanitizer_test\\.go$"]
+regexes = ['''^-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA0\\n-----END RSA PRIVATE KEY-----\\nEnd of cert",[\s\S]*privateKey := "-----BEGIN PRIVATE KEY-----$''']
