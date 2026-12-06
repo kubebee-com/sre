@@ -102,7 +102,22 @@ func BuildContainerCommand(cfg Config, harness HarnessKind, phase Phase, promptF
 	// Source /usr/local/bin/sre-sandbox-init when present so the agent
 	// container configures its loopback proxy kubeconfig, git credentials, and
 	// MCP definitions without needing root or secret mounts.
-	quotedArgs := shellJoin(append([]string{spec.Binary}, spec.Args...))
+	args := append([]string(nil), spec.Args...)
+	if harness == HarnessCodex && phase == PhasePlan && len(args) > 0 && args[len(args)-1] == "-" {
+		const solutionPath = "/tmp/sre-solution.txt"
+		args = append(append(append([]string(nil), args[:len(args)-1]...), "-o", solutionPath), "-")
+		quotedArgs := shellJoin(append([]string{spec.Binary}, args...))
+		script := fmt.Sprintf(
+			"if [ -x /usr/local/bin/sre-sandbox-init ]; then . /usr/local/bin/sre-sandbox-init; fi; rm -f %s; set +e; %s < %s; rc=$?; set -e; if [ -s %s ]; then printf '\\n===SRE_SOLUTION_BEGIN===\\n'; cat %s; printf '\\n===SRE_SOLUTION_END===\\n'; fi; exit $rc",
+			shellQuote(solutionPath),
+			quotedArgs,
+			shellQuote(promptFilePath),
+			shellQuote(solutionPath),
+			shellQuote(solutionPath),
+		)
+		return []string{"/bin/sh", "-ec", script}, nil
+	}
+	quotedArgs := shellJoin(append([]string{spec.Binary}, args...))
 	script := fmt.Sprintf(
 		"if [ -x /usr/local/bin/sre-sandbox-init ]; then . /usr/local/bin/sre-sandbox-init; fi; exec %s < %s",
 		quotedArgs,

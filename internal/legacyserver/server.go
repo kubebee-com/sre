@@ -62,6 +62,8 @@ type ServerOptions struct {
 	OIDCClientSecret         string
 	OIDCScopes               []string
 	OIDCAllowedGroups        []string
+	OIDCProxyClientIDs       []string
+	OIDCAutoLogin            bool
 	PublicURL                string
 }
 
@@ -168,6 +170,7 @@ type Server struct {
 	reSolveProposal       func(ctx context.Context, proposalID, guidance, harness, actor string) error
 	authenticator         *tokenAuthenticator
 	oidcAuth              *oidcAuthenticator
+	oidcAutoLogin         bool
 	publicURL             string
 	requireAPIToken       bool
 	allowedOrigins        map[string]struct{}
@@ -379,12 +382,13 @@ func NewServer(
 	if strings.TrimSpace(opts.OIDCIssuer) != "" && strings.TrimSpace(opts.OIDCClientID) != "" {
 		var oidcErr error
 		oidcAuth, oidcErr = newOIDCAuthenticator(context.Background(), OIDCConfig{
-			Issuer:        opts.OIDCIssuer,
-			ClientID:      opts.OIDCClientID,
-			ClientSecret:  opts.OIDCClientSecret,
-			PublicURL:     opts.PublicURL,
-			Scopes:        opts.OIDCScopes,
-			AllowedGroups: opts.OIDCAllowedGroups,
+			Issuer:         opts.OIDCIssuer,
+			ClientID:       opts.OIDCClientID,
+			ClientSecret:   opts.OIDCClientSecret,
+			PublicURL:      opts.PublicURL,
+			Scopes:         opts.OIDCScopes,
+			AllowedGroups:  opts.OIDCAllowedGroups,
+			ProxyClientIDs: opts.OIDCProxyClientIDs,
 		})
 		if oidcErr != nil {
 			log.Printf("Warning: failed to initialize OIDC authenticator: %v", oidcErr)
@@ -404,6 +408,7 @@ func NewServer(
 		reSolveProposal:       opts.ReSolveProposal,
 		authenticator:         newTokenAuthenticator(opts.APIToken),
 		oidcAuth:              oidcAuth,
+		oidcAutoLogin:         opts.OIDCAutoLogin,
 		publicURL:             opts.PublicURL,
 		requireAPIToken:       opts.RequireAPIToken,
 		allowedOrigins:        allowedOrigins,
@@ -1161,6 +1166,7 @@ func (s *Server) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
 	enabled := s.oidcAuth != nil
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{
 		"oidc_enabled":       enabled,
+		"auto_login":         enabled && s.oidcAutoLogin,
 		"provider_name":      "Keycloak",
 		"login_url":          "/auth/login",
 		"logout_url":         "/auth/logout",
@@ -1169,7 +1175,7 @@ func (s *Server) handleAuthConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	actor, ok := s.authenticateRequest(r)
+	actor, principal, ok := s.authenticateRequestPrincipal(r)
 	if !ok {
 		s.writeJSON(w, http.StatusOK, map[string]interface{}{
 			"authenticated": false,
@@ -1182,15 +1188,11 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		"actor":         actor,
 	}
 
-	if s.oidcAuth != nil {
-		if principal, ok := s.oidcAuth.authenticateSession(r); ok {
-			resp["email"] = principal.Email
-			resp["preferred_username"] = principal.PreferredUsername
-			resp["name"] = principal.Name
-			resp["auth_type"] = "oidc"
-		} else {
-			resp["auth_type"] = "api-token"
-		}
+	if principal != nil {
+		resp["email"] = principal.Email
+		resp["preferred_username"] = principal.PreferredUsername
+		resp["name"] = principal.Name
+		resp["auth_type"] = "oidc"
 	} else {
 		resp["auth_type"] = "api-token"
 	}

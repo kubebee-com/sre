@@ -140,6 +140,8 @@ type Config struct {
 	OIDCClientSecret              string `json:"-" yaml:"-"`
 	OIDCScopes                    []string
 	OIDCAllowedGroups             []string
+	OIDCProxyClientIDs            []string
+	OIDCAutoLogin                 bool
 	AllowedOrigins                []string
 	TrustedClientIPHeader         string
 	TrustedProxyCIDRs             []string
@@ -249,6 +251,7 @@ func LoadConfigArgs(args []string) *Config {
 	headersFlagSet := false
 	oidcScopes := getEnv("SRE_OIDC_SCOPES", "openid,email,profile")
 	oidcAllowedGroups := getEnv("SRE_OIDC_ALLOWED_GROUPS", "")
+	oidcProxyClientIDs := getEnv("SRE_OIDC_PROXY_CLIENT_IDS", "")
 	agentSolverAllowedEgressHosts := getEnv("SRE_AGENT_SOLVER_ALLOWED_EGRESS_HOSTS", "")
 	barkDeviceKeys := getEnv("SRE_BARK_DEVICE_KEYS", getEnv("BARK_DEVICE_KEYS", ""))
 	barkAllowedHTTPSHosts := getEnv("SRE_BARK_ALLOWED_HTTPS_HOSTS", DefaultBarkAllowedHTTPSHosts)
@@ -366,6 +369,9 @@ func LoadConfigArgs(args []string) *Config {
 	flags.StringVar(&cfg.OIDCClientSecret, "oidc-client-secret", cfg.OIDCClientSecret, "OIDC client secret for SSO authentication")
 	flags.StringVar(&oidcScopes, "oidc-scopes", oidcScopes, "Comma-separated OIDC scopes to request")
 	flags.StringVar(&oidcAllowedGroups, "oidc-allowed-groups", oidcAllowedGroups, "Comma-separated group names allowed to access via OIDC")
+	flags.StringVar(&oidcProxyClientIDs, "oidc-proxy-client-ids", oidcProxyClientIDs, "Comma-separated trusted OIDC proxy client IDs (e.g. oauth2-proxy) accepted via X-Auth-Request-Access-Token")
+	cfg.OIDCAutoLogin = getEnvBool("SRE_OIDC_AUTO_LOGIN", false)
+	flags.BoolVar(&cfg.OIDCAutoLogin, "oidc-auto-login", cfg.OIDCAutoLogin, "Automatically redirect unauthenticated browser sessions to /auth/login when OIDC SSO is enabled")
 	flags.StringVar(&allowedOrigins, "allowed-origins", allowedOrigins, "Comma-separated browser origins allowed to call the HTTP API")
 	cfg.TrustedClientIPHeader = getEnv("SRE_TRUSTED_CLIENT_IP_HEADER", "")
 	flags.StringVar(&cfg.TrustedClientIPHeader, "trusted-client-ip-header", cfg.TrustedClientIPHeader, "HTTP header overwritten by a trusted ingress with the client address")
@@ -446,6 +452,7 @@ func LoadConfigArgs(args []string) *Config {
 		cfg.OIDCScopes = []string{"openid", "email", "profile"}
 	}
 	cfg.OIDCAllowedGroups = splitCSV(oidcAllowedGroups)
+	cfg.OIDCProxyClientIDs = splitCSV(oidcProxyClientIDs)
 	cfg.AllowedOrigins = splitCSV(allowedOrigins)
 	cfg.TrustedProxyCIDRs = splitCSV(trustedProxyCIDRs)
 	cfg.IncludeNamespaces = splitCSV(includeNamespaces)

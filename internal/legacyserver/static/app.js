@@ -300,6 +300,13 @@ function clearStoredAPIToken() {
   }
 }
 
+async function getAuthConfigCached() {
+  if (typeof dashboardGetAuthConfig === 'function') {
+    return await dashboardGetAuthConfig();
+  }
+  return null;
+}
+
 function showAuthRequired(message = 'An API token is required to use the dashboard.') {
   const panel = document.getElementById('auth-panel');
   if (!panel) return;
@@ -307,6 +314,15 @@ function showAuthRequired(message = 'An API token is required to use the dashboa
   panel.classList.remove('hidden');
   const messageEl = document.getElementById('auth-message');
   if (messageEl) messageEl.textContent = message;
+  getAuthConfigCached().then(cfg => {
+    const ssoLink = document.getElementById('auth-panel-sso-link');
+    if (ssoLink && cfg && cfg.oidc_enabled) {
+      const nextTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
+      ssoLink.href = nextTarget && nextTarget !== '/' ? `/auth/login?next=${encodeURIComponent(nextTarget)}` : '/auth/login';
+      if (cfg.provider_name) ssoLink.textContent = `Sign in with ${cfg.provider_name} SSO`;
+      ssoLink.classList.remove('hidden');
+    }
+  });
 }
 
 function hideAuthRequired() {
@@ -349,6 +365,9 @@ async function login() {
 async function logout() {
   clearStoredAPIToken();
   try {
+    sessionStorage.setItem('sre-oidc-auto-attempted', 'manual-logout');
+  } catch (err) {}
+  try {
     await apiFetch('/api/auth/logout', { method: 'POST' });
   } catch (err) {}
   window.location.href = '/';
@@ -359,8 +378,19 @@ function apiFetch(input, options = {}) {
   const token = getStoredAPIToken();
   if (token) headers.set('Authorization', `Bearer ${token}`);
 
-  return fetch(input, { ...options, credentials: 'same-origin', headers }).then(res => {
-    if (res.status === 401) showAuthRequired();
+  return fetch(input, { ...options, credentials: 'same-origin', headers }).then(async res => {
+    if (res.status === 401) {
+      const cfg = await getAuthConfigCached();
+      let attempted = false;
+      try { attempted = Boolean(sessionStorage.getItem('sre-oidc-auto-attempted')); } catch (err) { attempted = true; }
+      if (!token && cfg && cfg.oidc_enabled && cfg.auto_login && !attempted) {
+        try { sessionStorage.setItem('sre-oidc-auto-attempted', '1'); } catch (err) {}
+        const nextTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
+        window.location.replace(nextTarget && nextTarget !== '/' ? `/auth/login?next=${encodeURIComponent(nextTarget)}` : '/auth/login');
+        return res;
+      }
+      showAuthRequired(cfg && cfg.oidc_enabled ? 'Sign in with SSO or enter an API token to continue.' : undefined);
+    }
     return res;
   });
 }

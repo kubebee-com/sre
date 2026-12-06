@@ -42,6 +42,15 @@ type OIDCVerifier struct {
 func NewOIDCVerifier(ctx context.Context, issuer, audience string) (*OIDCVerifier, error) {
 	return newOIDCVerifier(ctx, issuer, audience, &http.Client{Timeout: 10 * time.Second})
 }
+
+// NewOIDCVerifierWithClient initializes an OIDCVerifier using a caller-supplied
+// HTTP client (for custom TLS roots or bounded transports in tests).
+func NewOIDCVerifierWithClient(ctx context.Context, issuer, audience string, client *http.Client) (*OIDCVerifier, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	return newOIDCVerifier(ctx, issuer, audience, client)
+}
 func newOIDCVerifier(ctx context.Context, issuer, audience string, client *http.Client) (*OIDCVerifier, error) {
 	parsed, err := url.Parse(issuer)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || strings.TrimSpace(audience) == "" {
@@ -70,6 +79,17 @@ func newOIDCVerifier(ctx context.Context, issuer, audience string, client *http.
 	return &OIDCVerifier{verifier: provider.Verifier(&oidc.Config{ClientID: audience, SupportedSigningAlgs: []string{"RS256", "ES256"}}), issuer: issuer, audience: audience, endpoint: provider.Endpoint()}, nil
 }
 func (v *OIDCVerifier) Verify(ctx context.Context, raw string) (Principal, error) {
+	return v.verify(ctx, raw, true)
+}
+
+// VerifySessionToken cryptographically verifies a caller-supplied OIDC JWT
+// (such as an oauth2-proxy session access token) while allowing tokens whose
+// iat exceeds MaxIdentityAge as long as the signed JWT has not expired.
+func (v *OIDCVerifier) VerifySessionToken(ctx context.Context, raw string) (Principal, error) {
+	return v.verify(ctx, raw, false)
+}
+
+func (v *OIDCVerifier) verify(ctx context.Context, raw string, enforceMaxAge bool) (Principal, error) {
 	if v == nil || v.verifier == nil || len(raw) == 0 || len(raw) > 16384 {
 		return Principal{}, ErrUnauthenticated
 	}
@@ -100,8 +120,10 @@ func (v *OIDCVerifier) Verify(ctx context.Context, raw string) (Principal, error
 	sort.Strings(claims.Groups)
 	digest := sha256.Sum256([]byte(v.issuer + "\x00" + token.Subject))
 	expiry := token.Expiry
-	if ageExpiry := token.IssuedAt.Add(MaxIdentityAge); ageExpiry.Before(expiry) {
-		expiry = ageExpiry
+	if enforceMaxAge {
+		if ageExpiry := token.IssuedAt.Add(MaxIdentityAge); ageExpiry.Before(expiry) {
+			expiry = ageExpiry
+		}
 	}
 	principal := Principal{
 		ID:                hex.EncodeToString(digest[:]),
@@ -113,7 +135,11 @@ func (v *OIDCVerifier) Verify(ctx context.Context, raw string) (Principal, error
 		IssuedAt:          token.IssuedAt,
 		ExpiresAt:         expiry,
 	}
-	if !principal.Valid(now) {
+	if enforceMaxAge {
+		if !principal.Valid(now) {
+			return Principal{}, ErrUnauthenticated
+		}
+	} else if !ValidID(principal.ID) || principal.Issuer == "" || principal.IssuedAt.IsZero() || principal.IssuedAt.After(now.Add(30*time.Second)) || !now.Before(principal.ExpiresAt) {
 		return Principal{}, ErrUnauthenticated
 	}
 	return principal, nil
@@ -126,6 +152,16 @@ func (v *OIDCVerifier) OAuthEndpoint() oauth2.Endpoint {
 	return v.endpoint
 }
 func (v *OIDCVerifier) VerifyNonce(ctx context.Context, raw, nonce string) (Principal, error) {
+	return v.verifyNonce(ctx, raw, nonce, true)
+}
+
+// VerifyNonceSessionToken verifies an interactive OIDC ID token and nonce
+// without capping session lifetime at MaxIdentityAge.
+func (v *OIDCVerifier) VerifyNonceSessionToken(ctx context.Context, raw, nonce string) (Principal, error) {
+	return v.verifyNonce(ctx, raw, nonce, false)
+}
+
+func (v *OIDCVerifier) verifyNonce(ctx context.Context, raw, nonce string, enforceMaxAge bool) (Principal, error) {
 	if v == nil || v.verifier == nil || nonce == "" || len(raw) > 16384 {
 		return Principal{}, ErrUnauthenticated
 	}
@@ -133,5 +169,5 @@ func (v *OIDCVerifier) VerifyNonce(ctx context.Context, raw, nonce string) (Prin
 	if err != nil || token.Nonce != nonce {
 		return Principal{}, ErrUnauthenticated
 	}
-	return v.Verify(ctx, raw)
+	return v.verify(ctx, raw, enforceMaxAge)
 }

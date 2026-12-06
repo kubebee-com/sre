@@ -56,6 +56,12 @@ func TestOIDCValidatesAuthorityAndTime(t *testing.T) {
 			} else if err == nil {
 				t.Fatal("invalid token accepted")
 			}
+			if name == "old" {
+				sessionPrincipal, sessionErr := verifier.VerifySessionToken(context.Background(), signed)
+				if sessionErr != nil || sessionPrincipal.ID == "" {
+					t.Fatalf("VerifySessionToken should accept unexpired session JWT older than MaxIdentityAge: %v", sessionErr)
+				}
+			}
 		})
 	}
 	if _, err := NewOIDCVerifier(context.Background(), "http://idp.example", "sre"); err == nil {

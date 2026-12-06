@@ -105,6 +105,8 @@ type UserSettings struct {
 	OIDCClientID              string   `json:"oidc_client_id,omitempty" yaml:"oidc_client_id,omitempty"`
 	OIDCScopes                []string `json:"oidc_scopes,omitempty" yaml:"oidc_scopes,omitempty"`
 	OIDCAllowedGroups         []string `json:"oidc_allowed_groups,omitempty" yaml:"oidc_allowed_groups,omitempty"`
+	OIDCProxyClientIDs        []string `json:"oidc_proxy_client_ids,omitempty" yaml:"oidc_proxy_client_ids,omitempty"`
+	OIDCAutoLogin             bool     `json:"oidc_auto_login,omitempty" yaml:"oidc_auto_login,omitempty"`
 	AllowedOrigins            []string `json:"allowed_origins,omitempty" yaml:"allowed_origins,omitempty"`
 	TrustedClientIPHeader     string   `json:"trusted_client_ip_header,omitempty" yaml:"trusted_client_ip_header,omitempty"`
 	TrustedProxyCIDRs         []string `json:"trusted_proxy_cidrs,omitempty" yaml:"trusted_proxy_cidrs,omitempty"`
@@ -751,6 +753,10 @@ func ResolveConfig(options ResolveOptions) (*Config, UserConfig, error) {
 		cfg.OIDCScopes = []string{"openid", "email", "profile"}
 	}
 	cfg.OIDCAllowedGroups = listValue(settings.OIDCAllowedGroups, flags, environment, "oidc-allowed-groups", "SRE_OIDC_ALLOWED_GROUPS")
+	cfg.OIDCProxyClientIDs = listValue(settings.OIDCProxyClientIDs, flags, environment, "oidc-proxy-client-ids", "SRE_OIDC_PROXY_CLIENT_IDS")
+	if err := boolValue(&cfg.OIDCAutoLogin, "oidc-auto-login", settings.OIDCAutoLogin, flags, environment, "SRE_OIDC_AUTO_LOGIN"); err != nil {
+		return nil, UserConfig{}, err
+	}
 	cfg.AllowedOrigins = listValue(settings.AllowedOrigins, flags, environment, "allowed-origins", "SRE_ALLOWED_ORIGINS")
 	stringValue(&cfg.TrustedClientIPHeader, "trusted-client-ip-header", settings.TrustedClientIPHeader, flags, environment, "SRE_TRUSTED_CLIENT_IP_HEADER")
 	cfg.TrustedProxyCIDRs = listValue(settings.TrustedProxyCIDRs, flags, environment, "trusted-proxy-cidrs", "SRE_TRUSTED_PROXY_CIDRS")
@@ -1241,6 +1247,7 @@ func normalizeSettings(settings UserSettings) UserSettings {
 	settings.OIDCClientID = strings.TrimSpace(settings.OIDCClientID)
 	settings.OIDCScopes = normalizeList(settings.OIDCScopes)
 	settings.OIDCAllowedGroups = normalizeList(settings.OIDCAllowedGroups)
+	settings.OIDCProxyClientIDs = normalizeList(settings.OIDCProxyClientIDs)
 	settings.LeaderElectionNamespace = strings.TrimSpace(settings.LeaderElectionNamespace)
 	settings.LeaderElectionID = strings.TrimSpace(settings.LeaderElectionID)
 	settings.LeaderElectionIdentity = strings.TrimSpace(settings.LeaderElectionIdentity)

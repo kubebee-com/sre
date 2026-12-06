@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kubebee-com/sre/pkg/identity"
 	"golang.org/x/time/rate"
 )
 
@@ -187,16 +188,15 @@ func (s *Server) boundaryMiddleware(next http.Handler) http.Handler {
 }
 
 func (s *Server) authenticateRequest(r *http.Request) (string, bool) {
+	actor, _, ok := s.authenticateRequestPrincipal(r)
+	return actor, ok
+}
+
+func (s *Server) authenticateRequestPrincipal(r *http.Request) (string, *identity.Principal, bool) {
 	if s.oidcAuth != nil {
 		if principal, ok := s.oidcAuth.authenticateSession(r); ok {
-			actor := principal.Email
-			if actor == "" {
-				actor = principal.PreferredUsername
-			}
-			if actor == "" {
-				actor = principal.ID
-			}
-			return actor, true
+			p := principal
+			return principalActor(p), &p, true
 		}
 	}
 
@@ -206,29 +206,30 @@ func (s *Server) authenticateRequest(r *http.Request) (string, bool) {
 		token := parts[1]
 		if s.authenticator != nil && s.authenticator.enabled {
 			if actor, ok := s.authenticator.authenticate(r); ok {
-				return actor, true
+				return actor, nil, true
 			}
 		}
 		if s.oidcAuth != nil {
 			if principal, err := s.oidcAuth.verifyBearerToken(r.Context(), token); err == nil {
-				actor := principal.Email
-				if actor == "" {
-					actor = principal.PreferredUsername
-				}
-				if actor == "" {
-					actor = principal.ID
-				}
-				return actor, true
+				p := principal
+				return principalActor(p), &p, true
 			}
 		}
-		return "", false
+		return "", nil, false
+	}
+
+	if s.oidcAuth != nil {
+		if principal, ok := s.oidcAuth.authenticateProxyToken(r); ok {
+			p := principal
+			return principalActor(p), &p, true
+		}
 	}
 
 	if (s.authenticator == nil || !s.authenticator.enabled) && s.oidcAuth == nil {
-		return localActor, true
+		return localActor, nil, true
 	}
 
-	return "", false
+	return "", nil, false
 }
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {

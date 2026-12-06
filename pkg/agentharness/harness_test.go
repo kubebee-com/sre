@@ -306,3 +306,51 @@ func TestK8sJobRunnerCreateAndApplyLifecycle(t *testing.T) {
 		t.Fatalf("unexpected ApplySolution output: %q", out)
 	}
 }
+
+func TestParseSolutionOutputHandlesInterleavedStderrAndMarkedSolution(t *testing.T) {
+	// Simulate prompt schema + valid codex message + interleaved stderr `tokens used` corrupting duplicate stdout copy.
+	rawInterleaved := `Return ONLY a single valid JSON object matching this schema:
+{"type":"object","required":["summary","root_cause","remediation_plan"]}
+codex
+{"summary":"Retain operator ClusterRoleBinding","root_cause":"Flux owns cluster-reconciler","remediation_plan":"Keep binding scoped to flux-system SA","action_type":"Manual","proposed_commands":["kubectl get clusterrolebinding cluster-reconciler"],"verification_plan":"Confirm subjects","rollback_plan":"No changes","confidence_score":0.85}
+tokens used
+{
+  "summary": "Retain operator ClusterRoleBinding",
+  "proposed_commands": [
+    "kubectl get clusterrolebinding cluster-reconciler",
+149,934
+    "kubectl get deploy -n flux-system"
+  ],
+  "remediation_plan": "Keep binding scoped"
+}`
+	sol, err := ParseSolutionOutput(rawInterleaved, HarnessCodex, "gvisor")
+	if err != nil {
+		t.Fatalf("ParseSolutionOutput failed on interleaved output with earlier valid solution: %v", err)
+	}
+	if sol.Summary != "Retain operator ClusterRoleBinding" {
+		t.Fatalf("unexpected summary: %q", sol.Summary)
+	}
+
+	// Marked solution block takes precedence cleanly even when noisy JSON appears earlier.
+	rawMarked := `{"summary":"","remediation_plan":""}
+noisy corrupted output
+===SRE_SOLUTION_BEGIN===
+{"summary":"Clean marked solution","root_cause":"Verified root cause","remediation_plan":"Apply clean patch","action_type":"GitOpsPR","proposed_commands":[],"verification_plan":"Check ready","rollback_plan":"Revert","confidence_score":0.91}
+===SRE_SOLUTION_END===`
+	markedSol, err := ParseSolutionOutput(rawMarked, HarnessCodex, "gvisor")
+	if err != nil {
+		t.Fatalf("ParseSolutionOutput failed on marked output: %v", err)
+	}
+	if markedSol.Summary != "Clean marked solution" || markedSol.ActionType != triage.ActionGitOpsPR {
+		t.Fatalf("unexpected marked solution: %+v", markedSol)
+	}
+
+	// BuildContainerCommand uses -o /tmp/sre-solution.txt for Codex Plan phase.
+	cmd, err := BuildContainerCommand(Config{Enabled: true, SandboxMode: SandboxModeK8sJob}, HarnessCodex, PhasePlan, "/etc/sre-solver/prompt.txt")
+	if err != nil {
+		t.Fatalf("BuildContainerCommand error = %v", err)
+	}
+	if len(cmd) != 3 || !strings.Contains(cmd[2], "/tmp/sre-solution.txt") || !strings.Contains(cmd[2], "===SRE_SOLUTION_BEGIN===") {
+		t.Fatalf("unexpected BuildContainerCommand script: %v", cmd)
+	}
+}

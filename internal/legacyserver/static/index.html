@@ -536,6 +536,7 @@
         <p id="auth-message" class="text-xs text-gray-400 mt-1" aria-live="polite">An API token is required to use the dashboard.</p>
       </div>
       <form id="auth-form" data-auth-bootstrap="true" class="flex flex-col sm:flex-row gap-2">
+        <a href="/auth/login" id="auth-panel-sso-link" class="hidden px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition">Sign in with Keycloak SSO</a>
         <label for="auth-token" class="sr-only">API token</label>
         <input id="auth-token" type="password" autocomplete="off" placeholder="API token" class="px-3 py-1.5 bg-[#161b22] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500 sm:w-64">
         <button type="submit" class="px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition">Sign in</button>
@@ -1185,6 +1186,7 @@
     async function dashboardLogout() {
       try {
         sessionStorage.removeItem(DASHBOARD_TOKEN_STORAGE_KEY);
+        sessionStorage.setItem('sre-oidc-auto-attempted', 'manual-logout');
       } catch (err) {
         // Storage can be unavailable in restricted browser contexts.
       }
@@ -1195,6 +1197,19 @@
       window.location.href = '/';
     }
 
+    let cachedDashboardAuthConfig = null;
+    async function dashboardGetAuthConfig() {
+      if (cachedDashboardAuthConfig) return cachedDashboardAuthConfig;
+      try {
+        const res = await fetch('/api/auth/config', { credentials: 'same-origin' });
+        if (res.ok) {
+          cachedDashboardAuthConfig = await res.json();
+          return cachedDashboardAuthConfig;
+        }
+      } catch (e) {}
+      return null;
+    }
+
     async function dashboardCheckUser() {
       try {
         const token = dashboardGetStoredToken();
@@ -1203,6 +1218,9 @@
         if (res.ok) {
           const data = await res.json();
           if (data.authenticated) {
+            try {
+              sessionStorage.removeItem('sre-oidc-auto-attempted');
+            } catch (err) {}
             const badge = document.getElementById('user-badge');
             const nameEl = document.getElementById('user-name');
             if (badge && nameEl) {

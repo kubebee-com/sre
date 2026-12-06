@@ -23,6 +23,11 @@ type rawSolutionPayload struct {
 	ConfidenceScore  float64  `json:"confidence_score"`
 }
 
+const (
+	solutionBlockBegin = "===SRE_SOLUTION_BEGIN==="
+	solutionBlockEnd   = "===SRE_SOLUTION_END==="
+)
+
 // ParseSolutionOutput extracts and sanitizes a structured Solution from raw
 // `codex exec` or `agy --print --output-format json` stdout.
 func ParseSolutionOutput(raw string, harness HarnessKind, sandboxRuntime string, secretValues ...string) (*Solution, error) {
@@ -32,8 +37,12 @@ func ParseSolutionOutput(raw string, harness HarnessKind, sandboxRuntime string,
 		return nil, errors.New("agent harness returned empty output")
 	}
 
-	// Unwrap envelope formats like `agy --output-format json` (`{"result": "..."}`).
-	trimmed = unwrapHarnessEnvelope(trimmed)
+	if marked := extractMarkedSolution(trimmed); marked != "" {
+		trimmed = marked
+	} else {
+		// Unwrap envelope formats like `agy --output-format json` (`{"result": "..."}`).
+		trimmed = unwrapHarnessEnvelope(trimmed)
+	}
 
 	jsonBlock := extractJSONObject(trimmed)
 	if jsonBlock == "" {
@@ -131,6 +140,19 @@ func unwrapHarnessEnvelope(raw string) string {
 	return raw
 }
 
+func extractMarkedSolution(raw string) string {
+	beginIdx := strings.LastIndex(raw, solutionBlockBegin)
+	if beginIdx < 0 {
+		return ""
+	}
+	afterBegin := raw[beginIdx+len(solutionBlockBegin):]
+	endIdx := strings.LastIndex(afterBegin, solutionBlockEnd)
+	if endIdx < 0 {
+		return ""
+	}
+	return strings.TrimSpace(afterBegin[:endIdx])
+}
+
 func extractJSONObject(text string) string {
 	// Strip markdown ```json ... ``` fences if present.
 	cleaned := strings.TrimSpace(text)
@@ -143,9 +165,11 @@ func extractJSONObject(text string) string {
 		}
 		cleaned = strings.TrimSpace(cleaned)
 	}
-	// Find the last balanced top-level JSON object (agents often emit logs/status
-	// before printing the final JSON solution).
-	best := ""
+	// Collect balanced top-level JSON objects. Prefer the last valid JSON
+	// object containing non-empty summary and remediation_plan so interleaved
+	// stderr diagnostics or earlier schema prompts never mask a valid solution.
+	lastValid := ""
+	lastSolution := ""
 	depth := 0
 	start := -1
 	inString := false
@@ -180,12 +204,21 @@ func extractJSONObject(text string) string {
 				if depth == 0 && start >= 0 {
 					candidate := cleaned[start : i+1]
 					if json.Valid([]byte(candidate)) {
-						best = candidate
+						lastValid = candidate
+						var probe rawSolutionPayload
+						if json.Unmarshal([]byte(candidate), &probe) == nil &&
+							strings.TrimSpace(probe.Summary) != "" &&
+							strings.TrimSpace(probe.RemediationPlan) != "" {
+							lastSolution = candidate
+						}
 					}
 					start = -1
 				}
 			}
 		}
 	}
-	return best
+	if lastSolution != "" {
+		return lastSolution
+	}
+	return lastValid
 }

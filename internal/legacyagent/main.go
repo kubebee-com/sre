@@ -394,6 +394,8 @@ func LegacyMain() {
 		OIDCClientSecret:      cfg.OIDCClientSecret,
 		OIDCScopes:            cfg.OIDCScopes,
 		OIDCAllowedGroups:     cfg.OIDCAllowedGroups,
+		OIDCProxyClientIDs:    cfg.OIDCProxyClientIDs,
+		OIDCAutoLogin:         cfg.OIDCAutoLogin,
 		PublicURL:             cfg.PublicURL,
 		AllowedOrigins:        cfg.AllowedOrigins,
 		TrustedClientIPHeader: cfg.TrustedClientIPHeader,
