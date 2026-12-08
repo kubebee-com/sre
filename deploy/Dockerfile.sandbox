@@ -19,7 +19,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH:-$(go env GOARCH)} go build \
     -trimpath \
-    -ldflags="-s -w -X github.com/kubebee-com/sre/pkg/buildinfo.Version=${VERSION} -X github.com/kubebee-com/sre/pkg/buildinfo.Revision=${REVISION} -X github.com/kubebee-com/sre/pkg/buildinfo.BuildDate=${BUILD_DATE}" \
+    -ldflags="-s -w -X github.com/kubebee-com/sre/pkg/buildinfo.Version=${VERSION:-dev} -X github.com/kubebee-com/sre/pkg/buildinfo.Revision=${REVISION:-unknown} -X github.com/kubebee-com/sre/pkg/buildinfo.BuildDate=${BUILD_DATE:-unknown}" \
     -o /out/sre-agent ./cmd/sre-agent
 
 FROM ${NODE_IMAGE} AS c-builder
@@ -45,6 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       less \
       openssh-client \
       python3 \
+      python3-yaml \
       ripgrep \
     && rm -rf /var/lib/apt/lists/*
 

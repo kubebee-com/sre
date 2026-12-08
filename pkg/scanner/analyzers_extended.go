@@ -20,9 +20,12 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/kubebee-com/sre/pkg/sanitizer"
@@ -49,7 +52,7 @@ func (s *ClusterScanner) scanPodLogs(ctx context.Context, namespace string) ([]*
 	tasks := make([]logCheckTask, 0, len(pods.Items)*2)
 	for index := range pods.Items {
 		pod := &pods.Items[index]
-		if pod.Status.Phase == corev1.PodSucceeded {
+		if pod.Status.Phase == corev1.PodSucceeded || s.isSolverSandboxMeta(pod.ObjectMeta) {
 			continue
 		}
 		for _, target := range podLogTargets(pod) {
@@ -106,10 +109,11 @@ func (s *ClusterScanner) scanPodLogs(ctx context.Context, namespace string) ([]*
 					mu.Unlock()
 				}
 				var lines []string
+				selfAgent := isSelfAgentPod(task.pod, s.solverNamespaceName())
 				if task.target.restartCount == 0 {
-					lines = matchingOperationalFailureLines(logs)
+					lines = matchLogLinesForPod(logs, true, selfAgent)
 				} else {
-					lines = matchingLogLines(logs)
+					lines = matchLogLinesForPod(logs, false, selfAgent)
 				}
 				if len(lines) == 0 {
 					continue
@@ -253,6 +257,10 @@ func matchingOperationalFailureLines(logs string) []string {
 }
 
 func matchLogLinesFiltered(logs string, activeRunningOnly bool) []string {
+	return matchLogLinesForPod(logs, activeRunningOnly, false)
+}
+
+func matchLogLinesForPod(logs string, activeRunningOnly, selfAgent bool) []string {
 	lines := strings.Split(logs, "\n")
 	result := make([]string, 0, 5)
 	for _, line := range lines {
@@ -262,6 +270,9 @@ func matchLogLinesFiltered(logs string, activeRunningOnly bool) []string {
 		}
 		lower := strings.ToLower(trimmed)
 		if isBenignLogLine(lower) {
+			continue
+		}
+		if selfAgent && isSelfAgentOrchestrationLog(lower) && !hasProcessCrashSignal(lower) {
 			continue
 		}
 		if activeRunningOnly {
@@ -281,6 +292,41 @@ func matchLogLinesFiltered(logs string, activeRunningOnly bool) []string {
 	return result
 }
 
+func isSelfAgentPod(pod *corev1.Pod, solverNamespace string) bool {
+	if pod == nil || !strings.EqualFold(strings.TrimSpace(pod.Namespace), strings.TrimSpace(solverNamespace)) {
+		return false
+	}
+	if pod.Labels["app.kubernetes.io/name"] == "sre-agent" {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(pod.Name)), "sre-agent-")
+}
+
+func isSelfAgentOrchestrationLog(lower string) bool {
+	for _, prefix := range []string{
+		"auto-investigation failed for ",
+		"pre-alert triage failed for issue ",
+		"triage failed for issue ",
+		"alertmanager notification sync failed:",
+		"proposal creation rejected for issue ",
+		"failed to dispatch notification for proposal ",
+	} {
+		if strings.Contains(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasProcessCrashSignal(lower string) bool {
+	for _, token := range []string{"panic:", "panic ", "fatal", "oom"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
 func isBenignLogLine(lower string) bool {
 	if strings.Contains(lower, "level=debug") || strings.Contains(lower, `"level":"debug"`) || strings.Contains(lower, "level=trace") {
 		return true
@@ -288,7 +334,10 @@ func isBenignLogLine(lower string) bool {
 	for _, ignore := range []string{
 		"0 error", "0 errors", "no error", "errors=0", "errors: 0", `"errors":0`,
 		"error=nil", "error=<nil>", "error=null", `"error":null`, `"error":""`,
-		"err=nil", "err=<nil>", "err=null", "without error", "error_count=0",
+		"error: <nil>", "error: nil", "error: null",
+		"err=nil", "err=<nil>", "err=null",
+		"err: <nil>", "err: nil", "err: null",
+		"without error", "error_count=0",
 	} {
 		if strings.Contains(lower, ignore) && !hasSeriousControllerFailureSignal(lower) {
 			return true
@@ -1055,7 +1104,7 @@ func (s *ClusterScanner) scanConfigMaps(ctx context.Context, namespace string) (
 		if size > 1<<20 {
 			issues = append(issues, base(CategoryConfigMapTooLarge, SeverityMedium, fmt.Sprintf("ConfigMap %s exceeds 1 MiB", configMap.Name), "Large ConfigMaps increase API-server/watch payloads; store large content in a dedicated artifact or volume."))
 		}
-		if _, ok := used[namespaceKey(configMap.Namespace, configMap.Name)]; !ok {
+		if _, ok := used[namespaceKey(configMap.Namespace, configMap.Name)]; !ok && !isSystemOrOperatorManagedConfigMap(configMap) {
 			issues = append(issues, base(CategoryConfigMapUnused, SeverityLow, fmt.Sprintf("ConfigMap %s is not referenced by a workload", configMap.Name), "No pod or workload template in the selected scope references this ConfigMap."))
 		}
 	}
@@ -1107,7 +1156,7 @@ func (s *ClusterScanner) configMapReferenceRequirements(ctx context.Context, nam
 			references[key] = configMapReference{optional: optional}
 		}
 	}
-	addContainer := func(ns string, env []corev1.EnvVar, envFrom []corev1.EnvFromSource, treatAsOptional bool) {
+	addContainer := func(ns string, env []corev1.EnvVar, envFrom []corev1.EnvFromSource, command, args []string, treatAsOptional bool) {
 		for _, variable := range env {
 			if variable.ValueFrom != nil && variable.ValueFrom.ConfigMapKeyRef != nil {
 				optional := treatAsOptional || (variable.ValueFrom.ConfigMapKeyRef.Optional != nil && *variable.ValueFrom.ConfigMapKeyRef.Optional)
@@ -1120,16 +1169,19 @@ func (s *ClusterScanner) configMapReferenceRequirements(ctx context.Context, nam
 				addReference(ns, source.ConfigMapRef.Name, optional)
 			}
 		}
+		for _, ref := range configMapFlagRefs(ns, append(append([]string(nil), command...), args...)) {
+			addReference(ref.namespace, ref.name, true)
+		}
 	}
 	addPodSpec := func(ns string, spec corev1.PodSpec, treatAsOptional bool) {
 		for _, container := range spec.InitContainers {
-			addContainer(ns, container.Env, container.EnvFrom, treatAsOptional)
+			addContainer(ns, container.Env, container.EnvFrom, container.Command, container.Args, treatAsOptional)
 		}
 		for _, container := range spec.Containers {
-			addContainer(ns, container.Env, container.EnvFrom, treatAsOptional)
+			addContainer(ns, container.Env, container.EnvFrom, container.Command, container.Args, treatAsOptional)
 		}
 		for _, container := range spec.EphemeralContainers {
-			addContainer(ns, container.Env, container.EnvFrom, treatAsOptional)
+			addContainer(ns, container.Env, container.EnvFrom, container.Command, container.Args, treatAsOptional)
 		}
 		for _, volume := range spec.Volumes {
 			if volume.ConfigMap != nil {
@@ -1198,7 +1250,157 @@ func (s *ClusterScanner) configMapReferenceRequirements(ctx context.Context, nam
 	for _, workload := range cronJobs.Items {
 		addPodSpec(workload.Namespace, workload.Spec.JobTemplate.Spec.Template.Spec, false)
 	}
+	if fluxErr := s.collectFluxConfigMapReferences(ctx, namespace, addReference); fluxErr != nil {
+		return nil, fluxErr
+	}
 	return references, nil
+}
+
+type namespacedConfigMapRef struct {
+	namespace string
+	name      string
+}
+
+func isSystemOrOperatorManagedConfigMap(cm *corev1.ConfigMap) bool {
+	if cm == nil {
+		return false
+	}
+	if cm.Name == "kube-root-ca.crt" || cm.Name == "istio-ca-crl" || cm.Name == "cnpg-default-monitoring" {
+		return true
+	}
+	if len(cm.Labels) == 0 {
+		return false
+	}
+	if cm.Labels["istio.io/config"] == "true" || cm.Labels["cnpg.io/reload"] == "true" {
+		return true
+	}
+	for _, key := range []string{
+		"reloader.stakater.com/meta-info",
+		"common.k8s.elastic.co/type",
+		"grafana_dashboard",
+		"grafana_datasource",
+		"grafana_folder",
+	} {
+		if strings.TrimSpace(cm.Labels[key]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func configMapFlagRefs(defaultNS string, args []string) []namespacedConfigMapRef {
+	var refs []namespacedConfigMapRef
+	parseRef := func(raw string) {
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			return
+		}
+		refNS := defaultNS
+		refName := val
+		if slash := strings.IndexByte(val, '/'); slash >= 0 {
+			nsPart := strings.TrimSpace(val[:slash])
+			namePart := strings.TrimSpace(val[slash+1:])
+			if namePart == "" {
+				return
+			}
+			refName = namePart
+			if nsPart != "" && nsPart != "$(POD_NAMESPACE)" && nsPart != "$(NAMESPACE)" && !strings.HasPrefix(nsPart, "$(") {
+				refNS = nsPart
+			}
+		}
+		if refName != "" && !strings.HasPrefix(refName, "$(") {
+			refs = append(refs, namespacedConfigMapRef{namespace: refNS, name: refName})
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		for _, prefix := range []string{"--configmap=", "--config-map-name=", "-configmap="} {
+			if strings.HasPrefix(arg, prefix) {
+				parseRef(strings.TrimPrefix(arg, prefix))
+			}
+		}
+		if (arg == "--configmap" || arg == "--config-map-name") && i+1 < len(args) {
+			parseRef(args[i+1])
+			i++
+		}
+	}
+	return refs
+}
+
+func (s *ClusterScanner) collectFluxConfigMapReferences(ctx context.Context, namespace string, addReference func(ns, name string, optional bool)) error {
+	dyn := s.getDynamicClient()
+	if dyn == nil {
+		return nil
+	}
+	opts := unscopedDependencyListOptions(ctx)
+	listFlux := func(gvrs []schema.GroupVersionResource, extract func(obj *unstructured.Unstructured)) error {
+		for _, gvr := range gvrs {
+			list, err := dyn.Resource(gvr).Namespace(namespace).List(ctx, opts)
+			if err != nil {
+				if isIgnorableFluxCRDError(err) {
+					continue
+				}
+				return err
+			}
+			for index := range list.Items {
+				extract(&list.Items[index])
+			}
+			return nil
+		}
+		return nil
+	}
+	if err := listFlux([]schema.GroupVersionResource{
+		{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"},
+		{Group: "helm.toolkit.fluxcd.io", Version: "v2beta2", Resource: "helmreleases"},
+		{Group: "helm.toolkit.fluxcd.io", Version: "v2beta1", Resource: "helmreleases"},
+	}, func(obj *unstructured.Unstructured) {
+		entries, found, _ := unstructured.NestedSlice(obj.Object, "spec", "valuesFrom")
+		if !found {
+			return
+		}
+		for _, raw := range entries {
+			entry, ok := raw.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			kind, _ := entry["kind"].(string)
+			name, _ := entry["name"].(string)
+			optional, _ := entry["optional"].(bool)
+			if strings.EqualFold(strings.TrimSpace(kind), "ConfigMap") && strings.TrimSpace(name) != "" {
+				addReference(obj.GetNamespace(), strings.TrimSpace(name), optional)
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	return listFlux([]schema.GroupVersionResource{
+		{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"},
+		{Group: "kustomize.toolkit.fluxcd.io", Version: "v1beta2", Resource: "kustomizations"},
+	}, func(obj *unstructured.Unstructured) {
+		entries, found, _ := unstructured.NestedSlice(obj.Object, "spec", "postBuild", "substituteFrom")
+		if !found {
+			return
+		}
+		for _, raw := range entries {
+			entry, ok := raw.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			kind, _ := entry["kind"].(string)
+			name, _ := entry["name"].(string)
+			optional, _ := entry["optional"].(bool)
+			if strings.EqualFold(strings.TrimSpace(kind), "ConfigMap") && strings.TrimSpace(name) != "" {
+				addReference(obj.GetNamespace(), strings.TrimSpace(name), optional)
+			}
+		}
+	})
+}
+
+func isIgnorableFluxCRDError(err error) bool {
+	return apierrors.IsNotFound(err) ||
+		apierrors.IsForbidden(err) ||
+		apierrors.IsMethodNotSupported(err) ||
+		meta.IsNoMatchError(err)
 }
 
 func namespaceKey(namespace, name string) string { return namespace + "\x00" + name }

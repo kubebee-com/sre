@@ -865,3 +865,36 @@ func TestClusterTimeZoneFlagWiring(t *testing.T) {
 		t.Fatalf("cliRuntimeArgs = %#v, want [--cluster-timezone America/Los_Angeles]", runtimeArgs)
 	}
 }
+
+func TestRunSingleScanExcludesSolverIssuesFromServerActiveIssuesAndSelfAgentLogs(t *testing.T) {
+	cfg := &config.Config{AgentSolverNamespace: "sre"}
+	solverJob := &scanner.Issue{
+		ID: "sre/Job/sre-solver-plan-codex-abc/JobBackoffLimitExceeded", Namespace: "sre",
+		Kind: "Job", Name: "sre-solver-plan-codex-abc", Category: scanner.CategoryJobBackoffExceeded, Severity: scanner.SeverityHigh,
+	}
+	selfLog := &scanner.Issue{
+		ID: "sre/Pod/sre-agent-95f585656-kk4p7/PodLogError", Namespace: "sre",
+		Kind: "Pod", Name: "sre-agent-95f585656-kk4p7", Category: scanner.CategoryPodLogError, Severity: scanner.SeverityMedium,
+	}
+	selfCrash := &scanner.Issue{
+		ID: "sre/Deployment/sre-agent/CrashLoop", Namespace: "sre",
+		Kind: "Deployment", Name: "sre-agent", Category: scanner.CategoryCrashLoop, Severity: scanner.SeverityHigh,
+	}
+	appIssue := crashLoopIssue("web-0")
+
+	scan := newAlertScan(t, cfg, triage.NewRuleBasedProvider(), solverJob, selfLog, appIssue)
+	if err := runSingleScanWithAutoInvestigator(context.Background(), cfg, scan.service, scan.provider, scan.engine, nil, scan.server, cfg.ScanPlan(), nil); err != nil {
+		t.Fatalf("runSingleScanWithAutoInvestigator() error = %v", err)
+	}
+	for _, iss := range scan.server.ActiveIssuesSnapshot() {
+		if iss.Name == solverJob.Name {
+			t.Fatalf("solver issue leaked into ActiveIssuesSnapshot: %#v", iss)
+		}
+	}
+	if isAutoInvestigateCandidate(cfg, selfLog) {
+		t.Fatal("sre-agent PodLogError should not be eligible for auto-investigation")
+	}
+	if !isAutoInvestigateCandidate(cfg, selfCrash) {
+		t.Fatal("real sre-agent Deployment CrashLoopBackOff should remain eligible for auto-investigation")
+	}
+}

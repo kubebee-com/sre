@@ -290,6 +290,9 @@ func LegacyMain() {
 			}
 		}
 	}
+	if solverNSAware, ok := clusterScanner.(interface{ SetSolverNamespace(string) }); ok {
+		solverNSAware.SetSolverNamespace(cfg.AgentSolverNamespace)
+	}
 	if cfg.EnableAWSEKS {
 		registrar, registrarOK := clusterScanner.(integration.AnalyzerRegistrar)
 		if !registrarOK {
@@ -1335,7 +1338,7 @@ func runSingleScanWithAutoInvestigator(
 	if report == nil {
 		return fmt.Errorf("scanner returned an empty report")
 	}
-	issues := report.Issues
+	issues := filterAlertableIssues(cfg, report.Issues)
 	if webhookIssues := srv.ActiveWebhookIssues(); len(webhookIssues) > 0 {
 		seen := make(map[string]bool, len(issues)+len(webhookIssues))
 		for _, iss := range issues {
@@ -1344,7 +1347,7 @@ func runSingleScanWithAutoInvestigator(
 			}
 		}
 		for _, wIss := range webhookIssues {
-			if wIss != nil && !seen[wIss.ID] {
+			if wIss != nil && !isSolverSelfIssue(cfg, wIss) && !seen[wIss.ID] {
 				seen[wIss.ID] = true
 				issues = append(issues, wIss)
 			}

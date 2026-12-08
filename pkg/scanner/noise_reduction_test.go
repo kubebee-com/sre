@@ -17,7 +17,10 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	coretypedv1 "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -1030,5 +1033,202 @@ func TestScanPodLogsCurrentUsesSinceSecondsEvenWithRestarts(t *testing.T) {
 	}
 	if currentSinceSeconds == "" || currentSinceSeconds == "0" {
 		t.Fatalf("expected non-zero sinceSeconds on current container logs with RestartCount>0, got %q", currentSinceSeconds)
+	}
+}
+
+func TestScanPodLogsSkipsSolverSandboxesBenignGRPCNilAndSelfOrchestrationLogs(t *testing.T) {
+	now := time.Now().UTC()
+	solverPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sre-solver-plan-codex-1234-abc",
+			Namespace: "sre",
+			Labels: map[string]string{
+				"app.kubernetes.io/component":  "sre-agent-sandbox",
+				"app.kubernetes.io/managed-by": "kubebee-sre",
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "agent", Ready: false}},
+		},
+	}
+	selfAgentPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sre-agent-95f585656-kk4p7",
+			Namespace: "sre",
+			Labels:    map[string]string{"app.kubernetes.io/name": "sre-agent"},
+		},
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "sre-agent", Ready: true}},
+		},
+	}
+	csiNodePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "csi-node-abc", Namespace: "storage"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:         "node-driver-registrar",
+				Ready:        true,
+				RestartCount: 1,
+				State: corev1.ContainerState{
+					Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-2 * time.Hour))},
+				},
+			}},
+		},
+	}
+	realErrorPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-server-0", Namespace: "apps"},
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: "api", Ready: true}},
+		},
+	}
+
+	base, _ := url.Parse("http://logs.invalid")
+	client := optionAwareLogClient{
+		Interface: fake.NewSimpleClientset(solverPod, selfAgentPod, csiNodePod, realErrorPod),
+		base:      base,
+		httpClient: &http.Client{Transport: coverageRoundTripper(func(r *http.Request) (*http.Response, error) {
+			path := r.URL.Path
+			body := "all healthy\n"
+			switch {
+			case strings.Contains(path, "/sre-solver-plan-codex-1234-abc/"):
+				body = "2026-12-08T23:11:25Z  WARN error=HTTP 503\nERROR: unexpected status 503\n"
+			case strings.Contains(path, "/sre-agent-95f585656-kk4p7/"):
+				body = "2026/12/08 23:09:45 Auto-investigation failed for cert-manager/pod: solver job sre-solver-plan-codex-abc failed: ERROR: unexpected status 503\n2026/12/08 23:14:07 Pre-alert triage failed for issue x: OpenAI-compatible diagnose returned HTTP status 503\n"
+			case strings.Contains(path, "/csi-node-abc/"):
+				body = "I1208 23:18:41.266709       1 connection.go:250] GRPC error: <nil>\n"
+			case strings.Contains(path, "/api-server-0/"):
+				body = "2026-12-08T23:18:41Z error: failed to connect to primary database\n"
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: &coverageStringBody{strings.NewReader(body)}}, nil
+		})},
+	}
+
+	issues, err := NewClusterScanner(client).scanPodLogs(context.Background(), "")
+	if err != nil {
+		t.Fatalf("scanPodLogs() error = %v", err)
+	}
+	if len(issues) != 1 || issues[0].Name != "api-server-0" {
+		t.Fatalf("scanPodLogs() = %#v, want only api-server-0", issues)
+	}
+}
+
+func TestScanConfigMapsSkipsSystemOperatorSidecarFluxAndCLIFlagReferences(t *testing.T) {
+	helmReleaseGVR := schema.GroupVersionResource{Group: "helm.toolkit.fluxcd.io", Version: "v2", Resource: "helmreleases"}
+	kustomizationGVR := schema.GroupVersionResource{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Resource: "kustomizations"}
+
+	typedClient := fake.NewSimpleClientset(
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "kube-root-ca.crt", Namespace: "apps"}, Data: map[string]string{"ca.crt": "pem"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "istio-ca-crl", Namespace: "apps", Labels: map[string]string{"istio.io/config": "true"}}, Data: map[string]string{"crl": "pem"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cnpg-default-monitoring", Namespace: "apps", Labels: map[string]string{"cnpg.io/reload": "true"}}, Data: map[string]string{"queries": "ok"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cilium-dashboard", Namespace: "kube-system", Labels: map[string]string{"grafana_dashboard": "1"}}, Data: map[string]string{"dash.json": "{}"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ingress-nginx-controller", Namespace: "ingress-nginx"}, Data: map[string]string{"use-proxy-protocol": "true"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "backrest-values", Namespace: "flux-system"}, Data: map[string]string{"values.yaml": "ok"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "kustomize-vars", Namespace: "flux-system"}, Data: map[string]string{"DOMAIN": "example.com"}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "genuinely-unused", Namespace: "apps"}, Data: map[string]string{"k": "v"}},
+		&appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "ingress-nginx-controller", Namespace: "ingress-nginx"},
+			Spec: appsv1.DaemonSetSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{
+							Name: "controller",
+							Args: []string{"/nginx-ingress-controller", "--configmap=$(POD_NAMESPACE)/ingress-nginx-controller"},
+						}},
+					},
+				},
+			},
+		},
+	)
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			helmReleaseGVR:   "HelmReleaseList",
+			kustomizationGVR: "KustomizationList",
+		},
+		&unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "helm.toolkit.fluxcd.io/v2",
+			"kind":       "HelmRelease",
+			"metadata":   map[string]interface{}{"name": "backrest", "namespace": "flux-system"},
+			"spec": map[string]interface{}{
+				"valuesFrom": []interface{}{map[string]interface{}{"kind": "ConfigMap", "name": "backrest-values"}},
+			},
+		}},
+		&unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+			"kind":       "Kustomization",
+			"metadata":   map[string]interface{}{"name": "apps", "namespace": "flux-system"},
+			"spec": map[string]interface{}{
+				"postBuild": map[string]interface{}{
+					"substituteFrom": []interface{}{map[string]interface{}{"kind": "ConfigMap", "name": "kustomize-vars"}},
+				},
+			},
+		}},
+	)
+
+	sc := NewClusterScanner(typedClient)
+	sc.SetDynamicClient(dynClient)
+	issues, err := sc.scanConfigMaps(context.Background(), "")
+	if err != nil {
+		t.Fatalf("scanConfigMaps() error = %v", err)
+	}
+	unused := make([]string, 0)
+	for _, issue := range issues {
+		if issue.Category == CategoryConfigMapUnused {
+			unused = append(unused, issue.Namespace+"/"+issue.Name)
+		}
+	}
+	if len(unused) != 1 || unused[0] != "apps/genuinely-unused" {
+		t.Fatalf("ConfigMapUnused findings = %v, want only [apps/genuinely-unused]", unused)
+	}
+}
+
+func TestScannerExcludesSolverSandboxPodsJobsAndEvents(t *testing.T) {
+	backoffZero := int32(0)
+	client := fake.NewSimpleClientset(
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sre-solver-plan-codex-dead-pod",
+				Namespace: "sre",
+				Labels: map[string]string{
+					"app.kubernetes.io/component":  "sre-agent-sandbox",
+					"app.kubernetes.io/managed-by": "kubebee-sre",
+				},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodFailed},
+		},
+		&batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sre-solver-plan-codex-dead",
+				Namespace: "sre",
+				Labels: map[string]string{
+					"app.kubernetes.io/component":  "sre-agent-sandbox",
+					"app.kubernetes.io/managed-by": "kubebee-sre",
+				},
+			},
+			Spec:   batchv1.JobSpec{BackoffLimit: &backoffZero},
+			Status: batchv1.JobStatus{Failed: 1, Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded"}}},
+		},
+		&corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Name: "solver-ev", Namespace: "sre"},
+			Type:           corev1.EventTypeWarning,
+			Reason:         "BackoffLimitExceeded",
+			Message:        "Job has reached the specified backoff limit",
+			InvolvedObject: corev1.ObjectReference{Kind: "Job", Name: "sre-solver-plan-codex-dead", Namespace: "sre"},
+		},
+	)
+
+	sc := NewClusterScanner(client)
+	sc.SetSolverNamespace("sre")
+	for _, fn := range []func(context.Context, string) ([]*Issue, error){sc.scanPods, sc.scanJobs, sc.scanWarningEvents} {
+		issues, err := fn(context.Background(), "sre")
+		if err != nil {
+			t.Fatalf("scanner error = %v", err)
+		}
+		if len(issues) != 0 {
+			t.Fatalf("expected solver self-issues to be excluded, got %#v", issues)
+		}
 	}
 }

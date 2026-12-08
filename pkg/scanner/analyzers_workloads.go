@@ -189,6 +189,9 @@ func (s *ClusterScanner) scanJobs(ctx context.Context, namespace string) ([]*Iss
 	var issues []*Issue
 	for index := range jobs.Items {
 		job := &jobs.Items[index]
+		if s.isSolverSandboxMeta(job.ObjectMeta) {
+			continue
+		}
 		jobIssues := analyzeJobFailures(job, now)
 		if len(jobIssues) == 0 {
 			continue

@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/kubebee-com/sre/pkg/sanitizer"
@@ -34,6 +35,8 @@ type slowAnalyzerCacheEntry struct {
 
 type ClusterScanner struct {
 	client               kubernetes.Interface
+	dynamicMu            sync.RWMutex
+	dynamicClient        dynamic.Interface
 	cleaner              *PodCleaner
 	historyRecordMu      sync.Mutex
 	history              HistoryStore
@@ -44,6 +47,8 @@ type ClusterScanner struct {
 	slowCache            map[string]slowAnalyzerCacheEntry
 	defaultTimeZoneMu    sync.RWMutex
 	defaultTimeZone      *time.Location
+	solverNamespaceMu    sync.RWMutex
+	solverNamespace      string
 	nowFn                func() time.Time
 }
 
@@ -69,6 +74,10 @@ func NewClusterScanner(client kubernetes.Interface) *ClusterScanner {
 			defaultTZ = loc
 		}
 	}
+	solverNS := strings.TrimSpace(os.Getenv("SRE_AGENT_SOLVER_NAMESPACE"))
+	if solverNS == "" {
+		solverNS = "sre"
+	}
 	return &ClusterScanner{
 		client:               client,
 		cleaner:              NewPodCleaner(client),
@@ -76,8 +85,78 @@ func NewClusterScanner(client kubernetes.Interface) *ClusterScanner {
 		slowAnalyzerInterval: slowInterval,
 		slowCache:            make(map[string]slowAnalyzerCacheEntry),
 		defaultTimeZone:      defaultTZ,
+		solverNamespace:      solverNS,
 		nowFn:                time.Now,
 	}
+}
+
+// SetDynamicClient configures an optional dynamic Kubernetes client used by
+// built-in analyzers to inspect CRD references such as Flux HelmReleases.
+func (s *ClusterScanner) SetDynamicClient(client dynamic.Interface) {
+	if s == nil {
+		return
+	}
+	s.dynamicMu.Lock()
+	s.dynamicClient = client
+	s.dynamicMu.Unlock()
+}
+
+func (s *ClusterScanner) getDynamicClient() dynamic.Interface {
+	if s == nil {
+		return nil
+	}
+	s.dynamicMu.RLock()
+	client := s.dynamicClient
+	s.dynamicMu.RUnlock()
+	return client
+}
+
+// SetSolverNamespace configures the namespace where sandbox solver Jobs/Pods run
+// so scanner analyzers exclude ephemeral solver self-issues.
+func (s *ClusterScanner) SetSolverNamespace(namespace string) {
+	if s == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(namespace)
+	if trimmed == "" {
+		trimmed = "sre"
+	}
+	s.solverNamespaceMu.Lock()
+	s.solverNamespace = trimmed
+	s.solverNamespaceMu.Unlock()
+}
+
+func (s *ClusterScanner) solverNamespaceName() string {
+	if s == nil {
+		return "sre"
+	}
+	s.solverNamespaceMu.RLock()
+	ns := s.solverNamespace
+	s.solverNamespaceMu.RUnlock()
+	if ns == "" {
+		return "sre"
+	}
+	return ns
+}
+
+func isSolverSandboxLabels(labelsMap map[string]string) bool {
+	if len(labelsMap) == 0 {
+		return false
+	}
+	return labelsMap["app.kubernetes.io/component"] == "sre-agent-sandbox" &&
+		labelsMap["app.kubernetes.io/managed-by"] == "kubebee-sre"
+}
+
+func (s *ClusterScanner) isSolverSandboxMeta(meta metav1.ObjectMeta) bool {
+	if isSolverSandboxLabels(meta.Labels) {
+		return true
+	}
+	return s.isSolverNamedTarget(meta.Namespace, meta.Name)
+}
+
+func (s *ClusterScanner) isSolverNamedTarget(namespace, name string) bool {
+	return strings.EqualFold(strings.TrimSpace(namespace), s.solverNamespaceName()) &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), "sre-solver-")
 }
 
 // SetDefaultTimeZone configures the fallback IANA time zone for CronJobs that
@@ -259,8 +338,8 @@ func (s *ClusterScanner) scanPods(ctx context.Context, namespace string) ([]*Iss
 	var issues []*Issue
 	var enrichmentErrors []error
 	for _, pod := range pods.Items {
-		// Ignore Succeeded/Completed pods from normal anomaly alert (handled by Cleaner)
-		if pod.Status.Phase == corev1.PodSucceeded {
+		// Ignore Succeeded/Completed pods and ephemeral SRE solver sandbox pods.
+		if pod.Status.Phase == corev1.PodSucceeded || s.isSolverSandboxMeta(pod.ObjectMeta) {
 			continue
 		}
 
@@ -1584,6 +1663,9 @@ func (s *ClusterScanner) scanWarningEvents(ctx context.Context, namespace string
 		name := strings.TrimSpace(event.InvolvedObject.Name)
 		if name == "" {
 			name = event.Name
+		}
+		if s.isSolverNamedTarget(event.Namespace, name) {
+			continue
 		}
 		reason := strings.TrimSpace(event.Reason)
 		if reason == "" {

@@ -189,3 +189,46 @@ func TestLoopPreventionBySourceAndPrefix(t *testing.T) {
 		t.Fatalf("expected 2 ignored alerts, got %d", res.IgnoredCount)
 	}
 }
+
+func TestResolveKubeStateMetricsAlertPrefersWorkloadOverScrapePod(t *testing.T) {
+	payload := &WebhookPayload{
+		Alerts: []WebhookAlert{
+			{
+				Status: "firing",
+				Labels: map[string]string{
+					"alertname": "KubeJobFailed",
+					"container": "kube-state-metrics",
+					"job":       "kube-state-metrics",
+					"job_name":  "quantvibe-discovery-refresh-29946150",
+					"namespace": "quantvibe",
+					"pod":       "monitoring-monitoring-kube-state-metrics-74dcf8956d-w8v9t",
+					"service":   "monitoring-monitoring-kube-state-metrics",
+					"severity":  "warning",
+				},
+			},
+			{
+				Status: "firing",
+				Labels: map[string]string{
+					"alertname": "KubePodCrashLooping",
+					"job":       "kube-state-metrics",
+					"namespace": "apps",
+					"pod":       "api-0",
+					"severity":  "warning",
+				},
+			},
+		},
+	}
+
+	res := ConvertPayload(payload, time.Now().UTC())
+	if len(res.FiringIssues) != 2 {
+		t.Fatalf("expected 2 firing issues, got %d", len(res.FiringIssues))
+	}
+	jobIssue := res.FiringIssues[0]
+	if jobIssue.Namespace != "quantvibe" || jobIssue.Kind != "Job" || jobIssue.Name != "quantvibe-discovery-refresh-29946150" {
+		t.Fatalf("KubeJobFailed target = %s/%s/%s, want quantvibe/Job/quantvibe-discovery-refresh-29946150", jobIssue.Namespace, jobIssue.Kind, jobIssue.Name)
+	}
+	podIssue := res.FiringIssues[1]
+	if podIssue.Namespace != "apps" || podIssue.Kind != "Pod" || podIssue.Name != "api-0" {
+		t.Fatalf("KubePodCrashLooping target = %s/%s/%s, want apps/Pod/api-0", podIssue.Namespace, podIssue.Kind, podIssue.Name)
+	}
+}

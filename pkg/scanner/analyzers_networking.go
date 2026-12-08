@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -193,6 +194,9 @@ func (s *ClusterScanner) scanNetworkPolicies(ctx context.Context, namespace stri
 		return nil, err
 	}
 
+	workloadTemplates := sync.OnceValues(func() (map[string][]map[string]string, error) {
+		return s.namespaceWorkloadPodLabels(ctx, namespace)
+	})
 	var issues []*Issue
 	for _, np := range netpols.Items {
 		selector, err := metav1.LabelSelectorAsSelector(&np.Spec.PodSelector)
@@ -220,6 +224,9 @@ func (s *ClusterScanner) scanNetworkPolicies(ctx context.Context, namespace stri
 			return nil, fmt.Errorf("list pods matching NetworkPolicy %s/%s: %w", np.Namespace, np.Name, listErr)
 		}
 		if networkPolicySelectorIsEmpty(np.Spec.PodSelector) {
+			if isIntentionalNamespaceWidePolicy(np) {
+				continue
+			}
 			issues = append(issues, &Issue{
 				ID:            generateIssueID(np.Namespace, "NetworkPolicy", np.Name, "WideSelector"),
 				Namespace:     np.Namespace,
@@ -233,6 +240,10 @@ func (s *ClusterScanner) scanNetworkPolicies(ctx context.Context, namespace stri
 				LastObserved:  np.CreationTimestamp.Time,
 			})
 		} else if len(matchingPods.Items) == 0 {
+			templatesByNS, tplErr := workloadTemplates()
+			if tplErr == nil && selectorMatchesAnyLabelSet(selector, templatesByNS[np.Namespace]) {
+				continue
+			}
 			issues = append(issues, &Issue{
 				ID:        generateIssueID(np.Namespace, "NetworkPolicy", np.Name, string(CategoryNetworkPolicyOrphaned)),
 				Namespace: np.Namespace,
@@ -270,4 +281,87 @@ func networkPolicyPodListOptions(ctx context.Context, policySelector labels.Sele
 
 func networkPolicySelectorIsEmpty(selector metav1.LabelSelector) bool {
 	return len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0
+}
+
+// isIntentionalNamespaceWidePolicy returns true when an empty podSelector
+// policy declares explicit policyTypes and contains no unbounded allow-all
+// ingress/egress rules (such as default-deny or restricted baseline egress).
+func isIntentionalNamespaceWidePolicy(np networkingv1.NetworkPolicy) bool {
+	if len(np.Spec.PolicyTypes) == 0 {
+		return false
+	}
+	for _, rule := range np.Spec.Ingress {
+		if len(rule.From) == 0 && len(rule.Ports) == 0 {
+			return false
+		}
+	}
+	for _, rule := range np.Spec.Egress {
+		if len(rule.To) == 0 && len(rule.Ports) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func selectorMatchesAnyLabelSet(selector labels.Selector, labelSets []map[string]string) bool {
+	for _, set := range labelSets {
+		if selector.Matches(labels.Set(set)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ClusterScanner) namespaceWorkloadPodLabels(ctx context.Context, namespace string) (map[string][]map[string]string, error) {
+	byNS := make(map[string][]map[string]string)
+	opts := unscopedDependencyListOptions(ctx)
+	add := func(ns string, podLabels map[string]string) {
+		if len(podLabels) == 0 {
+			return
+		}
+		byNS[ns] = append(byNS[ns], podLabels)
+	}
+	if deps, err := s.client.AppsV1().Deployments(namespace).List(ctx, opts); err != nil {
+		return nil, err
+	} else {
+		for index := range deps.Items {
+			add(deps.Items[index].Namespace, deps.Items[index].Spec.Template.Labels)
+		}
+	}
+	if stsList, err := s.client.AppsV1().StatefulSets(namespace).List(ctx, opts); err != nil {
+		return nil, err
+	} else {
+		for index := range stsList.Items {
+			add(stsList.Items[index].Namespace, stsList.Items[index].Spec.Template.Labels)
+		}
+	}
+	if dsList, err := s.client.AppsV1().DaemonSets(namespace).List(ctx, opts); err != nil {
+		return nil, err
+	} else {
+		for index := range dsList.Items {
+			add(dsList.Items[index].Namespace, dsList.Items[index].Spec.Template.Labels)
+		}
+	}
+	if rsList, err := s.client.AppsV1().ReplicaSets(namespace).List(ctx, opts); err != nil {
+		return nil, err
+	} else {
+		for index := range rsList.Items {
+			add(rsList.Items[index].Namespace, rsList.Items[index].Spec.Template.Labels)
+		}
+	}
+	if jobList, err := s.client.BatchV1().Jobs(namespace).List(ctx, opts); err != nil {
+		return nil, err
+	} else {
+		for index := range jobList.Items {
+			add(jobList.Items[index].Namespace, jobList.Items[index].Spec.Template.Labels)
+		}
+	}
+	if cjList, err := s.client.BatchV1().CronJobs(namespace).List(ctx, opts); err != nil {
+		return nil, err
+	} else {
+		for index := range cjList.Items {
+			add(cjList.Items[index].Namespace, cjList.Items[index].Spec.JobTemplate.Spec.Template.Labels)
+		}
+	}
+	return byNS, nil
 }

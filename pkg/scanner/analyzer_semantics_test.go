@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -515,4 +517,93 @@ func containerSecurityID(name string) string {
 		return "ephemeral-" + name
 	}
 	return name
+}
+
+func TestScanNetworkPoliciesExemptsDefaultDenyBaselinesAndCronJobTemplates(t *testing.T) {
+	port2049 := intstr.FromInt(2049)
+	client := fake.NewSimpleClientset(
+		&networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "default-deny", Namespace: "apps"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{},
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
+			},
+		},
+		&networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "allow-nfs-egress", Namespace: "apps"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{},
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+				Egress: []networkingv1.NetworkPolicyEgressRule{{
+					Ports: []networkingv1.NetworkPolicyPort{{Port: &port2049}},
+					To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "192.168.8.8/32"}}},
+				}},
+			},
+		},
+		&networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "allow-all-egress", Namespace: "apps"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{},
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+				Egress:      []networkingv1.NetworkPolicyEgressRule{{}},
+			},
+		},
+		&networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "cron-egress", Namespace: "apps"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/component": "backup"}},
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+			},
+		},
+		&networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "truly-orphaned", Namespace: "apps"},
+			Spec: networkingv1.NetworkPolicySpec{
+				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "removed"}},
+				PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			},
+		},
+		&batchv1.CronJob{
+			ObjectMeta: metav1.ObjectMeta{Name: "hourly-backup", Namespace: "apps"},
+			Spec: batchv1.CronJobSpec{
+				Schedule: "0 * * * *",
+				JobTemplate: batchv1.JobTemplateSpec{
+					Spec: batchv1.JobSpec{
+						Template: corev1.PodTemplateSpec{
+							ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app.kubernetes.io/component": "backup"}},
+							Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "backup"}}},
+						},
+					},
+				},
+			},
+		},
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "apps"},
+			Spec: appsv1.DeploymentSpec{
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}},
+				},
+			},
+		},
+	)
+
+	issues, err := NewClusterScanner(client).scanNetworkPolicies(context.Background(), "apps")
+	if err != nil {
+		t.Fatalf("scanNetworkPolicies() error = %v", err)
+	}
+	if hasIssue(issues, "default-deny", CategoryNetworkPolicyWide) {
+		t.Fatalf("default-deny policy falsely flagged as wide selector: %#v", issues)
+	}
+	if hasIssue(issues, "allow-nfs-egress", CategoryNetworkPolicyWide) {
+		t.Fatalf("restricted baseline egress policy falsely flagged as wide selector: %#v", issues)
+	}
+	if !hasIssue(issues, "allow-all-egress", CategoryNetworkPolicyWide) {
+		t.Fatalf("unbounded allow-all egress policy should be flagged as wide selector: %#v", issues)
+	}
+	if hasIssue(issues, "cron-egress", CategoryNetworkPolicyOrphaned) {
+		t.Fatalf("CronJob NetworkPolicy falsely flagged as orphaned between runs: %#v", issues)
+	}
+	if !hasIssue(issues, "truly-orphaned", CategoryNetworkPolicyOrphaned) {
+		t.Fatalf("unmatched NetworkPolicy should be flagged as orphaned: %#v", issues)
+	}
 }
