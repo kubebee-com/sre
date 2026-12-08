@@ -354,3 +354,123 @@ noisy corrupted output
 		t.Fatalf("unexpected BuildContainerCommand script: %v", cmd)
 	}
 }
+
+func TestK8sJobRunnerCreateAndOpenPRFallsBackToExistingPR(t *testing.T) {
+	newRunner := func(t *testing.T, logOut string, check func(context.Context, string, string, string) (*PRLookupResult, error)) *K8sJobRunner {
+		t.Helper()
+		client := fake.NewSimpleClientset()
+		client.PrependReactor("create", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			job := action.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+			job.Status.Succeeded = 1
+			_ = client.Tracker().Add(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      job.Name + "-pod",
+					Namespace: job.Namespace,
+					Labels:    map[string]string{"job-name": job.Name},
+				},
+			})
+			return false, nil, nil
+		})
+		runner := NewK8sJobRunner(client, Config{
+			Enabled:          true,
+			Namespace:        "sre",
+			RuntimeClassName: "gvisor",
+			Timeout:          30 * time.Second,
+			Repos: []GitRepoConfig{
+				{Key: "myk3s", URL: "https://github.com/org/myk3s.git", BaseBranch: "main", BranchPrefix: "sre-fix/", Default: true},
+			},
+		})
+		runner.pollInterval = 5 * time.Millisecond
+		runner.logFetcher = func(ctx context.Context, namespace, podName, container string) (string, error) {
+			return logOut, nil
+		}
+		runner.prChecker = check
+		return runner
+	}
+
+	baseReq := PRRequest{
+		Issue: &scanner.Issue{
+			ID:        "issue-1",
+			Namespace: "monitoring",
+			Kind:      "Deployment",
+			Name:      "grafana",
+			Category:  scanner.CategoryPodLogError,
+			Severity:  scanner.SeverityMedium,
+			Summary:   "Test fallback",
+		},
+		TargetRepo: "myk3s",
+		Branch:     "sre-fix/test-branch",
+		Draft:      true,
+	}
+
+	t.Run("recovers open PR on target branch when stdout only had cross-repo URL", func(t *testing.T) {
+		runner := newRunner(
+			t,
+			"Mentioned upstream ref https://github.com/grafana/grafana/pull/120283 but omitted target URL.",
+			func(ctx context.Context, repoKey, branch, branchStem string) (*PRLookupResult, error) {
+				if repoKey != "myk3s" || branch != "sre-fix/test-branch" {
+					t.Fatalf("unexpected prChecker args: repoKey=%q branch=%q", repoKey, branch)
+				}
+				return &PRLookupResult{
+					Found:    true,
+					State:    "open",
+					PRURL:    "https://github.com/org/myk3s/pull/77",
+					PRNumber: 77,
+					Branch:   branch,
+					Draft:    true,
+				}, nil
+			},
+		)
+		res, err := runner.CreateAndOpenPR(context.Background(), baseReq)
+		if err != nil {
+			t.Fatalf("CreateAndOpenPR() error = %v", err)
+		}
+		if res.PRURL != "https://github.com/org/myk3s/pull/77" || res.PRNumber != 77 || res.Reused || res.JobName == "" {
+			t.Fatalf("unexpected CreateAndOpenPR fallback result: %+v", res)
+		}
+	})
+
+	t.Run("recovers closed-unmerged PR as SkippedClosed", func(t *testing.T) {
+		runner := newRunner(
+			t,
+			"No PR URL emitted.",
+			func(ctx context.Context, repoKey, branch, branchStem string) (*PRLookupResult, error) {
+				return &PRLookupResult{
+					Found:    true,
+					State:    "closed",
+					Merged:   false,
+					PRURL:    "https://github.com/org/myk3s/pull/76",
+					PRNumber: 76,
+					Branch:   branch,
+				}, nil
+			},
+		)
+		res, err := runner.CreateAndOpenPR(context.Background(), baseReq)
+		if err != nil {
+			t.Fatalf("CreateAndOpenPR() error = %v", err)
+		}
+		if !res.SkippedClosed || res.PRNumber != 76 {
+			t.Fatalf("expected SkippedClosed PR #76, got %+v", res)
+		}
+	})
+
+	t.Run("returns parse error when fallback finds nothing or merged PR", func(t *testing.T) {
+		for label, lookup := range map[string]*PRLookupResult{
+			"not_found": {Found: false},
+			"merged":    {Found: true, State: "closed", Merged: true, PRURL: "https://github.com/org/myk3s/pull/75", PRNumber: 75},
+		} {
+			t.Run(label, func(t *testing.T) {
+				runner := newRunner(
+					t,
+					"Referenced https://github.com/grafana/grafana/pull/120283 only.",
+					func(ctx context.Context, repoKey, branch, branchStem string) (*PRLookupResult, error) {
+						return lookup, nil
+					},
+				)
+				if _, err := runner.CreateAndOpenPR(context.Background(), baseReq); err == nil {
+					t.Fatalf("expected parse error for fallback case %s", label)
+				}
+			})
+		}
+	})
+}

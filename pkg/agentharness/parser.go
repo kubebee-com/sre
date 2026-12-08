@@ -235,11 +235,19 @@ func extractJSONObject(text string) string {
 // output, preferring explicit ===SRE_PR_RESULT_BEGIN=== markers or JSON
 // payloads and falling back to scanning for a GitHub pull request URL.
 func ParsePRResultOutput(raw string, secretValues ...string) (*PRResult, error) {
+	return ParsePRResultOutputForRepo(raw, "", secretValues...)
+}
+
+// ParsePRResultOutputForRepo behaves like ParsePRResultOutput while rejecting
+// cross-repository pull request URLs whenever expectedRepoURL resolves to an
+// owner/repo pair.
+func ParsePRResultOutputForRepo(raw, expectedRepoURL string, secretValues ...string) (*PRResult, error) {
 	redactor := sanitizer.RedactorForSecrets(secretValues...)
 	sanitized := redactor.SanitizeText(strings.TrimSpace(raw))
 	if sanitized == "" {
 		return nil, errors.New("agent PR job returned empty output")
 	}
+	expectedOwner, expectedRepo := expectedPRRepoOwnerName(expectedRepoURL)
 	res := &PRResult{}
 
 	// 1. Check marked PR result block emitted by sre-gitops-pr or harness.
@@ -247,7 +255,10 @@ func ParsePRResultOutput(raw string, secretValues ...string) (*PRResult, error) 
 		after := sanitized[beginIdx+len(prResultBlockBegin):]
 		if endIdx := strings.LastIndex(after, prResultBlockEnd); endIdx >= 0 {
 			block := strings.TrimSpace(after[:endIdx])
-			parsePRJSONInto(block, res)
+			candidate := &PRResult{}
+			if parsePRJSONInto(block, candidate) && prResultMatchesExpectedRepo(candidate, expectedOwner, expectedRepo) {
+				res = candidate
+			}
 		}
 	}
 
@@ -257,7 +268,9 @@ func ParsePRResultOutput(raw string, secretValues ...string) (*PRResult, error) 
 		for i := len(lines) - 1; i >= 0; i-- {
 			line := strings.TrimSpace(lines[i])
 			if strings.HasPrefix(line, "{") && strings.HasSuffix(line, "}") {
-				if parsePRJSONInto(line, res) {
+				candidate := &PRResult{}
+				if parsePRJSONInto(line, candidate) && prResultMatchesExpectedRepo(candidate, expectedOwner, expectedRepo) {
+					res = candidate
 					break
 				}
 			}
@@ -267,12 +280,17 @@ func ParsePRResultOutput(raw string, secretValues ...string) (*PRResult, error) 
 	// 3. Fallback: scan for GitHub PR URL in plain text output.
 	if res.PRURL == "" && !res.SkippedClosed {
 		matches := githubPRURLPattern.FindAllStringSubmatch(sanitized, -1)
-		if len(matches) > 0 {
-			last := matches[len(matches)-1]
-			res.PRURL = last[0]
-			if num, err := strconv.Atoi(last[3]); err == nil {
+		for i := len(matches) - 1; i >= 0; i-- {
+			candidate := matches[i]
+			if expectedOwner != "" && expectedRepo != "" &&
+				(!strings.EqualFold(candidate[1], expectedOwner) || !strings.EqualFold(candidate[2], expectedRepo)) {
+				continue
+			}
+			res.PRURL = candidate[0]
+			if num, err := strconv.Atoi(candidate[3]); err == nil {
 				res.PRNumber = num
 			}
+			break
 		}
 	}
 
@@ -287,6 +305,40 @@ func ParsePRResultOutput(raw string, secretValues ...string) (*PRResult, error) 
 		}
 	}
 	return res, nil
+}
+
+func expectedPRRepoOwnerName(repoURL string) (string, string) {
+	trimmed := strings.TrimSpace(repoURL)
+	if trimmed == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(trimmed, "git@") {
+		if colon := strings.Index(trimmed, ":"); colon >= 0 {
+			trimmed = trimmed[colon+1:]
+		}
+	}
+	owner, repo, err := parseOwnerRepo(trimmed)
+	if err != nil {
+		return "", ""
+	}
+	return owner, repo
+}
+
+func prResultMatchesExpectedRepo(res *PRResult, expectedOwner, expectedRepo string) bool {
+	if res == nil {
+		return false
+	}
+	if expectedOwner == "" || expectedRepo == "" {
+		return true
+	}
+	if strings.TrimSpace(res.PRURL) == "" {
+		return res.SkippedClosed
+	}
+	m := githubPRURLPattern.FindStringSubmatch(strings.TrimSpace(res.PRURL))
+	if len(m) != 4 {
+		return false
+	}
+	return strings.EqualFold(m[1], expectedOwner) && strings.EqualFold(m[2], expectedRepo)
 }
 
 func parsePRJSONInto(raw string, dst *PRResult) bool {

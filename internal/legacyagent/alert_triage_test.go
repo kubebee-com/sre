@@ -697,3 +697,171 @@ func TestReasoningEffortReachesTheProviderProfile(t *testing.T) {
 		t.Fatalf("runtime config openai_reasoning_effort = %#v, want max", got)
 	}
 }
+
+func TestFilterAlertableAndStartAlertTriageExcludesSolverSelfIssues(t *testing.T) {
+	cfg := &config.Config{AgentSolverNamespace: "sre"}
+	solverJob := &scanner.Issue{
+		ID:        "sre/Job/sre-solver-plan-codex-abc/JobBackoffLimitExceeded",
+		Namespace: "sre",
+		Kind:      "Job",
+		Name:      "sre-solver-plan-codex-abc",
+		Category:  scanner.CategoryJobBackoffExceeded,
+		Severity:  scanner.SeverityHigh,
+		Summary:   "Solver job failed due to 503",
+	}
+	solverPod := &scanner.Issue{
+		ID:        "sre/Pod/sre-solver-plan-codex-abc-xyz/PodFailed",
+		Namespace: "sre",
+		Kind:      "Pod",
+		Name:      "worker-pod",
+		Category:  scanner.CategoryPodFailed,
+		Severity:  scanner.SeverityHigh,
+		Parent:    &scanner.ResourceRef{Kind: "Job", Name: "sre-solver-plan-codex-abc"},
+	}
+	normalIssue := &scanner.Issue{
+		ID:        "sre/Deployment/sre-agent/CrashLoopBackOff",
+		Namespace: "sre",
+		Kind:      "Deployment",
+		Name:      "sre-agent",
+		Category:  scanner.CategoryCrashLoop,
+		Severity:  scanner.SeverityHigh,
+		Summary:   "Real sre-agent crash",
+	}
+
+	filtered := filterAlertableIssues(cfg, []*scanner.Issue{solverJob, solverPod, normalIssue})
+	if len(filtered) != 1 || filtered[0].ID != normalIssue.ID {
+		t.Fatalf("filterAlertableIssues() = %#v, want only %q", filtered, normalIssue.ID)
+	}
+
+	var calls int
+	provider := &scriptedProvider{diagnose: func(_ context.Context, issue *scanner.Issue) (*triage.Diagnosis, error) {
+		calls++
+		return restartDiagnosis(issue), nil
+	}}
+	alertmanager, err := notifier.NewAlertmanagerNotifier(notifier.AlertmanagerOptions{Endpoint: "http://alertmanager.invalid:9093"})
+	if err != nil {
+		t.Fatalf("NewAlertmanagerNotifier() error = %v", err)
+	}
+	run := startAlertTriage(context.Background(), cfg, alertmanager, provider, []*scanner.Issue{solverJob, solverPod, normalIssue})
+	run.settle(context.Background())
+	run.wait()
+
+	if calls != 1 {
+		t.Fatalf("provider diagnose calls = %d, want 1 (solver self-issues must be skipped)", calls)
+	}
+	if _, ok := run.candidates[solverJob]; ok {
+		t.Fatal("solverJob unexpectedly queued for pre-alert triage")
+	}
+	if _, ok := run.candidates[solverPod]; ok {
+		t.Fatal("solverPod unexpectedly queued for pre-alert triage")
+	}
+	if _, ok := run.candidates[normalIssue]; !ok {
+		t.Fatal("normalIssue missing from pre-alert triage candidates")
+	}
+
+	// Empty input and same prefix in another namespace must behave safely.
+	if got := filterAlertableIssues(cfg, nil); got != nil {
+		t.Fatalf("filterAlertableIssues(nil) = %#v, want nil", got)
+	}
+	otherNSSolver := &scanner.Issue{
+		ID: "other/Job/sre-solver-demo/JobFailed", Namespace: "other", Kind: "Job", Name: "sre-solver-demo",
+		Category: scanner.CategoryJobFailed, Severity: scanner.SeverityHigh,
+	}
+	if got := filterAlertableIssues(cfg, []*scanner.Issue{otherNSSolver}); len(got) != 1 {
+		t.Fatalf("non-solver namespace issue was unexpectedly excluded: %#v", got)
+	}
+
+	// End-to-end scan: solver self-issues are excluded from BOTH pre-alert triage AND Alertmanager,
+	// while normal issues still get diagnosed and dispatched.
+	e2eProvider := &scriptedProvider{}
+	scan := newAlertScan(t, cfg, e2eProvider, solverJob, solverPod, normalIssue)
+	posted := scan.run(t)
+	if _, sent := posted[solverJob.Name]; sent {
+		t.Fatalf("solverJob was unexpectedly sent to Alertmanager: %#v", posted)
+	}
+	if _, sent := posted[solverPod.Name]; sent {
+		t.Fatalf("solverPod was unexpectedly sent to Alertmanager: %#v", posted)
+	}
+	if _, sent := posted[normalIssue.Name]; !sent {
+		t.Fatalf("normalIssue missing from Alertmanager payload: %#v", posted)
+	}
+	if e2eProvider.callsFor(solverJob) != 0 || e2eProvider.callsFor(solverPod) != 0 {
+		t.Fatalf("provider diagnosed solver self-issues: job=%d pod=%d", e2eProvider.callsFor(solverJob), e2eProvider.callsFor(solverPod))
+	}
+	if e2eProvider.callsFor(normalIssue) != 1 {
+		t.Fatalf("provider callsFor(normalIssue) = %d, want 1", e2eProvider.callsFor(normalIssue))
+	}
+}
+
+func TestFullBaseScanReconcilesDisabledAnalyzerHistoryAndScopedScanDoesNot(t *testing.T) {
+	history, err := scanner.NewFileHistoryStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileHistoryStore() error = %v", err)
+	}
+	secIssue := &scanner.Issue{
+		ID: "sec-stale", Namespace: "kube-system", Kind: "Pod", Name: "cilium-0",
+		Category: scanner.CategorySecurityPrivilege, Severity: scanner.SeverityMedium,
+		AnalyzerNames: []string{"SecurityAnalyzer"},
+	}
+	eventIssue := &scanner.Issue{
+		ID: "ev-live", Namespace: "prod", Kind: "Pod", Name: "api-0",
+		Category: scanner.CategoryWarningEvent, Severity: scanner.SeverityMedium,
+		AnalyzerNames: []string{"EventAnalyzer"},
+	}
+	if err := history.Record([]*scanner.Issue{secIssue, eventIssue}); err != nil {
+		t.Fatalf("history.Record() error = %v", err)
+	}
+
+	cfg := &config.Config{Analyzers: []string{"PodAnalyzer", "EventAnalyzer"}}
+	scan := newAlertScan(t, cfg, triage.NewNoOpProvider())
+	scan.service.history = history
+
+	// 1. Targeted scoped scan with only PodAnalyzer is NOT the full base plan -> must NOT resolve EventAnalyzer or SecurityAnalyzer.
+	scopedPlan := cfg.ScanPlan()
+	scopedPlan.Analyzers = []string{"PodAnalyzer"}
+	if err := runSingleScanWithPlan(context.Background(), cfg, scan.service, scan.provider, scan.engine, nil, scan.server, scopedPlan); err != nil {
+		t.Fatalf("runSingleScanWithPlan(scoped) error = %v", err)
+	}
+	entries, err := history.List()
+	if err != nil {
+		t.Fatalf("history.List() error = %v", err)
+	}
+	for _, entry := range entries {
+		if entry.Resolved {
+			t.Fatalf("scoped scan unexpectedly resolved history entry %q", entry.Issue.ID)
+		}
+	}
+
+	// 2. Full base scan resolves disabled SecurityAnalyzer while preserving enabled EventAnalyzer.
+	if err := runSingleScanWithPlan(context.Background(), cfg, scan.service, scan.provider, scan.engine, nil, scan.server, cfg.ScanPlan()); err != nil {
+		t.Fatalf("runSingleScanWithPlan(full) error = %v", err)
+	}
+	entries, err = history.List()
+	if err != nil {
+		t.Fatalf("history.List() error = %v", err)
+	}
+	byID := map[string]scanner.HistoryEntry{}
+	for _, entry := range entries {
+		byID[entry.Issue.ID] = entry
+	}
+	if !byID["sec-stale"].Resolved {
+		t.Fatal("full base scan did not resolve disabled SecurityAnalyzer entry")
+	}
+	if byID["ev-live"].Resolved {
+		t.Fatal("full base scan unexpectedly resolved enabled EventAnalyzer entry")
+	}
+}
+
+func TestClusterTimeZoneFlagWiring(t *testing.T) {
+	if !cliFlagTakesValue("cluster-timezone") {
+		t.Fatal("cliFlagTakesValue(\"cluster-timezone\") = false, want true")
+	}
+	flags := configFlagsFromArgs([]string{"serve", "--cluster-timezone", "America/Los_Angeles"})
+	if flags["cluster-timezone"] != "America/Los_Angeles" {
+		t.Fatalf("configFlagsFromArgs cluster-timezone = %q, want America/Los_Angeles", flags["cluster-timezone"])
+	}
+	runtimeArgs := cliRuntimeArgs([]string{"serve", "--cluster-timezone", "America/Los_Angeles", "--unknown", "x"})
+	if len(runtimeArgs) != 2 || runtimeArgs[0] != "--cluster-timezone" || runtimeArgs[1] != "America/Los_Angeles" {
+		t.Fatalf("cliRuntimeArgs = %#v, want [--cluster-timezone America/Los_Angeles]", runtimeArgs)
+	}
+}

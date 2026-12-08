@@ -447,7 +447,8 @@ func (p *recordingProvider) Explain(context.Context, string, *scanner.Issue) (st
 }
 
 type singleScanService struct {
-	report *scanner.ScanReport
+	report  *scanner.ScanReport
+	history scanner.HistoryStore
 }
 
 func (s *singleScanService) Scan(context.Context, string) ([]*scanner.Issue, error) {
@@ -470,7 +471,7 @@ func (s *singleScanService) GetPodCleaner() *scanner.PodCleaner {
 }
 
 func (s *singleScanService) History() scanner.HistoryStore {
-	return nil
+	return s.history
 }
 
 func (s *singleScanService) QueryResource(context.Context, string, string, string) (interface{}, error) {

@@ -554,3 +554,75 @@ func TestLookupGitHubBranchPRAndGuardrailStemReuse(t *testing.T) {
 		t.Fatalf("expected createdPRs=0 updatedPRs=1, got created=%d updated=%d", createdPRs, updatedPRs)
 	}
 }
+
+func TestParsePRResultOutputForRepoRejectsCrossRepoURLs(t *testing.T) {
+	if _, err := ParsePRResultOutputForRepo("   ", "https://github.com/org/myk3s.git"); err == nil {
+		t.Fatal("expected error for empty output")
+	}
+
+	crossRepoMarked := "===SRE_PR_RESULT_BEGIN===\n" +
+		`{"pr_url":"https://github.com/grafana/grafana/pull/120283","pr_number":120283}` +
+		"\n===SRE_PR_RESULT_END===\n"
+	if _, err := ParsePRResultOutputForRepo(crossRepoMarked, "https://github.com/org/myk3s.git"); err == nil {
+		t.Fatal("expected ParsePRResultOutputForRepo to reject cross-repo marked PR URL")
+	}
+
+	crossRepoJSONLine := `{"html_url":"https://github.com/grafana/grafana/pull/120283","number":120283}` + "\n"
+	if _, err := ParsePRResultOutputForRepo(crossRepoJSONLine, "https://github.com/org/myk3s.git"); err == nil {
+		t.Fatal("expected ParsePRResultOutputForRepo to reject cross-repo JSON line PR URL")
+	}
+
+	nonGitHubJSONLine := `{"pr_url":"https://gitlab.example.com/org/myk3s/-/merge_requests/5","pr_number":5}` + "\n"
+	if _, err := ParsePRResultOutputForRepo(nonGitHubJSONLine, "https://github.com/org/myk3s.git"); err == nil {
+		t.Fatal("expected ParsePRResultOutputForRepo to reject non-GitHub URL when scoped to GitHub owner/repo")
+	}
+
+	mixedPlaintext := "Investigated upstream issue https://github.com/grafana/grafana/pull/120283\n" +
+		"Opened GitOps PR https://github.com/ORG/MyK3s/pull/42\n" +
+		"Reference again: https://github.com/kubernetes/kubernetes/pull/999\n"
+	got, err := ParsePRResultOutputForRepo(mixedPlaintext, "git@github.com:org/myk3s.git")
+	if err != nil {
+		t.Fatalf("ParsePRResultOutputForRepo(ssh repo URL) error = %v", err)
+	}
+	if got.PRURL != "https://github.com/ORG/MyK3s/pull/42" || got.PRNumber != 42 {
+		t.Fatalf("unexpected PRResult: %+v", got)
+	}
+
+	// Skipped-closed without URL or with matching repo URL succeeds; cross-repo skipped_closed is ignored.
+	skippedNoURL := "===SRE_PR_RESULT_BEGIN===\n" + `{"skipped_closed":true,"repo_key":"myk3s"}` + "\n===SRE_PR_RESULT_END===\n"
+	resSkipped, err := ParsePRResultOutputForRepo(skippedNoURL, "org/myk3s")
+	if err != nil || !resSkipped.SkippedClosed {
+		t.Fatalf("ParsePRResultOutputForRepo(skipped_closed) = (%+v, %v), want SkippedClosed=true", resSkipped, err)
+	}
+	skippedCrossRepo := `{"skipped_closed":true,"pr_url":"https://github.com/grafana/grafana/pull/9"}`
+	if _, err := ParsePRResultOutputForRepo(skippedCrossRepo, "org/myk3s"); err == nil {
+		t.Fatal("expected ParsePRResultOutputForRepo to reject cross-repo skipped_closed payload")
+	}
+
+	// Empty expectedRepoURL retains legacy permissive behavior.
+	unscoped, err := ParsePRResultOutput("Opened https://github.com/grafana/grafana/pull/120283")
+	if err != nil || unscoped.PRNumber != 120283 {
+		t.Fatalf("ParsePRResultOutput() unscoped = (%+v, %v), want PR #120283", unscoped, err)
+	}
+
+	// Valid marked block and JSON line matching target repo succeed directly.
+	validMarked := "===SRE_PR_RESULT_BEGIN===\n" +
+		`{"pr_url":"https://github.com/org/myk3s/pull/51","pr_number":51}` +
+		"\n===SRE_PR_RESULT_END===\n"
+	gotMarked, err := ParsePRResultOutputForRepo(validMarked, "https://github.com/org/myk3s.git")
+	if err != nil || gotMarked.PRNumber != 51 {
+		t.Fatalf("ParsePRResultOutputForRepo(validMarked) = (%+v, %v), want PR #51", gotMarked, err)
+	}
+	validJSONLine := `{"html_url":"https://github.com/org/myk3s/pull/52","number":52}` + "\n"
+	gotJSONLine, err := ParsePRResultOutputForRepo(validJSONLine, "https://github.com/org/myk3s.git")
+	if err != nil || gotJSONLine.PRNumber != 52 {
+		t.Fatalf("ParsePRResultOutputForRepo(validJSONLine) = (%+v, %v), want PR #52", gotJSONLine, err)
+	}
+	// Malformed expectedRepoURL (no owner/repo) degrades safely to unscoped matching; nil result never matches.
+	if owner, repo := expectedPRRepoOwnerName("not-a-repo"); owner != "" || repo != "" {
+		t.Fatalf("expectedPRRepoOwnerName(\"not-a-repo\") = (%q, %q), want empty", owner, repo)
+	}
+	if prResultMatchesExpectedRepo(nil, "org", "myk3s") {
+		t.Fatal("prResultMatchesExpectedRepo(nil) = true, want false")
+	}
+}

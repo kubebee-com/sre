@@ -41,6 +41,13 @@ type ReportHistoryStore interface {
 	RecordReport(*ScanReport) error
 }
 
+// ConfiguredAnalyzerHistoryStore marks unresolved findings whose contributing
+// analyzers have all been disabled in the configured base scan plan.
+type ConfiguredAnalyzerHistoryStore interface {
+	HistoryStore
+	ReconcileConfiguredAnalyzers(enabledAnalyzers []string) (int, error)
+}
+
 // HistoryCoverage exposes the most recent execution for each distinct scope.
 // Failed executions remain visible but cannot resolve findings.
 type HistoryCoverage struct {

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/kubebee-com/sre/pkg/scanplan"
 	"github.com/kubebee-com/sre/pkg/scheduler"
@@ -177,6 +178,7 @@ type Config struct {
 	ScanConcurrency                int
 	ScanTimeout                    time.Duration
 	HistoryDir                     string
+	ClusterTimeZone                string
 	CacheDir                       string
 	CacheEncryptionKey             string `json:"-" yaml:"-"`
 	CacheTTL                       time.Duration
@@ -449,6 +451,8 @@ func LoadConfigArgs(args []string) *Config {
 	flags.DurationVar(&cfg.ScanTimeout, "scan-timeout", cfg.ScanTimeout, "Maximum duration for one scan")
 	cfg.HistoryDir = getEnv("SRE_SCAN_HISTORY_DIR", "")
 	flags.StringVar(&cfg.HistoryDir, "scan-history-dir", cfg.HistoryDir, "Directory for sanitized scan history")
+	cfg.ClusterTimeZone = strings.TrimSpace(getEnv("SRE_CLUSTER_TIMEZONE", ""))
+	flags.StringVar(&cfg.ClusterTimeZone, "cluster-timezone", cfg.ClusterTimeZone, "Default IANA time zone for CronJobs without spec.timeZone")
 	cfg.CacheDir = getEnv("SRE_CACHE_DIR", "")
 	flags.StringVar(&cfg.CacheDir, "cache-dir", cfg.CacheDir, "Directory for the opt-in encrypted provider-result cache")
 	cfg.CacheEncryptionKey = getEnv("SRE_CACHE_ENCRYPTION_KEY", "")
@@ -593,6 +597,7 @@ func LoadConfigArgs(args []string) *Config {
 	if cfg.ScanJitter < 0 || cfg.ScanJitter >= cfg.ScanInterval {
 		cfg.ScanJitter = 0
 	}
+	cfg.ClusterTimeZone = strings.TrimSpace(cfg.ClusterTimeZone)
 	if strings.TrimSpace(cfg.LeaderElectionID) == "" {
 		cfg.LeaderElectionID = "sre-agent"
 	}
@@ -639,6 +644,11 @@ func (c *Config) Validate() error {
 	}
 	if c.BarkEncryptionIV != "" && len(c.BarkEncryptionIV) != 16 {
 		return fmt.Errorf("bark encryption IV must be 16 bytes")
+	}
+	if tz := strings.TrimSpace(c.ClusterTimeZone); tz != "" {
+		if _, err := time.LoadLocation(tz); err != nil {
+			return fmt.Errorf("invalid cluster timezone %q: %w", tz, err)
+		}
 	}
 	return nil
 }

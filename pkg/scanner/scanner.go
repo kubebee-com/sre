@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -41,6 +42,9 @@ type ClusterScanner struct {
 	slowAnalyzerInterval time.Duration
 	slowCacheMu          sync.RWMutex
 	slowCache            map[string]slowAnalyzerCacheEntry
+	defaultTimeZoneMu    sync.RWMutex
+	defaultTimeZone      *time.Location
+	nowFn                func() time.Time
 }
 
 // MetricsObserver is intentionally small so scanner callers can provide a
@@ -59,13 +63,63 @@ func NewClusterScanner(client kubernetes.Interface) *ClusterScanner {
 			slowInterval = parsed
 		}
 	}
+	var defaultTZ *time.Location
+	if raw := strings.TrimSpace(os.Getenv("SRE_CLUSTER_TIMEZONE")); raw != "" {
+		if loc, err := time.LoadLocation(raw); err == nil {
+			defaultTZ = loc
+		}
+	}
 	return &ClusterScanner{
 		client:               client,
 		cleaner:              NewPodCleaner(client),
 		custom:               NewAnalyzerRegistry(),
 		slowAnalyzerInterval: slowInterval,
 		slowCache:            make(map[string]slowAnalyzerCacheEntry),
+		defaultTimeZone:      defaultTZ,
+		nowFn:                time.Now,
 	}
+}
+
+// SetDefaultTimeZone configures the fallback IANA time zone for CronJobs that
+// do not declare spec.timeZone. An empty string restores container local time.
+func (s *ClusterScanner) SetDefaultTimeZone(tz string) error {
+	if s == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(tz)
+	if trimmed == "" {
+		s.defaultTimeZoneMu.Lock()
+		s.defaultTimeZone = nil
+		s.defaultTimeZoneMu.Unlock()
+		return nil
+	}
+	loc, err := time.LoadLocation(trimmed)
+	if err != nil {
+		return fmt.Errorf("load cluster timezone %q: %w", trimmed, err)
+	}
+	s.defaultTimeZoneMu.Lock()
+	s.defaultTimeZone = loc
+	s.defaultTimeZoneMu.Unlock()
+	return nil
+}
+
+func (s *ClusterScanner) defaultCronLocation() *time.Location {
+	if s != nil {
+		s.defaultTimeZoneMu.RLock()
+		loc := s.defaultTimeZone
+		s.defaultTimeZoneMu.RUnlock()
+		if loc != nil {
+			return loc
+		}
+	}
+	return time.Local
+}
+
+func (s *ClusterScanner) currentTime() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
 }
 
 func (s *ClusterScanner) SetSlowAnalyzerInterval(interval time.Duration) {

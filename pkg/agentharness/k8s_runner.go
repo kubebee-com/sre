@@ -37,6 +37,7 @@ type K8sJobRunner struct {
 	cfg          Config
 	pollInterval time.Duration
 	logFetcher   func(ctx context.Context, namespace, podName, container string) (string, error)
+	prChecker    func(ctx context.Context, repoKey, branch, branchStem string) (*PRLookupResult, error)
 }
 
 func NewK8sJobRunner(client kubernetes.Interface, cfg Config) *K8sJobRunner {
@@ -177,9 +178,42 @@ func (r *K8sJobRunner) CreateAndOpenPR(ctx context.Context, req PRRequest) (*PRR
 	if err != nil {
 		return nil, err
 	}
-	result, err := ParsePRResultOutput(rawOutput, r.cfg.SecretValues...)
+	result, err := ParsePRResultOutputForRepo(rawOutput, repo.URL, r.cfg.SecretValues...)
 	if err != nil {
-		return nil, fmt.Errorf("parse PR result from job %s: %w", jobName, err)
+		checkFn := r.CheckExistingPR
+		if r.prChecker != nil {
+			checkFn = r.prChecker
+		}
+		if lookup, lookupErr := checkFn(ctx, repo.Key, req.Branch, ""); lookupErr == nil && lookup != nil && lookup.Found {
+			switch {
+			case strings.EqualFold(lookup.State, "open"):
+				result = &PRResult{
+					RepoKey:  repo.Key,
+					RepoURL:  repo.URL,
+					Branch:   lookup.Branch,
+					PRURL:    lookup.PRURL,
+					PRNumber: lookup.PRNumber,
+					Draft:    lookup.Draft,
+					Summary:  fmt.Sprintf("Opened PR #%d: %s", lookup.PRNumber, lookup.PRURL),
+				}
+				err = nil
+			case strings.EqualFold(lookup.State, "closed") && !lookup.Merged:
+				result = &PRResult{
+					RepoKey:       repo.Key,
+					RepoURL:       repo.URL,
+					Branch:        lookup.Branch,
+					PRURL:         lookup.PRURL,
+					PRNumber:      lookup.PRNumber,
+					Draft:         lookup.Draft,
+					SkippedClosed: true,
+					Summary:       "Skipped reopening a PR previously closed by a human reviewer",
+				}
+				err = nil
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parse PR result from job %s: %w", jobName, err)
+		}
 	}
 	if result.RepoKey == "" {
 		result.RepoKey = repo.Key

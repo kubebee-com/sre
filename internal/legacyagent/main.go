@@ -283,6 +283,13 @@ func LegacyMain() {
 	} else {
 		clusterScanner = scanner.NewClusterScannerWithDynamicClient(k8sClient, dynamicClient)
 	}
+	if strings.TrimSpace(cfg.ClusterTimeZone) != "" {
+		if tzAware, ok := clusterScanner.(interface{ SetDefaultTimeZone(string) error }); ok {
+			if tzErr := tzAware.SetDefaultTimeZone(cfg.ClusterTimeZone); tzErr != nil {
+				log.Printf("Invalid cluster timezone %q; falling back to container local time: %s", sanitizeLog(cfg, cfg.ClusterTimeZone), sanitizeLog(cfg, tzErr.Error()))
+			}
+		}
+	}
 	if cfg.EnableAWSEKS {
 		registrar, registrarOK := clusterScanner.(integration.AnalyzerRegistrar)
 		if !registrarOK {
@@ -814,7 +821,7 @@ func firstCLICommand(args []string) string {
 
 func cliFlagTakesValue(name string) bool {
 	switch name {
-	case "config", "api-token", "kubeconfig", "port", "grpc-port", "grpc-tls-cert-file", "grpc-tls-key-file", "grpc-tls-client-ca-file", "scan-interval", "scan-jitter", "leader-election-namespace", "leader-election-id", "leader-election-identity", "aws-region", "eks-cluster-name", "namespace", "openai-provider", "openai-mode", "openai-wire-api", "openai-reasoning-effort", "openai-api-key", "openai-model", "openai-api-endpoint", "openai-organization", "openai-proxy-url", "openai-headers", "custom-headers", "harness-command", "webhook-url", "alertmanager-url", "alertmanager-min-severity", "public-url", "allowed-origins", "trusted-client-ip-header", "trusted-proxy-cidrs", "max-body-bytes", "requests-per-minute", "request-burst", "data-dir", "cache-dir", "cache-ttl", "cache-max-entries", "cache-max-value-bytes", "include-namespaces", "exclude-namespaces", "label-selector", "resource-kinds", "resource-names", "analyzers", "scan-concurrency", "scan-timeout", "scan-history-dir", "database-url", "playbook-learning-mode", "playbook-min-confidence", "playbook-allowed-actions", "playbook-allowed-namespaces", "playbook-allowed-kinds", "playbook-max-source-bytes", "playbook-max-step-count", "playbook-max-total-text-bytes", "playbook-max-sources", "playbook-max-steps", "filter", "include-namespace", "exclude-namespace", "kind", "name", "analyzer", "concurrency", "timeout", "output", "interactive", "include-resource", "event-queue-capacity", "event-debounce", "openai-endpoint-allowlist":
+	case "config", "api-token", "kubeconfig", "port", "grpc-port", "grpc-tls-cert-file", "grpc-tls-key-file", "grpc-tls-client-ca-file", "scan-interval", "scan-jitter", "leader-election-namespace", "leader-election-id", "leader-election-identity", "aws-region", "eks-cluster-name", "namespace", "openai-provider", "openai-mode", "openai-wire-api", "openai-reasoning-effort", "openai-api-key", "openai-model", "openai-api-endpoint", "openai-organization", "openai-proxy-url", "openai-headers", "custom-headers", "harness-command", "webhook-url", "alertmanager-url", "alertmanager-min-severity", "public-url", "allowed-origins", "trusted-client-ip-header", "trusted-proxy-cidrs", "max-body-bytes", "requests-per-minute", "request-burst", "data-dir", "cache-dir", "cache-ttl", "cache-max-entries", "cache-max-value-bytes", "include-namespaces", "exclude-namespaces", "label-selector", "resource-kinds", "resource-names", "analyzers", "scan-concurrency", "scan-timeout", "scan-history-dir", "cluster-timezone", "database-url", "playbook-learning-mode", "playbook-min-confidence", "playbook-allowed-actions", "playbook-allowed-namespaces", "playbook-allowed-kinds", "playbook-max-source-bytes", "playbook-max-step-count", "playbook-max-total-text-bytes", "playbook-max-sources", "playbook-max-steps", "filter", "include-namespace", "exclude-namespace", "kind", "name", "analyzer", "concurrency", "timeout", "output", "interactive", "include-resource", "event-queue-capacity", "event-debounce", "openai-endpoint-allowlist":
 		return true
 	default:
 		return false
@@ -862,7 +869,7 @@ func configFlagsFromArgs(args []string) map[string]string {
 		"trusted-proxy-cidrs": "trusted-proxy-cidrs", "max-body-bytes": "max-body-bytes", "requests-per-minute": "requests-per-minute",
 		"request-burst": "request-burst", "data-dir": "data-dir", "cache-dir": "cache-dir", "cache-ttl": "cache-ttl", "cache-max-entries": "cache-max-entries", "cache-max-value-bytes": "cache-max-value-bytes", "include-namespaces": "include-namespaces", "exclude-namespaces": "exclude-namespaces",
 		"label-selector": "label-selector", "resource-kinds": "resource-kinds", "resource-names": "resource-names", "analyzers": "analyzers",
-		"scan-concurrency": "scan-concurrency", "scan-timeout": "scan-timeout", "scan-history-dir": "scan-history-dir",
+		"scan-concurrency": "scan-concurrency", "scan-timeout": "scan-timeout", "scan-history-dir": "scan-history-dir", "cluster-timezone": "cluster-timezone",
 		"database-url": "database-url", "playbook-enabled": "playbook-enabled", "playbook-learning-mode": "playbook-learning-mode", "playbook-min-confidence": "playbook-min-confidence",
 		"playbook-allowed-actions": "playbook-allowed-actions", "playbook-allowed-namespaces": "playbook-allowed-namespaces", "playbook-allowed-kinds": "playbook-allowed-kinds",
 		"playbook-max-source-bytes": "playbook-max-source-bytes", "playbook-max-step-count": "playbook-max-step-count", "playbook-max-total-text-bytes": "playbook-max-total-text-bytes",
@@ -1016,7 +1023,7 @@ func cliRuntimeArgs(args []string) []string {
 		"max-body-bytes": true, "requests-per-minute": true, "request-burst": true,
 		"data-dir": true, "cache-dir": true, "cache-ttl": true, "cache-max-entries": true, "cache-max-value-bytes": true, "include-namespaces": true, "exclude-namespaces": true,
 		"label-selector": true, "resource-kinds": true, "resource-names": true, "analyzers": true,
-		"scan-concurrency": true, "scan-timeout": true, "scan-history-dir": true,
+		"scan-concurrency": true, "scan-timeout": true, "scan-history-dir": true, "cluster-timezone": true,
 		"database-url": true, "playbook-enabled": true, "playbook-learning-mode": true, "playbook-min-confidence": true,
 		"playbook-allowed-actions": true, "playbook-allowed-namespaces": true, "playbook-allowed-kinds": true,
 		"playbook-max-source-bytes": true, "playbook-max-step-count": true, "playbook-max-total-text-bytes": true,
@@ -1345,6 +1352,16 @@ func runSingleScanWithAutoInvestigator(
 	}
 	foldedIssues := scanner.FoldIssues(issues)
 
+	if isFullBaseScanPlan(cfg, plan) && len(plan.Analyzers) > 0 {
+		if analyzerAware, ok := sc.History().(scanner.ConfiguredAnalyzerHistoryStore); ok {
+			if resolvedCount, recErr := analyzerAware.ReconcileConfiguredAnalyzers(plan.Analyzers); recErr != nil {
+				log.Printf("Scan history disabled-analyzer reconciliation failed: %s", sanitizeLog(cfg, recErr.Error()))
+			} else if resolvedCount > 0 {
+				log.Printf("Scan history: resolved %d finding(s) from disabled analyzers.", resolvedCount)
+			}
+		}
+	}
+
 	srv.UpdateScanResults(issues)
 	log.Printf("Scan complete: %d anomalies detected in cluster (%d folded).", len(issues), len(foldedIssues))
 
@@ -1355,12 +1372,13 @@ func runSingleScanWithAutoInvestigator(
 	// Diagnose the serious findings before their alerts go out, so that the
 	// alerts carry an analysis. See alert_triage.go.
 	alertmanager := srv.Alertmanager()
-	preAlert := startAlertTriage(scanCtx, cfg, alertmanager, tp, foldedIssues)
+	alertableIssues := filterAlertableIssues(cfg, foldedIssues)
+	preAlert := startAlertTriage(scanCtx, cfg, alertmanager, tp, alertableIssues)
 	defer preAlert.wait()
 	preAlert.settle(scanCtx)
 	routine := routineProvider(cfg, tp)
 
-	if amErr := alertmanager.SyncFoldedIssues(scanCtx, foldedIssues, preAlert.diagnoses(), isFullBaseScanPlan(cfg, plan)); amErr != nil {
+	if amErr := alertmanager.SyncFoldedIssues(scanCtx, alertableIssues, preAlert.diagnoses(), isFullBaseScanPlan(cfg, plan)); amErr != nil {
 		log.Printf("Alertmanager notification sync failed: %s", sanitizeLog(cfg, amErr.Error()))
 	}
 

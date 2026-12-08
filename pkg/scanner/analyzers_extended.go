@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata"
 
 	cron "github.com/robfig/cron/v3"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -467,6 +468,8 @@ func (s *ClusterScanner) scanCronSemantics(ctx context.Context, namespace string
 		return nil, err
 	}
 	parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
+	defaultLoc := s.defaultCronLocation()
+	now := s.currentTime()
 	issues := make([]*Issue, 0)
 	for index := range cronJobs.Items {
 		job := &cronJobs.Items[index]
@@ -483,11 +486,35 @@ func (s *ClusterScanner) scanCronSemantics(ctx context.Context, namespace string
 					Category:      CategoryCronJobInvalid,
 					Summary:       fmt.Sprintf("CronJob %s has an invalid schedule", job.Name),
 					Details:       "The configured schedule could not be parsed using Kubernetes-compatible five-field cron syntax.",
-					FirstObserved: time.Now().UTC(),
-					LastObserved:  time.Now().UTC(),
+					FirstObserved: now.UTC(),
+					LastObserved:  now.UTC(),
 				})
 			} else {
 				schedule = parsed
+			}
+		}
+		loc := defaultLoc
+		validTZ := true
+		if job.Spec.TimeZone != nil {
+			if tz := strings.TrimSpace(*job.Spec.TimeZone); tz != "" {
+				loaded, tzErr := time.LoadLocation(tz)
+				if tzErr != nil {
+					validTZ = false
+					issues = append(issues, &Issue{
+						ID:            makeID(job.Namespace, "CronJob", job.Name, "InvalidTimeZone"),
+						Namespace:     job.Namespace,
+						Kind:          "CronJob",
+						Name:          job.Name,
+						Severity:      SeverityHigh,
+						Category:      CategoryCronJobInvalid,
+						Summary:       fmt.Sprintf("CronJob %s has an invalid timeZone %q", job.Name, tz),
+						Details:       fmt.Sprintf("The configured spec.timeZone %q could not be loaded: %v.", tz, tzErr),
+						FirstObserved: now.UTC(),
+						LastObserved:  now.UTC(),
+					})
+				} else {
+					loc = loaded
+				}
 			}
 		}
 		if job.Spec.Suspend != nil && *job.Spec.Suspend {
@@ -500,15 +527,14 @@ func (s *ClusterScanner) scanCronSemantics(ctx context.Context, namespace string
 				Category:      CategoryCronJobSuspended,
 				Summary:       fmt.Sprintf("CronJob %s is suspended", job.Name),
 				Details:       "New Jobs will not be scheduled until spec.suspend is set to false.",
-				FirstObserved: time.Now().UTC(),
-				LastObserved:  time.Now().UTC(),
+				FirstObserved: now.UTC(),
+				LastObserved:  now.UTC(),
 			})
 			continue
 		}
-		if schedule != nil && job.Status.LastScheduleTime != nil {
-			next := schedule.Next(job.Status.LastScheduleTime.Time)
-			if time.Now().After(next) {
-				overdue := time.Since(next)
+		if validTZ && schedule != nil && job.Status.LastScheduleTime != nil {
+			lastScheduled, next, overdue, missed := evaluateCronJobSchedule(schedule, job.Status.LastScheduleTime.Time, loc, now)
+			if missed {
 				deadline := time.Duration(0)
 				if job.Spec.StartingDeadlineSeconds != nil && *job.Spec.StartingDeadlineSeconds > 0 {
 					deadline = time.Duration(*job.Spec.StartingDeadlineSeconds) * time.Second
@@ -519,14 +545,27 @@ func (s *ClusterScanner) scanCronSemantics(ctx context.Context, namespace string
 						Kind: "CronJob", Name: job.Name, TargetUID: string(job.UID), TargetResourceVersion: job.ResourceVersion,
 						Severity: SeverityMedium, Category: CategoryCronJobMissed,
 						Summary:       fmt.Sprintf("CronJob %s has missed a scheduled run", job.Name),
-						Details:       fmt.Sprintf("The next schedule after %s was due at %s and is overdue by %s.", job.Status.LastScheduleTime.Time.Format(time.RFC3339), next.Format(time.RFC3339), overdue.Round(time.Second)),
-						FirstObserved: workloadObservedTime(job.CreationTimestamp), LastObserved: time.Now().UTC(), Parent: ownerReferenceForObject(job),
+						Details:       fmt.Sprintf("The next schedule after %s was due at %s and is overdue by %s.", lastScheduled.Format(time.RFC3339), next.Format(time.RFC3339), overdue.Round(time.Second)),
+						FirstObserved: workloadObservedTime(job.CreationTimestamp), LastObserved: now.UTC(), Parent: ownerReferenceForObject(job),
 					})
 				}
 			}
 		}
 	}
 	return issues, nil
+}
+
+func evaluateCronJobSchedule(schedule cron.Schedule, lastSchedule time.Time, loc *time.Location, now time.Time) (lastInZone, next time.Time, overdue time.Duration, missed bool) {
+	if loc == nil {
+		loc = time.Local
+	}
+	lastInZone = lastSchedule.In(loc)
+	next = schedule.Next(lastInZone)
+	if now.After(next) {
+		overdue = now.Sub(next)
+		missed = true
+	}
+	return lastInZone, next, overdue, missed
 }
 
 func (s *ClusterScanner) scanIngressSemantics(ctx context.Context, namespace string) ([]*Issue, error) {

@@ -123,6 +123,7 @@ type UserSettings struct {
 	ScanConcurrency           int      `json:"scan_concurrency,omitempty" yaml:"scan_concurrency,omitempty"`
 	ScanTimeout               string   `json:"scan_timeout,omitempty" yaml:"scan_timeout,omitempty"`
 	HistoryDir                string   `json:"history_dir,omitempty" yaml:"history_dir,omitempty"`
+	ClusterTimeZone           string   `json:"cluster_timezone,omitempty" yaml:"cluster_timezone,omitempty"`
 	CacheDir                  string   `json:"cache_dir,omitempty" yaml:"cache_dir,omitempty"`
 	CacheTTL                  string   `json:"cache_ttl,omitempty" yaml:"cache_ttl,omitempty"`
 	CacheMaxEntries           int      `json:"cache_max_entries,omitempty" yaml:"cache_max_entries,omitempty"`
@@ -820,6 +821,8 @@ func ResolveConfig(options ResolveOptions) (*Config, UserConfig, error) {
 		return nil, UserConfig{}, err
 	}
 	stringValue(&cfg.HistoryDir, "scan-history-dir", settings.HistoryDir, flags, environment, "SRE_SCAN_HISTORY_DIR")
+	stringValue(&cfg.ClusterTimeZone, "cluster-timezone", settings.ClusterTimeZone, flags, environment, "SRE_CLUSTER_TIMEZONE")
+	cfg.ClusterTimeZone = strings.TrimSpace(cfg.ClusterTimeZone)
 	stringValue(&cfg.CacheDir, "cache-dir", settings.CacheDir, flags, environment, "SRE_CACHE_DIR")
 	if value, ok := firstMapValue(environment, "SRE_CACHE_ENCRYPTION_KEY"); ok {
 		cfg.CacheEncryptionKey = value
@@ -1305,6 +1308,7 @@ func normalizeSettings(settings UserSettings) UserSettings {
 	settings.Analyzers = normalizeList(settings.Analyzers)
 	settings.ScanTimeout = strings.TrimSpace(settings.ScanTimeout)
 	settings.HistoryDir = strings.TrimSpace(settings.HistoryDir)
+	settings.ClusterTimeZone = strings.TrimSpace(settings.ClusterTimeZone)
 	settings.CacheDir = strings.TrimSpace(settings.CacheDir)
 	settings.CacheTTL = strings.TrimSpace(settings.CacheTTL)
 	settings.PlaybookLearningMode = strings.ToUpper(strings.TrimSpace(settings.PlaybookLearningMode))
@@ -1539,6 +1543,7 @@ type legacyDocument struct {
 	ScanConcurrency           int                    `yaml:"scan_concurrency"`
 	ScanTimeout               string                 `yaml:"scan_timeout"`
 	HistoryDir                string                 `yaml:"history_dir"`
+	ClusterTimeZone           string                 `yaml:"cluster_timezone"`
 	CacheDir                  string                 `yaml:"cache_dir"`
 	CacheTTL                  string                 `yaml:"cache_ttl"`
 	CacheMaxEntries           int                    `yaml:"cache_max_entries"`
@@ -1668,6 +1673,7 @@ func migrateLegacyConfig(data []byte) (UserConfig, error) {
 		ScanConcurrency:           document.ScanConcurrency,
 		ScanTimeout:               stringValueFrom(document.ScanTimeout, "scan_timeout"),
 		HistoryDir:                stringValueFrom(document.HistoryDir, "history_dir"),
+		ClusterTimeZone:           stringValueFrom(document.ClusterTimeZone, "cluster_timezone"),
 		CacheDir:                  stringValueFrom(document.CacheDir, "cache_dir"),
 		CacheTTL:                  stringValueFrom(document.CacheTTL, "cache_ttl"),
 		CacheMaxEntries:           document.CacheMaxEntries,

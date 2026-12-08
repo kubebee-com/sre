@@ -856,3 +856,81 @@ func TestConfigRedactsProxyURLsAndOmitsSecretsFromJSONAndYAML(t *testing.T) {
 		}
 	}
 }
+
+func TestClusterTimeZoneEnvFlagProfileAndValidation(t *testing.T) {
+	t.Setenv("SRE_CLUSTER_TIMEZONE", "  America/Los_Angeles  ")
+	cfg := LoadConfigArgs(nil)
+	if cfg.ClusterTimeZone != "America/Los_Angeles" {
+		t.Fatalf("LoadConfigArgs env ClusterTimeZone = %q, want America/Los_Angeles", cfg.ClusterTimeZone)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error for America/Los_Angeles: %v", err)
+	}
+
+	overrideCfg := LoadConfigArgs([]string{"--cluster-timezone", "  UTC "})
+	if overrideCfg.ClusterTimeZone != "UTC" {
+		t.Fatalf("LoadConfigArgs flag ClusterTimeZone = %q, want UTC", overrideCfg.ClusterTimeZone)
+	}
+	if err := overrideCfg.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error for UTC: %v", err)
+	}
+
+	configPath := t.TempDir() + "/config.yaml"
+	saved := NewUserConfig()
+	saved.Settings.ClusterTimeZone = "  Asia/Tokyo  "
+	if err := SaveUserConfig(configPath, saved); err != nil {
+		t.Fatalf("SaveUserConfig() error = %v", err)
+	}
+	loadedUserCfg, err := LoadUserConfig(configPath)
+	if err != nil {
+		t.Fatalf("LoadUserConfig() error = %v", err)
+	}
+	if loadedUserCfg.Settings.ClusterTimeZone != "Asia/Tokyo" {
+		t.Fatalf("LoadUserConfig ClusterTimeZone = %q, want Asia/Tokyo", loadedUserCfg.Settings.ClusterTimeZone)
+	}
+	resolvedFromFile, _, err := ResolveConfig(ResolveOptions{
+		Path:        configPath,
+		Environment: map[string]string{},
+	})
+	if err != nil {
+		t.Fatalf("ResolveConfig(file) error = %v", err)
+	}
+	if resolvedFromFile.ClusterTimeZone != "Asia/Tokyo" {
+		t.Fatalf("ResolveConfig(file) ClusterTimeZone = %q, want Asia/Tokyo", resolvedFromFile.ClusterTimeZone)
+	}
+
+	resolvedFromEnv, _, err := ResolveConfig(ResolveOptions{
+		Path:        configPath,
+		Environment: map[string]string{"SRE_CLUSTER_TIMEZONE": "Europe/London"},
+	})
+	if err != nil {
+		t.Fatalf("ResolveConfig(env) error = %v", err)
+	}
+	if resolvedFromEnv.ClusterTimeZone != "Europe/London" {
+		t.Fatalf("ResolveConfig(env) ClusterTimeZone = %q, want Europe/London", resolvedFromEnv.ClusterTimeZone)
+	}
+
+	resolvedFromFlag, _, err := ResolveConfig(ResolveOptions{
+		Path:        configPath,
+		Environment: map[string]string{"SRE_CLUSTER_TIMEZONE": "Europe/London"},
+		Flags:       map[string]string{"cluster-timezone": "America/New_York"},
+	})
+	if err != nil {
+		t.Fatalf("ResolveConfig(flag) error = %v", err)
+	}
+	if resolvedFromFlag.ClusterTimeZone != "America/New_York" {
+		t.Fatalf("ResolveConfig(flag) ClusterTimeZone = %q, want America/New_York", resolvedFromFlag.ClusterTimeZone)
+	}
+
+	emptyTZ := *cfg
+	emptyTZ.ClusterTimeZone = ""
+	if err := emptyTZ.Validate(); err != nil {
+		t.Fatalf("Validate() unexpected error for empty timezone: %v", err)
+	}
+
+	bad := *cfg
+	bad.ClusterTimeZone = "Mars/Olympus_Mons"
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "cluster timezone") {
+		t.Fatalf("Validate() error = %v, want invalid cluster timezone error", err)
+	}
+}

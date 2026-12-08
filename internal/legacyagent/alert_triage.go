@@ -72,6 +72,23 @@ type alertTriage struct {
 	workers    sync.WaitGroup
 }
 
+// filterAlertableIssues excludes solver self-issues from alert notifications
+// and pre-alert triage so failed agent-solver Pods/Jobs never trigger recursive
+// alert storms.
+func filterAlertableIssues(cfg *config.Config, issues []*scanner.Issue) []*scanner.Issue {
+	if len(issues) == 0 {
+		return nil
+	}
+	filtered := make([]*scanner.Issue, 0, len(issues))
+	for _, issue := range issues {
+		if isSolverSelfIssue(cfg, issue) {
+			continue
+		}
+		filtered = append(filtered, issue)
+	}
+	return filtered
+}
+
 // startAlertTriage begins diagnosing the serious findings of a scan: those
 // that the alert policy of alertmanager lets through, whether or not an
 // Alertmanager is configured to receive them. It returns at once; settle
@@ -85,7 +102,7 @@ func startAlertTriage(ctx context.Context, cfg *config.Config, alertmanager *not
 	memory, _ := provider.(diagnosisMemory)
 	queue := make(chan *alertDiagnosis, len(folded))
 	for _, issue := range folded {
-		if !alertmanager.IsAlertableIssue(issue) {
+		if isSolverSelfIssue(cfg, issue) || !alertmanager.IsAlertableIssue(issue) {
 			continue
 		}
 		candidate := &alertDiagnosis{issue: issue, done: make(chan struct{})}

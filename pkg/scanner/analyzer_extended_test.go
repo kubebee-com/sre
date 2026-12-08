@@ -5,7 +5,9 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	cron "github.com/robfig/cron/v3"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
@@ -300,4 +302,191 @@ func TestPermissionErrorsDoNotChangeNotFoundFindings(t *testing.T) {
 	if err != nil || len(hpaIssues) != 1 || hpaIssues[0].Category != CategoryHPATargetMissing {
 		t.Fatalf("missing HPA target = issues %#v, err %v", hpaIssues, err)
 	}
+}
+
+func TestScanCronSemanticsHonorsSpecAndClusterTimeZone(t *testing.T) {
+	// 2026-12-07T11:45:00Z is 2026-12-07T03:45:00-08:00 (America/Los_Angeles).
+	// Next run of "45 3 * * *" in America/Los_Angeles is 2026-12-08T03:45:00-08:00 (2026-12-08T11:45:00Z),
+	// whereas in UTC it would falsely appear due at 2026-12-08T03:45:00Z.
+	lastSched := metav1.NewTime(time.Date(2026, 12, 7, 11, 45, 0, 0, time.UTC))
+	fixedNow := time.Date(2026, 12, 8, 5, 30, 0, 0, time.UTC)
+
+	laSpecTZ := "America/Los_Angeles"
+	badSpecTZ := "Invalid/Timezone"
+
+	t.Run("cluster timezone prevents UTC false positive when spec.timeZone is omitted", func(t *testing.T) {
+		client := fake.NewSimpleClientset(&batchv1.CronJob{
+			ObjectMeta: metav1.ObjectMeta{Name: "daily-backup", Namespace: "longhorn-system"},
+			Spec:       batchv1.CronJobSpec{Schedule: "45 3 * * *"},
+			Status:     batchv1.CronJobStatus{LastScheduleTime: &lastSched},
+		})
+
+		utcScanner := NewClusterScanner(client)
+		utcScanner.nowFn = func() time.Time { return fixedNow }
+		_ = utcScanner.SetDefaultTimeZone("UTC")
+		utcIssues, err := utcScanner.scanCronSemantics(context.Background(), "")
+		if err != nil {
+			t.Fatalf("scanCronSemantics(UTC) error = %v", err)
+		}
+		if len(utcIssues) != 1 || utcIssues[0].Category != CategoryCronJobMissed {
+			t.Fatalf("expected UTC fallback to flag 03:45 UTC at 05:30 UTC, got %#v", utcIssues)
+		}
+
+		laScanner := NewClusterScanner(client)
+		laScanner.nowFn = func() time.Time { return fixedNow }
+		if err := laScanner.SetDefaultTimeZone("America/Los_Angeles"); err != nil {
+			t.Fatalf("SetDefaultTimeZone() error = %v", err)
+		}
+		laIssues, err := laScanner.scanCronSemantics(context.Background(), "")
+		if err != nil {
+			t.Fatalf("scanCronSemantics(LA) error = %v", err)
+		}
+		if len(laIssues) != 0 {
+			t.Fatalf("expected 0 issues under America/Los_Angeles cluster timezone, got %#v", laIssues)
+		}
+	})
+
+	t.Run("explicit spec.timeZone overrides UTC cluster default and invalid timeZone is reported", func(t *testing.T) {
+		overdueSched := metav1.NewTime(time.Date(2026, 12, 6, 11, 45, 0, 0, time.UTC))
+		client := fake.NewSimpleClientset(
+			&batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{Name: "snapshot-cleanup", Namespace: "longhorn-system"},
+				Spec:       batchv1.CronJobSpec{Schedule: "45 3 * * *", TimeZone: &laSpecTZ},
+				Status:     batchv1.CronJobStatus{LastScheduleTime: &lastSched},
+			},
+			&batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{Name: "missed-job", Namespace: "velero"},
+				Spec:       batchv1.CronJobSpec{Schedule: "45 3 * * *", TimeZone: &laSpecTZ},
+				Status:     batchv1.CronJobStatus{LastScheduleTime: &overdueSched},
+			},
+			&batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{Name: "broken-tz", Namespace: "velero"},
+				Spec:       batchv1.CronJobSpec{Schedule: "45 3 * * *", TimeZone: &badSpecTZ},
+				Status:     batchv1.CronJobStatus{LastScheduleTime: &lastSched},
+			},
+		)
+
+		s := NewClusterScanner(client)
+		s.nowFn = func() time.Time { return fixedNow }
+		_ = s.SetDefaultTimeZone("UTC")
+		issues, err := s.scanCronSemantics(context.Background(), "")
+		if err != nil {
+			t.Fatalf("scanCronSemantics() error = %v", err)
+		}
+		if len(issues) != 2 {
+			t.Fatalf("expected 2 issues (missed-job + broken-tz), got %d: %#v", len(issues), issues)
+		}
+		byName := map[string]*Issue{}
+		for _, iss := range issues {
+			byName[iss.Name] = iss
+		}
+		if byName["snapshot-cleanup"] != nil {
+			t.Fatalf("snapshot-cleanup should not be marked missed: %#v", byName["snapshot-cleanup"])
+		}
+		if byName["missed-job"] == nil || byName["missed-job"].Category != CategoryCronJobMissed {
+			t.Fatalf("missed-job = %#v, want CronJobMissedSchedule", byName["missed-job"])
+		}
+		if byName["broken-tz"] == nil || byName["broken-tz"].Category != CategoryCronJobInvalid {
+			t.Fatalf("broken-tz = %#v, want CronJobInvalidSchedule", byName["broken-tz"])
+		}
+		if !strings.Contains(byName["missed-job"].Details, "-08:00") {
+			t.Fatalf("missed-job details should report schedule in America/Los_Angeles offset, got %q", byName["missed-job"].Details)
+		}
+	})
+
+	t.Run("env var, SetDefaultTimeZone lifecycle, DynamicClusterScanner promotion, deadlines, and suspend", func(t *testing.T) {
+		// Nil receiver is safe.
+		var nilScanner *ClusterScanner
+		if err := nilScanner.SetDefaultTimeZone("America/Los_Angeles"); err != nil {
+			t.Fatalf("nil SetDefaultTimeZone() error = %v", err)
+		}
+		if nilScanner.defaultCronLocation() != time.Local {
+			t.Fatalf("nil defaultCronLocation() = %v, want time.Local", nilScanner.defaultCronLocation())
+		}
+
+		// NewClusterScanner reads SRE_CLUSTER_TIMEZONE env var.
+		t.Setenv("SRE_CLUSTER_TIMEZONE", "America/Los_Angeles")
+		envClient := fake.NewSimpleClientset(&batchv1.CronJob{
+			ObjectMeta: metav1.ObjectMeta{Name: "daily-backup", Namespace: "longhorn-system"},
+			Spec:       batchv1.CronJobSpec{Schedule: "45 3 * * *"},
+			Status:     batchv1.CronJobStatus{LastScheduleTime: &lastSched},
+		})
+		dyn := NewClusterScannerWithDynamicClient(envClient, nil)
+		dyn.nowFn = func() time.Time { return fixedNow }
+		issues, err := dyn.scanCronSemantics(context.Background(), "")
+		if err != nil || len(issues) != 0 {
+			t.Fatalf("DynamicClusterScanner with SRE_CLUSTER_TIMEZONE=America/Los_Angeles got issues=%#v err=%v", issues, err)
+		}
+
+		// Invalid SetDefaultTimeZone returns error and keeps prior location.
+		if err := dyn.SetDefaultTimeZone("Not/A_Zone"); err == nil {
+			t.Fatal("expected error for invalid SetDefaultTimeZone")
+		}
+		if got := dyn.defaultCronLocation().String(); got != "America/Los_Angeles" {
+			t.Fatalf("defaultCronLocation after failed SetDefaultTimeZone = %q, want America/Los_Angeles", got)
+		}
+
+		// Empty string resets to time.Local.
+		if err := dyn.SetDefaultTimeZone(""); err != nil {
+			t.Fatalf("SetDefaultTimeZone(\"\") error = %v", err)
+		}
+		if dyn.defaultCronLocation() != time.Local {
+			t.Fatalf("defaultCronLocation after reset = %v, want time.Local", dyn.defaultCronLocation())
+		}
+
+		// StartingDeadlineSeconds and Suspend behavior under America/Los_Angeles.
+		withinDeadline := int64(3600) // 1h deadline; 30m overdue -> NOT missed
+		pastDeadline := int64(600)    // 10m deadline; 30m overdue -> missed
+		suspendTrue := true
+		justAfterDue := time.Date(2026, 12, 8, 12, 15, 0, 0, time.UTC) // 04:15-08:00 (30m after 03:45-08:00)
+		dlClient := fake.NewSimpleClientset(
+			&batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{Name: "within-deadline", Namespace: "ops"},
+				Spec:       batchv1.CronJobSpec{Schedule: "45 3 * * *", TimeZone: &laSpecTZ, StartingDeadlineSeconds: &withinDeadline},
+				Status:     batchv1.CronJobStatus{LastScheduleTime: &lastSched},
+			},
+			&batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{Name: "past-deadline", Namespace: "ops"},
+				Spec:       batchv1.CronJobSpec{Schedule: "45 3 * * *", TimeZone: &laSpecTZ, StartingDeadlineSeconds: &pastDeadline},
+				Status:     batchv1.CronJobStatus{LastScheduleTime: &lastSched},
+			},
+			&batchv1.CronJob{
+				ObjectMeta: metav1.ObjectMeta{Name: "suspended-job", Namespace: "ops"},
+				Spec:       batchv1.CronJobSpec{Schedule: "45 3 * * *", TimeZone: &laSpecTZ, Suspend: &suspendTrue},
+				Status:     batchv1.CronJobStatus{LastScheduleTime: &lastSched},
+			},
+		)
+		s := NewClusterScanner(dlClient)
+		s.nowFn = func() time.Time { return justAfterDue }
+		dlIssues, err := s.scanCronSemantics(context.Background(), "")
+		if err != nil {
+			t.Fatalf("scanCronSemantics(deadlines) error = %v", err)
+		}
+		byName := map[string]*Issue{}
+		for _, iss := range dlIssues {
+			byName[iss.Name] = iss
+		}
+		if byName["within-deadline"] != nil {
+			t.Fatalf("within-deadline should not trigger missed schedule: %#v", byName["within-deadline"])
+		}
+		if byName["past-deadline"] == nil || byName["past-deadline"].Category != CategoryCronJobMissed {
+			t.Fatalf("past-deadline = %#v, want CronJobMissedSchedule", byName["past-deadline"])
+		}
+		if byName["suspended-job"] == nil || byName["suspended-job"].Category != CategoryCronJobSuspended {
+			t.Fatalf("suspended-job = %#v, want CronJobSuspended", byName["suspended-job"])
+		}
+
+		// Direct helper edge cases: nil loc falls back to time.Local, zero-value ClusterScanner uses time.Now().
+		if (&ClusterScanner{}).currentTime().IsZero() {
+			t.Fatal("zero-value ClusterScanner.currentTime() returned zero time")
+		}
+		hourly, parseErr := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow).Parse("0 * * * *")
+		if parseErr != nil {
+			t.Fatalf("cron Parse() error = %v", parseErr)
+		}
+		_, _, _, missed := evaluateCronJobSchedule(hourly, time.Date(2026, 12, 8, 1, 0, 0, 0, time.UTC), nil, time.Date(2026, 12, 8, 1, 30, 0, 0, time.UTC))
+		if missed {
+			t.Fatal("evaluateCronJobSchedule(nil loc) unexpectedly marked schedule as missed")
+		}
+	})
 }

@@ -56,6 +56,69 @@ func (s *FileHistoryStore) RecordReport(report *ScanReport) error {
 	return nil
 }
 
+// ReconcileConfiguredAnalyzers resolves unresolved entries whose contributing
+// analyzers are all excluded by enabledAnalyzers.
+func (s *MemoryHistoryStore) ReconcileConfiguredAnalyzers(enabledAnalyzers []string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return reconcileConfiguredAnalyzersMap(s.entries, enabledAnalyzers, time.Now().UTC()), nil
+}
+
+// ReconcileConfiguredAnalyzers resolves unresolved entries whose contributing
+// analyzers are all excluded by enabledAnalyzers and persists updated history.
+func (s *FileHistoryStore) ReconcileConfiguredAnalyzers(enabledAnalyzers []string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	entries := copyHistoryMap(s.entries)
+	resolved := reconcileConfiguredAnalyzersMap(entries, enabledAnalyzers, now)
+	if resolved == 0 {
+		return 0, nil
+	}
+	if _, _, err := pruneHistory(entries, now); err != nil {
+		return 0, err
+	}
+	if err := s.writeLocked(entries, s.coverage); err != nil {
+		return 0, err
+	}
+	s.entries = entries
+	return resolved, nil
+}
+
+func reconcileConfiguredAnalyzersMap(entries map[string]HistoryEntry, enabledAnalyzers []string, now time.Time) int {
+	if len(enabledAnalyzers) == 0 {
+		return 0
+	}
+	allowed := make(map[string]struct{}, len(enabledAnalyzers))
+	for _, name := range enabledAnalyzers {
+		trimmed := strings.ToLower(strings.TrimSpace(name))
+		if trimmed != "" {
+			allowed[trimmed] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 {
+		return 0
+	}
+	resolvedCount := 0
+	for key, entry := range entries {
+		if entry.Resolved || entry.Issue == nil || len(entry.Issue.AnalyzerNames) == 0 {
+			continue
+		}
+		keep := false
+		for _, analyzerName := range entry.Issue.AnalyzerNames {
+			if _, ok := allowed[strings.ToLower(strings.TrimSpace(analyzerName))]; ok {
+				keep = true
+				break
+			}
+		}
+		if !keep {
+			entries[key] = markHistoryResolved(entry, now)
+			resolvedCount++
+		}
+	}
+	return resolvedCount
+}
+
 // Coverage includes unsuccessful execution attempts for freshness displays.
 func (s *MemoryHistoryStore) Coverage() []HistoryCoverage {
 	s.mu.RLock()
