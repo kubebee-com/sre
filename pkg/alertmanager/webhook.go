@@ -258,7 +258,11 @@ func alertToIssue(alert WebhookAlert, payload *WebhookPayload, now time.Time) *s
 }
 
 func resolveAlertTarget(labels, common map[string]string, alertname string) (string, string) {
-	if pod := firstLabel(labels, common, "pod", "exported_pod"); pod != "" {
+	if pod := firstLabel(labels, common, "exported_pod"); pod != "" {
+		return "Pod", pod
+	}
+	pod := firstLabel(labels, common, "pod")
+	if pod != "" && !isMetricsExporterScrapePod(labels, common, pod) {
 		return "Pod", pod
 	}
 	if dep := firstLabel(labels, common, "deployment"); dep != "" {
@@ -276,11 +280,14 @@ func resolveAlertTarget(labels, common map[string]string, alertname string) (str
 	if cj := firstLabel(labels, common, "cronjob"); cj != "" {
 		return "CronJob", cj
 	}
-	if svc := firstLabel(labels, common, "service"); svc != "" {
-		return "Service", svc
-	}
 	if pvc := firstLabel(labels, common, "persistentvolumeclaim"); pvc != "" {
 		return "PersistentVolumeClaim", pvc
+	}
+	if pod != "" {
+		return "Pod", pod
+	}
+	if svc := firstLabel(labels, common, "service"); svc != "" {
+		return "Service", svc
 	}
 	if node := firstLabel(labels, common, "node", "host", "hostname"); node != "" {
 		return "Node", node
@@ -289,6 +296,18 @@ func resolveAlertTarget(labels, common map[string]string, alertname string) (str
 		return "Node", inst
 	}
 	return "PrometheusRule", alertname
+}
+
+func isMetricsExporterScrapePod(labels, common map[string]string, pod string) bool {
+	if strings.Contains(strings.ToLower(pod), "kube-state-metrics") {
+		return true
+	}
+	for _, key := range []string{"container", "job", "service"} {
+		if strings.Contains(strings.ToLower(firstLabel(labels, common, key)), "kube-state-metrics") {
+			return true
+		}
+	}
+	return false
 }
 
 func mapAlertSeverity(raw string) scanner.Severity {

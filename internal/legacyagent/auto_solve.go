@@ -198,7 +198,7 @@ func isSolverSelfIssue(cfg *config.Config, issue *scanner.Issue) bool {
 }
 
 func isAutoInvestigateCandidate(cfg *config.Config, issue *scanner.Issue) bool {
-	if issue == nil || isSolverSelfIssue(cfg, issue) {
+	if issue == nil || isSolverSelfIssue(cfg, issue) || isSelfAgentLogIssue(cfg, issue) {
 		return false
 	}
 	switch issue.Severity {
@@ -207,6 +207,24 @@ func isAutoInvestigateCandidate(cfg *config.Config, issue *scanner.Issue) bool {
 	default:
 		return false
 	}
+}
+
+func isSelfAgentLogIssue(cfg *config.Config, issue *scanner.Issue) bool {
+	if issue == nil || issue.Category != scanner.CategoryPodLogError {
+		return false
+	}
+	solverNS := agentharness.DefaultSandboxNamespace
+	if cfg != nil && strings.TrimSpace(cfg.AgentSolverNamespace) != "" {
+		solverNS = strings.TrimSpace(cfg.AgentSolverNamespace)
+	}
+	if !strings.EqualFold(strings.TrimSpace(issue.Namespace), solverNS) {
+		return false
+	}
+	name := strings.ToLower(strings.TrimSpace(issue.Name))
+	if strings.HasPrefix(name, "sre-agent-") {
+		return true
+	}
+	return issue.Parent != nil && strings.EqualFold(strings.TrimSpace(issue.Parent.Name), "sre-agent")
 }
 
 // ConsiderIssue evaluates an actionable finding from a scan: if suppressed or

@@ -25,8 +25,10 @@ type DynamicClusterScanner struct {
 // OLM, and integration analyzers attached. The dynamic client is used only by
 // the optional methods and may be nil.
 func NewClusterScannerWithDynamicClient(client kubernetes.Interface, dynamicClient dynamic.Interface) *DynamicClusterScanner {
+	clusterScanner := NewClusterScanner(client)
+	clusterScanner.SetDynamicClient(dynamicClient)
 	return &DynamicClusterScanner{
-		ClusterScanner: NewClusterScanner(client),
+		ClusterScanner: clusterScanner,
 		dynamicSet:     NewDynamicAnalyzerSet(dynamicClient),
 	}
 }
@@ -35,6 +37,9 @@ func NewClusterScannerWithDynamicClient(client kubernetes.Interface, dynamicClie
 func (s *DynamicClusterScanner) SetDynamicClient(client dynamic.Interface) {
 	if s == nil {
 		return
+	}
+	if s.ClusterScanner != nil {
+		s.ClusterScanner.SetDynamicClient(client)
 	}
 	if client == nil {
 		s.dynamicSet = nil

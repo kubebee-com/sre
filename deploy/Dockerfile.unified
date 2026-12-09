@@ -1,25 +1,31 @@
 # syntax=docker/dockerfile:1
 ARG GO_IMAGE=golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab
 ARG RUNTIME_IMAGE=cgr.dev/chainguard/static@sha256:fc42af33e643f20d08baf03cddcc1c02ba57052dfb02edb0d79f3fc47bcea8d9
-ARG VERSION=dev
-ARG REVISION=unknown
-ARG BUILD_DATE=unknown
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build-base
 ARG TARGETOS
 ARG TARGETARCH
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG BUILD_DATE=unknown
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 
 FROM build-base AS build-agent
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG BUILD_DATE=unknown
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -p 1 -trimpath \
-    -ldflags="-s -w -X github.com/kubebee-com/sre/pkg/buildinfo.Version=${VERSION} -X github.com/kubebee-com/sre/pkg/buildinfo.Revision=${REVISION} -X github.com/kubebee-com/sre/pkg/buildinfo.BuildDate=${BUILD_DATE}" \
+    -ldflags="-s -w -X github.com/kubebee-com/sre/pkg/buildinfo.Version=${VERSION:-dev} -X github.com/kubebee-com/sre/pkg/buildinfo.Revision=${REVISION:-unknown} -X github.com/kubebee-com/sre/pkg/buildinfo.BuildDate=${BUILD_DATE:-unknown}" \
     -o /out/sre-agent ./cmd/sre-agent
 
 FROM build-base AS build-orchestrator
+ARG VERSION=dev
+ARG REVISION=unknown
+ARG BUILD_DATE=unknown
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -p 1 -trimpath \
-    -ldflags="-s -w -X github.com/kubebee-com/sre/pkg/buildinfo.Version=${VERSION} -X github.com/kubebee-com/sre/pkg/buildinfo.Revision=${REVISION} -X github.com/kubebee-com/sre/pkg/buildinfo.BuildDate=${BUILD_DATE}" \
+    -ldflags="-s -w -X github.com/kubebee-com/sre/pkg/buildinfo.Version=${VERSION:-dev} -X github.com/kubebee-com/sre/pkg/buildinfo.Revision=${REVISION:-unknown} -X github.com/kubebee-com/sre/pkg/buildinfo.BuildDate=${BUILD_DATE:-unknown}" \
     -o /out/sre-orchestrator ./cmd/sre-orchestrator
 FROM ${RUNTIME_IMAGE} AS orchestrator
 ARG VERSION=dev

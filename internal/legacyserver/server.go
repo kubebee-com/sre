@@ -1107,6 +1107,11 @@ func (s *Server) SetActiveIssues(issues []*scanner.Issue) {
 	s.observeIssueMetrics()
 }
 
+// ActiveIssuesSnapshot returns a snapshot of the server's currently tracked active issues.
+func (s *Server) ActiveIssuesSnapshot() []*scanner.Issue {
+	return s.issueSnapshot()
+}
+
 // Alertmanager returns the Alertmanager notifier, which is nil when the
 // integration is not configured. The scan loop syncs folded serious findings
 // to it, together with the diagnoses it has for them.
