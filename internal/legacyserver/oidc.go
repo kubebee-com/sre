@@ -316,9 +316,15 @@ func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Reques
 	}
 
 	sessionID := identity.NewID()
+	now := time.Now()
 	expires := principal.ExpiresAt
-	if expires.IsZero() || time.Until(expires) > 24*time.Hour {
-		expires = time.Now().Add(24 * time.Hour)
+	minSessionTTL := 12 * time.Hour
+	maxSessionTTL := 24 * time.Hour
+	if expires.IsZero() || expires.Before(now.Add(minSessionTTL)) {
+		expires = now.Add(minSessionTTL)
+	}
+	if expires.After(now.Add(maxSessionTTL)) {
+		expires = now.Add(maxSessionTTL)
 	}
 
 	a.mu.Lock()
@@ -328,7 +334,11 @@ func (a *oidcAuthenticator) handleCallback(w http.ResponseWriter, r *http.Reques
 	}
 	a.mu.Unlock()
 
-	isHTTPS := r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" || strings.HasPrefix(a.publicURL, "https://")
+	callbackRedirect := challenge.redirectURL
+	if callbackRedirect == "" {
+		callbackRedirect = a.callbackURL(r)
+	}
+	isHTTPS := r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" || strings.HasPrefix(callbackRedirect, "https://")
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     "sre-login-state",
@@ -470,10 +480,19 @@ func (a *oidcAuthenticator) authenticateProxyToken(r *http.Request) (identity.Pr
 	if a == nil || r == nil || len(a.proxyClientIDs) == 0 {
 		return identity.Principal{}, false
 	}
-	raw := strings.TrimSpace(r.Header.Get("X-Auth-Request-Access-Token"))
-	if raw == "" {
-		return identity.Principal{}, false
+	for _, rawHeader := range []string{
+		r.Header.Get("X-Auth-Request-Access-Token"),
+		r.Header.Get("Authorization"),
+	} {
+		if p, ok := a.verifyProxyTokenString(r.Context(), rawHeader); ok {
+			return p, true
+		}
 	}
+	return identity.Principal{}, false
+}
+
+func (a *oidcAuthenticator) verifyProxyTokenString(ctx context.Context, raw string) (identity.Principal, bool) {
+	raw = strings.TrimSpace(raw)
 	if len(raw) > 7 && strings.EqualFold(raw[:7], "Bearer ") {
 		raw = strings.TrimSpace(raw[7:])
 	}
@@ -485,7 +504,7 @@ func (a *oidcAuthenticator) authenticateProxyToken(r *http.Request) (identity.Pr
 	verifiers := append([]*identity.OIDCVerifier(nil), a.proxyVerifiers...)
 	a.mu.RUnlock()
 	if needDiscovery {
-		if err := a.ensureVerifier(r.Context()); err != nil {
+		if err := a.ensureVerifier(ctx); err != nil {
 			return identity.Principal{}, false
 		}
 		a.mu.RLock()
@@ -496,7 +515,7 @@ func (a *oidcAuthenticator) authenticateProxyToken(r *http.Request) (identity.Pr
 		if pv == nil {
 			continue
 		}
-		if p, err := pv.VerifySessionToken(r.Context(), raw); err == nil && a.principalAuthorized(p) {
+		if p, err := pv.VerifySessionToken(ctx, raw); err == nil && a.principalAuthorized(p) {
 			return p, true
 		}
 	}

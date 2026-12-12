@@ -97,6 +97,10 @@ function handleDashboardClick(event) {
   switch (target.dataset.action) {
     case 'nav-section':
       switchTab(target.dataset.tab || 'anomalies');
+      closeMobileNav();
+      break;
+    case 'toggle-mobile-nav':
+      toggleMobileNav();
       break;
     case 'trigger-scan':
       triggerScan();
@@ -109,6 +113,7 @@ function handleDashboardClick(event) {
       break;
     case 'playbook-tab':
       switchTab('playbooks');
+      closeMobileNav();
       break;
     case 'playbook-refresh':
       loadPlaybooks();
@@ -266,7 +271,27 @@ function handleDashboardInput(event) {
   if (target instanceof Element && target.dataset.action === 'issue-filter') applyAnomalyFilters();
 }
 
+function toggleMobileNav() {
+  const nav = document.getElementById('left-nav');
+  const toggle = document.getElementById('mobile-nav-toggle');
+  if (!nav) return;
+  const open = nav.classList.toggle('mobile-open');
+  if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function closeMobileNav() {
+  const nav = document.getElementById('left-nav');
+  const toggle = document.getElementById('mobile-nav-toggle');
+  if (nav) nav.classList.remove('mobile-open');
+  if (toggle) toggle.setAttribute('aria-expanded', 'false');
+}
+
+function isImeComposing(event) {
+  return Boolean(event && (event.isComposing || event.keyCode === 229));
+}
+
 function handleDashboardKeydown(event) {
+  if (isImeComposing(event)) return;
   if (event.key === 'Escape') {
     const modal = document.getElementById('modal-backdrop');
     if (modal && !modal.classList.contains('hidden')) closeModal();
@@ -315,6 +340,29 @@ async function getAuthConfigCached() {
   return null;
 }
 
+function isAutoSSOBlocked() {
+  try {
+    const raw = sessionStorage.getItem('sre-oidc-auto-attempted') || '';
+    if (!raw) return false;
+    if (raw === 'manual-logout') return true;
+    if (raw.startsWith('auto:')) {
+      const ts = Number(raw.slice(5));
+      if (Number.isFinite(ts) && Date.now() - ts < 15000) return true;
+      sessionStorage.removeItem('sre-oidc-auto-attempted');
+      return false;
+    }
+    return true;
+  } catch (err) {
+    return true;
+  }
+}
+
+function clearAutoSSOAttempt() {
+  try {
+    sessionStorage.removeItem('sre-oidc-auto-attempted');
+  } catch (err) {}
+}
+
 function showAuthRequired(message = 'An API token is required to use the dashboard.') {
   const panel = document.getElementById('auth-panel');
   if (!panel) return;
@@ -360,6 +408,7 @@ async function login() {
       return;
     }
 
+    clearAutoSSOAttempt();
     if (input) input.value = '';
     hideAuthRequired();
     refreshActiveTab();
@@ -389,10 +438,9 @@ function apiFetch(input, options = {}) {
   return fetch(input, { ...options, credentials: 'same-origin', headers }).then(async res => {
     if (res.status === 401) {
       const cfg = await getAuthConfigCached();
-      let attempted = false;
-      try { attempted = Boolean(sessionStorage.getItem('sre-oidc-auto-attempted')); } catch (err) { attempted = true; }
+      const attempted = isAutoSSOBlocked();
       if (!token && cfg && cfg.oidc_enabled && cfg.auto_login && !attempted) {
-        try { sessionStorage.setItem('sre-oidc-auto-attempted', '1'); } catch (err) {}
+        try { sessionStorage.setItem('sre-oidc-auto-attempted', 'auto:' + Date.now()); } catch (err) {}
         const nextTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
         window.location.replace(nextTarget && nextTarget !== '/' ? `/auth/login?next=${encodeURIComponent(nextTarget)}` : '/auth/login');
         return res;
@@ -404,6 +452,7 @@ function apiFetch(input, options = {}) {
 }
 
 function switchTab(tab) {
+  const requestedTab = tab;
   const aliases = { history: 'anomalies', audit: 'approvals' };
   tab = aliases[tab] || tab;
   currentTab = tab;
@@ -424,8 +473,14 @@ function switchTab(tab) {
       }
     }
   });
-  document.querySelectorAll('#global-nav [data-action="nav-section"], #left-nav [data-action="nav-section"]').forEach(button => {
+  document.querySelectorAll('#global-nav [data-action="nav-section"]').forEach(button => {
     const active = (aliases[button.dataset.tab] || button.dataset.tab) === tab;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-current', active ? 'page' : 'false');
+  });
+  const leftTarget = aliases[requestedTab] ? requestedTab : tab;
+  document.querySelectorAll('#left-nav [data-action="nav-section"]').forEach(button => {
+    const active = button.dataset.tab === leftTarget;
     button.classList.toggle('active', active);
     button.setAttribute('aria-current', active ? 'page' : 'false');
   });
@@ -633,11 +688,11 @@ async function loadProposals() {
     container.innerHTML = pending.map(p => `
       <div class="card p-5 space-y-4 border-l-4 border-l-amber-500" id="proposal-${escapeHtml(p.id)}">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2 min-w-0">
             <span class="text-xs px-2 py-0.5 rounded font-mono ${getSeverityBadge(p.diagnosis.severity)}">${escapeHtml(p.diagnosis.severity)}</span>
             <span class="text-xs px-2 py-0.5 rounded font-mono ${getGroupBadge(p.group)}"><i class="fa-solid ${getGroupIcon(p.group)} mr-1"></i>${escapeHtml(p.group || 'Improvement')}</span>
             <span class="text-xs px-2 py-0.5 rounded bg-gray-800 text-gray-300 font-mono">${escapeHtml(p.kind)}</span>
-            <span class="text-sm font-bold text-white">${escapeHtml(p.namespace)}/${escapeHtml(p.name)}</span>
+            <span class="text-sm font-bold text-white break-all">${escapeHtml(p.namespace)}/${escapeHtml(p.name)}</span>
           </div>
           <div class="text-xs text-gray-200">${escapeHtml(p.status)}</div>
           <div class="text-xs text-gray-400">Proposed by <span class="text-gray-200">${escapeHtml(p.diagnosis.provider_name)}</span></div>
@@ -658,7 +713,7 @@ async function loadProposals() {
             </div>
           </div>
           ${p.diagnosis.remediation_plan ? `<div class="text-xs text-gray-300 whitespace-pre-wrap">${escapeHtml(p.diagnosis.remediation_plan)}</div>` : ''}
-          <div class="text-xs text-emerald-400 font-mono bg-black/40 p-2 rounded whitespace-pre-wrap">${escapeHtml(Array.isArray(p.diagnosis.proposed_commands) && p.diagnosis.proposed_commands.length ? p.diagnosis.proposed_commands.join('\n') : p.diagnosis.proposed_command)}</div>
+          <div class="text-xs text-emerald-400 font-mono bg-black/40 p-2 rounded whitespace-pre-wrap break-all overflow-x-auto">${escapeHtml(Array.isArray(p.diagnosis.proposed_commands) && p.diagnosis.proposed_commands.length ? p.diagnosis.proposed_commands.join('\n') : p.diagnosis.proposed_command)}</div>
           ${p.diagnosis.gitops_patch ? `<details class="text-xs text-gray-300"><summary class="cursor-pointer text-amber-300 font-semibold">GitOps Patch Preview</summary><pre class="mt-1 p-2 rounded bg-black/50 text-gray-200 overflow-x-auto">${escapeHtml(p.diagnosis.gitops_patch)}</pre></details>` : ''}
           ${p.diagnosis.verification_plan ? `<div class="text-xs text-gray-400"><span class="text-gray-300 font-semibold">Verify:</span> ${escapeHtml(p.diagnosis.verification_plan)}</div>` : ''}
           ${p.diagnosis.rollback_plan ? `<div class="text-xs text-gray-400"><span class="text-gray-300 font-semibold">Rollback:</span> ${escapeHtml(p.diagnosis.rollback_plan)}</div>` : ''}
@@ -817,7 +872,7 @@ function renderProposalDetail(data, options = {}) {
       ${actions.can_ignore ? `<div class="p-3 bg-[#0d1117] border border-[#30363d] rounded-md space-y-2">
         <div class="text-xs font-semibold text-white">Ignore & Suppress Future Alerts</div>
         <div class="flex flex-wrap items-center gap-2">
-          <input type="text" id="ignore-reason-input" placeholder="Optional reason (e.g., expected maintenance or known safe noise)" class="flex-1 px-3 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200">
+          <input type="text" id="ignore-reason-input" placeholder="Optional reason (e.g., expected maintenance or known safe noise)" class="flex-1 min-w-0 px-3 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200">
           <select id="ignore-ttl-select" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200">
             <option value="">Permanent</option>
             <option value="1h">1 hour</option>

@@ -14,6 +14,10 @@ function clearIncident() { incidentID = ''; $('evidence').replaceChildren(); $('
 async function connect() {
   try {
     const session = await api('/api/session'); csrf = session.csrf || ''; actorID = session.principal.id;
+    const loginLink = $('auth-login-link'), userBadge = $('auth-user'), logoutBtn = $('auth-logout');
+    if (loginLink) loginLink.hidden = true;
+    if (userBadge) { userBadge.textContent = session.principal.email || session.principal.preferred_username || session.principal.name || session.principal.id; userBadge.hidden = false; }
+    if (logoutBtn) logoutBtn.hidden = false;
     scopes = await api('/api/scopes');
     const setupScopes=await api('/api/setup-scopes');for(const scope of setupScopes)if(!scopes.some(s=>scopeQuery(s)===scopeQuery(scope)))scopes.push(scope); $('scope').replaceChildren(node('option','Select an application'));
     scopes.forEach((scope,index) => {const option=node('option',`${scope.organization_id} / ${scope.cluster_id} / ${scope.application_id}`);option.value=String(index);$('scope').append(option);});
@@ -21,7 +25,13 @@ async function connect() {
     const deepLink=new URLSearchParams(window.location.search),index=scopes.findIndex(s=>['organization_id','cluster_id','application_id'].every(k=>s[k]===deepLink.get(k)));
     if(index>=0){$('scope').selectedIndex=index+1;selectedScope=scopes[index];await refresh();const linked=deepLink.get('incident_id');if(linked)await loadIncident(linked,{...selectedScope});}
 
-  } catch (error) { status('Sign in with your company identity to review investigations.', true); }
+  } catch (error) {
+    const loginLink = $('auth-login-link'), userBadge = $('auth-user'), logoutBtn = $('auth-logout');
+    if (loginLink) loginLink.hidden = false;
+    if (userBadge) userBadge.hidden = true;
+    if (logoutBtn) logoutBtn.hidden = true;
+    status('Sign in with your company identity to review investigations.', true);
+  }
 }
 async function refresh() {
   const current = ++generation; clearIncident(); $('incidents').replaceChildren();if(typeof clearScopePanels==='function')clearScopePanels();
@@ -92,4 +102,6 @@ function itemCard(view,scope,id,current,caps=null) {
 $('scope').addEventListener('change',()=>{selectedScope=$('scope').selectedIndex>0?scopes[Number($('scope').value)]:null;refresh();});
 $('refresh').addEventListener('click',()=>refresh());
 $('investigate').addEventListener('click',async()=>{if(!selectedScope||!incidentID)return;const current=generation,scope={...selectedScope},id=incidentID;$('investigate').disabled=true;status('Investigating current eligible evidence…');try{await api(`/api/incidents/${encodeURIComponent(id)}/investigate?`+scopeQuery(scope),{method:'POST',body:JSON.stringify({profile_id:$('profile').value})});if(current===generation)await loadIncident(id,scope);}catch(error){if(current===generation)status(error.message,true);}finally{$('investigate').disabled=false;}});
+if($('auth-logout'))$('auth-logout').addEventListener('click',async()=>{try{await api('/api/logout',{method:'POST',body:'{}'});}catch(_){}csrf='';actorID='';scopes=[];selectedScope=null;clearIncident();$('scope').replaceChildren(node('option','Sign in to select an application'));$('incidents').replaceChildren();if(typeof clearScopePanels==='function')clearScopePanels();if($('auth-login-link'))$('auth-login-link').hidden=false;if($('auth-user'))$('auth-user').hidden=true;if($('auth-logout'))$('auth-logout').hidden=true;status('Signed out. Sign in with your company identity to review investigations.');});
+if(typeof window!=='undefined'&&typeof window.addEventListener==='function')window.addEventListener('pageshow',event=>{if(event.persisted)connect();});
 connect();

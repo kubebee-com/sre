@@ -202,7 +202,8 @@ func (s *Server) authenticateRequestPrincipal(r *http.Request) (string, *identit
 
 	authHeader := r.Header.Get("Authorization")
 	parts := strings.Fields(authHeader)
-	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") && parts[1] != "" {
+	hasBearer := len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") && parts[1] != ""
+	if hasBearer {
 		token := parts[1]
 		if s.authenticator != nil && s.authenticator.enabled {
 			if actor, ok := s.authenticator.authenticate(r); ok {
@@ -215,7 +216,6 @@ func (s *Server) authenticateRequestPrincipal(r *http.Request) (string, *identit
 				return principalActor(p), &p, true
 			}
 		}
-		return "", nil, false
 	}
 
 	if s.oidcAuth != nil {
@@ -223,6 +223,10 @@ func (s *Server) authenticateRequestPrincipal(r *http.Request) (string, *identit
 			p := principal
 			return principalActor(p), &p, true
 		}
+	}
+
+	if hasBearer {
+		return "", nil, false
 	}
 
 	if (s.authenticator == nil || !s.authenticator.enabled) && s.oidcAuth == nil {
