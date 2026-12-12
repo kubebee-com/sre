@@ -359,10 +359,11 @@ func (s *Solution) ToDiagnosis(issue *scanner.Issue) *triage.Diagnosis {
 	if actionType == "" {
 		actionType = triage.ActionAgentRemediation
 	}
-	proposedCmd := fmt.Sprintf("# agent-harness %s (%s): execute approved plan", s.Harness, s.SandboxRuntime)
-	if actionType != triage.ActionAgentRemediation && len(s.ProposedCommands) > 0 {
-		proposedCmd = s.ProposedCommands[0]
-	}
+	proposedCmd := normalizeProposedCommand(
+		actionType,
+		s.ProposedCommands,
+		fmt.Sprintf("# agent-harness %s (%s): execute approved plan", s.Harness, s.SandboxRuntime),
+	)
 	providerName := fmt.Sprintf("Agent Harness (%s / %s)", s.Harness, s.SandboxRuntime)
 	return &triage.Diagnosis{
 		IssueID:          issueID,
@@ -383,6 +384,35 @@ func (s *Solution) ToDiagnosis(issue *scanner.Issue) *triage.Diagnosis {
 		RollbackPlan:     s.RollbackPlan,
 		AgentJobName:     s.JobName,
 	}
+}
+
+func normalizeProposedCommand(actionType triage.ActionType, proposed []string, fallback string) string {
+	if actionType == triage.ActionAgentRemediation || len(proposed) == 0 {
+		return fallback
+	}
+	cand := strings.TrimSpace(proposed[0])
+	if err := triage.ValidateProposedCommand(cand); err == nil {
+		return cand
+	}
+	if actionType != triage.ActionManual && actionType != triage.ActionGitOpsPR {
+		return cand
+	}
+	// Manual and GitOpsPR proposals are informational guides (Executor treats them as
+	// non-executable). Comment-prefix non-allowlisted single-line instructions so
+	// ValidateDiagnosis continues enforcing credential/control-char checks without rejecting
+	// valid guidance like "vault status" or prose runbooks, while malformed kubectl/git or
+	// multiline strings still fail closed.
+	firstToken := ""
+	if fields := strings.Fields(cand); len(fields) > 0 {
+		firstToken = fields[0]
+	}
+	if !strings.HasPrefix(cand, "#") &&
+		firstToken != "kubectl" &&
+		firstToken != "git" &&
+		!strings.ContainsAny(cand, "\r\n") {
+		return "# " + cand
+	}
+	return cand
 }
 
 // ApplyRequest describes an approved proposal to be executed by a sandboxed

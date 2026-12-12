@@ -447,6 +447,12 @@ func unsafeProposedCommand(command string, redactor *sanitizer.Redactor) bool {
 	return validateProposedCommand(command, redactor) != nil
 }
 
+// ValidateProposedCommand checks whether a proposed command satisfies allowlist
+// and credential-redaction guardrails.
+func ValidateProposedCommand(command string, secretValues ...string) error {
+	return validateProposedCommand(command, sanitizer.NewRedactor(secretValues...))
+}
+
 func validateProposedCommand(command string, redactor *sanitizer.Redactor) error {
 	command = strings.TrimSpace(command)
 	if command == "" {

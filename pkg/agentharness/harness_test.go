@@ -474,3 +474,159 @@ func TestK8sJobRunnerCreateAndOpenPRFallsBackToExistingPR(t *testing.T) {
 		}
 	})
 }
+
+func TestSolutionToDiagnosisNormalizesManualAndGitOpsPRCommands(t *testing.T) {
+	issue := &scanner.Issue{
+		ID:       "iss-vault-sealed-1",
+		Severity: scanner.SeverityCritical,
+	}
+
+	validCases := []struct {
+		name       string
+		actionType triage.ActionType
+		proposed   []string
+		wantPrefix string
+	}{
+		{
+			name:       "manual vault cli instruction",
+			actionType: triage.ActionManual,
+			proposed:   []string{"vault status"},
+			wantPrefix: "# vault status",
+		},
+		{
+			name:       "manual prose guidance",
+			actionType: triage.ActionManual,
+			proposed:   []string{"From an authorized operator workstation, unseal Vault"},
+			wantPrefix: "# From an authorized operator workstation, unseal Vault",
+		},
+		{
+			name:       "gitops-pr helm instruction",
+			actionType: triage.ActionGitOpsPR,
+			proposed:   []string{"helm template ./apps/quantvibe"},
+			wantPrefix: "# helm template ./apps/quantvibe",
+		},
+		{
+			name:       "manual allowlisted kubectl preserved",
+			actionType: triage.ActionManual,
+			proposed:   []string{"kubectl get pods -n vault"},
+			wantPrefix: "kubectl get pods -n vault",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			sol := &Solution{
+				Harness:          HarnessCodex,
+				SandboxRuntime:   "gvisor",
+				Summary:          "Vault pod is sealed",
+				RootCause:        "Vault restarted and requires operator unseal",
+				RemediationPlan:  "Run vault-unseal workflow from control host",
+				ActionType:       tc.actionType,
+				ProposedCommands: tc.proposed,
+				ConfidenceScore:  0.92,
+			}
+			diag := sol.ToDiagnosis(issue)
+			if diag == nil {
+				t.Fatal("ToDiagnosis returned nil")
+			}
+			if diag.ProposedCommand != tc.wantPrefix {
+				t.Fatalf("ProposedCommand = %q, want %q", diag.ProposedCommand, tc.wantPrefix)
+			}
+			if err := triage.ValidateDiagnosis(diag, issue.ID); err != nil {
+				t.Fatalf("ValidateDiagnosis() unexpected error = %v", err)
+			}
+		})
+	}
+
+	rejectedCases := []struct {
+		name     string
+		proposed []string
+	}{
+		{
+			name:     "credential in non-allowlisted command",
+			proposed: []string{"vault status --token=secret-value-123"},
+		},
+		{
+			name:     "unsafe kubectl still rejected",
+			proposed: []string{"kubectl --token=secret get pods"},
+		},
+		{
+			name:     "chained git still rejected",
+			proposed: []string{"git status && rm -rf /"},
+		},
+		{
+			name:     "multiline shell injection rejected",
+			proposed: []string{"vault status\nrm -rf /"},
+		},
+		{
+			name:     "control char rejected",
+			proposed: []string{"vault status\x00hidden"},
+		},
+	}
+
+	for _, tc := range rejectedCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			sol := &Solution{
+				Harness:          HarnessCodex,
+				SandboxRuntime:   "gvisor",
+				Summary:          "Unsafe command test",
+				RootCause:        "Fixture root cause",
+				RemediationPlan:  "Fixture remediation plan",
+				ActionType:       triage.ActionManual,
+				ProposedCommands: tc.proposed,
+				ConfidenceScore:  0.85,
+			}
+			diag := sol.ToDiagnosis(issue)
+			if err := triage.ValidateDiagnosis(diag, issue.ID); err == nil {
+				t.Fatalf("ValidateDiagnosis() unexpectedly accepted %q", diag.ProposedCommand)
+			}
+		})
+	}
+}
+
+func TestPRPromptAndGitOpsFetchCleanFailedCloneDirs(t *testing.T) {
+	defaultRepo := GitRepoConfig{
+		Key:        "myk3s",
+		URL:        "https://github.com/org/myk3s.git",
+		BaseBranch: "main",
+		Default:    true,
+	}
+	secondaryRepo := GitRepoConfig{
+		Key:        "quantvibe",
+		URL:        "https://github.com/quant-vibe/quantvibe.git",
+		BaseBranch: "main",
+	}
+
+	secondaryPrompt := BuildPRPrompt(PRRequest{Branch: "sre-fix/test-branch"}, secondaryRepo, nil)
+	if strings.Contains(secondaryPrompt, "fall back to /workspace/gitops") {
+		t.Fatalf("secondary repo PR prompt must not instruct falling back to /workspace/gitops:\n%s", secondaryPrompt)
+	}
+	if !strings.Contains(secondaryPrompt, "/workspace/repos/quantvibe") || !strings.Contains(secondaryPrompt, "--repo quantvibe") {
+		t.Fatalf("secondary repo PR prompt missing expected repo path or flag:\n%s", secondaryPrompt)
+	}
+
+	defaultPrompt := BuildPRPrompt(PRRequest{Branch: "sre-fix/test-branch"}, defaultRepo, nil)
+	if !strings.Contains(defaultPrompt, "1. cd /workspace/gitops.") {
+		t.Fatalf("default repo PR prompt missing direct /workspace/gitops step:\n%s", defaultPrompt)
+	}
+
+	runner := NewK8sJobRunner(fake.NewSimpleClientset(), Config{
+		Enabled:          true,
+		Namespace:        "sre",
+		RuntimeClassName: "gvisor",
+		Repos:            []GitRepoConfig{defaultRepo, secondaryRepo},
+	})
+	jobSpec, err := runner.BuildJobSpec("sre-solver-pr-codex-test", "prompt-cm", HarnessCodex, PhasePR, nil)
+	if err != nil {
+		t.Fatalf("BuildJobSpec(PhasePR) error = %v", err)
+	}
+	var fetchCmd string
+	for _, ic := range jobSpec.Spec.Template.Spec.InitContainers {
+		if ic.Name == "gitops-fetch" {
+			fetchCmd = strings.Join(ic.Command, " ")
+		}
+	}
+	if !strings.Contains(fetchCmd, "rm -rf /workspace/repos/quantvibe") {
+		t.Fatalf("gitops-fetch must remove empty /workspace/repos/<key> on failed clone, got:\n%s", fetchCmd)
+	}
+}

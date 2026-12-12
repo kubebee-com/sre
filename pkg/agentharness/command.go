@@ -265,7 +265,7 @@ func BuildPRPrompt(req PRRequest, repo GitRepoConfig, denyPaths []string, secret
 	b.WriteString("- Keep changes minimal, idiomatic, and directly scoped to fixing the verified root cause.\n\n")
 
 	workDir := "/workspace/gitops"
-	if repo.Key != "" && repo.Key != "default" {
+	if !repo.Default && repo.Key != "" && repo.Key != "default" {
 		workDir = "/workspace/repos/" + repo.Key
 	}
 	b.WriteString("=== TARGET REPOSITORY & BRANCH ===\n")
@@ -318,7 +318,11 @@ func BuildPRPrompt(req PRRequest, repo GitRepoConfig, denyPaths []string, secret
 	b.WriteString("=============================\n\n")
 
 	b.WriteString("WORKFLOW STEPS:\n")
-	b.WriteString(fmt.Sprintf("1. cd %s (fall back to /workspace/gitops if %s does not exist).\n", workDir, workDir))
+	if workDir == "/workspace/gitops" {
+		b.WriteString("1. cd /workspace/gitops.\n")
+	} else {
+		b.WriteString(fmt.Sprintf("1. cd %s (verify it is a populated git checkout for repo key %s; if missing or empty, abort and report the clone error immediately instead of committing/pushing inside /workspace/gitops).\n", workDir, repo.Key))
+	}
 	b.WriteString(fmt.Sprintf("2. Fetch/sync base branch %s and create/reset branch %s (`git checkout -B %s`).\n", repo.BaseBranch, req.Branch, req.Branch))
 	b.WriteString("3. Apply the minimal verified fix to the real repository files (re-check live files if the proposed diff needs line-number adjustment).\n")
 	b.WriteString("4. Run repository validation checks (`helm template`, `kubectl kustomize`, or configured test command) and `git diff` to verify zero secrets or forbidden files are touched.\n")

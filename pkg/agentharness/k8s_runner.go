@@ -717,8 +717,8 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 						branch = r.cfg.GitOpsBaseBranch
 					}
 					fetchScript.WriteString(fmt.Sprintf(
-						`; mkdir -p /workspace/repos/%s && (git clone --depth=1 --branch %s "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/%s/" /workspace/repos/%s 2>/dev/null || git clone --depth=1 "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/%s/" /workspace/repos/%s 2>/dev/null || echo "warning: repo %s clone skipped" >&2)`,
-						rc.Key, shellQuote(branch), GuardrailGitOpsPort, rc.Key, rc.Key, GuardrailGitOpsPort, rc.Key, rc.Key, rc.Key,
+						`; mkdir -p /workspace/repos/%s && (git clone --depth=1 --branch %s "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/%s/" /workspace/repos/%s 2>/dev/null || git clone --depth=1 "http://x-access-token:${SRE_PROXY_TOKEN}@127.0.0.1:%d/git/%s/" /workspace/repos/%s 2>/dev/null || { rm -rf /workspace/repos/%s; echo "warning: repo %s clone skipped" >&2; })`,
+						rc.Key, shellQuote(branch), GuardrailGitOpsPort, rc.Key, rc.Key, GuardrailGitOpsPort, rc.Key, rc.Key, rc.Key, rc.Key,
 					))
 				}
 			}
