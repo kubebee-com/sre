@@ -3,11 +3,12 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="text-scale" content="scale">
   <meta name="description" content="Kubebee SRE Agent dashboard for Kubernetes cluster anomaly triage, AI-assisted root-cause analysis, and audited remediation approvals.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f8fb">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d1117">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2310b981' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23006fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3C/svg%3E">
   <title>Kubebee SRE Agent — Autonomous Cluster Triage & Remediation</title>
   <script>try{var _t=localStorage.getItem('sre-dashboard-theme');if(_t==='light'||_t==='dark'||_t==='system'){document.documentElement.dataset.theme=_t;}}catch(_){}</script>
   <style>
@@ -25,6 +26,7 @@
     /* Local utility subset keeps the dashboard usable without executable CDN code. */
     * { box-sizing: border-box; }
     button, input, select { font: inherit; }
+    button { background: transparent; border: 1px solid transparent; color: inherit; cursor: pointer; }
     .hidden { display: none; }
     .min-h-screen { min-height: 100vh; }
     .w-full { width: 100%; }
@@ -189,8 +191,9 @@
     [class~="hover:bg-red-800"]:hover { background-color: #991b1b; }
     [class~="hover:text-gray-200"]:hover { color: #e5e7eb; }
     [class~="hover:text-white"]:hover { color: #fff; }
-    [class~="focus:border-blue-500"]:focus { border-color: #3b82f6; }
-    [class~="focus:outline-none"]:focus { outline: none; }
+    [class~="focus:border-blue-500"]:focus { border-color: var(--blue); box-shadow: 0 0 0 3px var(--accent-soft); }
+    [class~="focus:outline-none"] { outline: 2px solid transparent; outline-offset: 2px; }
+    [class~="focus:outline-none"]:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
     [class~="divide-y"] > :not([hidden]) ~ :not([hidden]) { border-top-width: 1px; border-top-style: solid; }
     [class~="divide-[#30363d]"] > :not([hidden]) ~ :not([hidden]) { border-top-color: #30363d; }
     [class~="backdrop-blur-sm"] { backdrop-filter: blur(4px); }
@@ -219,16 +222,18 @@
       color-scheme: light;
       --surface: #ffffff;
       --surface-muted: #f6f8fb;
-      --surface-selected: #edf4ff;
-      --border: #dce3ec;
+      --surface-selected: rgb(0 111 255 / 0.10);
+      --border: #dfe6ef;
       --ink: #162033;
-      --muted: #667085;
-      --blue: #2563eb;
-      --green: #18864b;
+      --muted: #52677a;
+      --blue: #0066eb;
+      --blue-hover: #0055c7;
+      --accent-soft: rgb(0 111 255 / 0.14);
+      --green: #00a86b;
       --red: #c43d4b;
       --amber: #a56b00;
       --page-bg: #f6f8fb;
-      --nav-surface: #fbfcfe;
+      --nav-surface: #ffffff;
       --utility-strong: #162033;
       --utility-primary: #162033;
       --utility-secondary: #344054;
@@ -236,23 +241,23 @@
       --utility-faint: #667085;
       --control-surface: #ffffff;
       --control-text: #162033;
-      --control-border: #dce3ec;
-      --chip-surface: #f1f3f6;
-      --code-surface: #f8fafc;
+      --control-border: #d5dee9;
+      --chip-surface: #eef2f7;
+      --code-surface: #f8fafd;
       --code-text: #344054;
-      --link: #175cd3;
-      --info-text: #175cd3;
+      --link: #0059d6;
+      --info-text: #0059d6;
       --warning-text: #a15c00;
-      --success-text: #087443;
+      --success-text: #047857;
       --critical-surface: #fff1f0;
       --critical-text: #b42318;
       --critical-border: #fecdca;
       --high-surface: #fff7e6;
       --high-text: #a15c00;
       --high-border: #f9dbaf;
-      --medium-surface: #eff8ff;
-      --medium-text: #175cd3;
-      --medium-border: #b2ddff;
+      --medium-surface: #edf4ff;
+      --medium-text: #0059d6;
+      --medium-border: #b8d5ff;
       --low-surface: #f2f4f7;
       --low-text: #475467;
       --low-border: #d0d5dd;
@@ -261,23 +266,25 @@
       --purple-surface: #f9f5ff;
       --purple-text: #6941c6;
       --purple-border: #d6bbfb;
-      --brand-surface: #e8f7ef;
-      --brand-border: #b9e5ca;
+      --brand-surface: rgb(0 111 255 / 0.10);
+      --brand-border: rgb(0 111 255 / 0.30);
     }
     html[data-theme="dark"] {
       color-scheme: dark;
       --surface: #161b22;
       --surface-muted: #0d1117;
-      --surface-selected: #1f2937;
-      --border: #30363d;
+      --surface-selected: rgb(59 142 255 / 0.16);
+      --border: #2b323b;
       --ink: #f0f6fc;
       --muted: #8b949e;
-      --blue: #58a6ff;
+      --blue: #3b8eff;
+      --blue-hover: #58a0ff;
+      --accent-soft: rgb(59 142 255 / 0.18);
       --green: #3fb950;
       --red: #f85149;
       --amber: #d29922;
       --page-bg: #0d1117;
-      --nav-surface: #0f141b;
+      --nav-surface: #11161d;
       --utility-strong: #ffffff;
       --utility-primary: #e5e7eb;
       --utility-secondary: #d1d5db;
@@ -299,9 +306,9 @@
       --high-surface: rgb(210 153 34 / .2);
       --high-text: #d29922;
       --high-border: rgb(210 153 34 / .4);
-      --medium-surface: rgb(56 139 253 / .2);
+      --medium-surface: rgb(59 142 255 / .2);
       --medium-text: #58a6ff;
-      --medium-border: rgb(56 139 253 / .4);
+      --medium-border: rgb(59 142 255 / .4);
       --low-surface: rgb(139 148 158 / .2);
       --low-text: #8b949e;
       --low-border: rgb(139 148 158 / .4);
@@ -311,24 +318,26 @@
       --purple-surface: rgb(163 113 247 / .2);
       --purple-text: #bc8cff;
       --purple-border: rgb(163 113 247 / .4);
-      --brand-surface: rgb(35 134 54 / .2);
-      --brand-border: #238636;
+      --brand-surface: rgb(59 142 255 / .14);
+      --brand-border: rgb(59 142 255 / .38);
     }
     @media (prefers-color-scheme: dark) {
       html[data-theme="system"] {
         color-scheme: dark;
         --surface: #161b22;
         --surface-muted: #0d1117;
-        --surface-selected: #1f2937;
-        --border: #30363d;
+        --surface-selected: rgb(59 142 255 / 0.16);
+        --border: #2b323b;
         --ink: #f0f6fc;
         --muted: #8b949e;
-        --blue: #58a6ff;
+        --blue: #3b8eff;
+        --blue-hover: #58a0ff;
+        --accent-soft: rgb(59 142 255 / 0.18);
         --green: #3fb950;
         --red: #f85149;
         --amber: #d29922;
         --page-bg: #0d1117;
-        --nav-surface: #0f141b;
+        --nav-surface: #11161d;
         --utility-strong: #ffffff;
         --utility-primary: #e5e7eb;
         --utility-secondary: #d1d5db;
@@ -350,9 +359,9 @@
         --high-surface: rgb(210 153 34 / .2);
         --high-text: #d29922;
         --high-border: rgb(210 153 34 / .4);
-        --medium-surface: rgb(56 139 253 / .2);
+        --medium-surface: rgb(59 142 255 / .2);
         --medium-text: #58a6ff;
-        --medium-border: rgb(56 139 253 / .4);
+        --medium-border: rgb(59 142 255 / .4);
         --low-surface: rgb(139 148 158 / .2);
         --low-text: #8b949e;
         --low-border: rgb(139 148 158 / .4);
@@ -362,43 +371,53 @@
         --purple-surface: rgb(163 113 247 / .2);
         --purple-text: #bc8cff;
         --purple-border: rgb(163 113 247 / .4);
-        --brand-surface: rgb(35 134 54 / .2);
-        --brand-border: #238636;
+        --brand-surface: rgb(59 142 255 / .14);
+        --brand-border: rgb(59 142 255 / .38);
       }
     }
-    }
-    body { margin: 0; background: var(--surface-muted); color: var(--ink); font-size: 14px; }
+    html { overflow-x: clip; color-scheme: light; scrollbar-gutter: stable; }
+    body { margin: 0; overflow-x: clip; background: var(--surface-muted); color: var(--ink); font-size: 14px; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
     body.dashboard-modal-open { overflow: hidden; }
-    body > header { background: var(--surface) !important; border-color: var(--border) !important; min-height: 64px; }
+    body > header { background: var(--surface) !important; border-color: var(--border) !important; min-height: 60px; padding: 8px 20px !important; gap: 16px; box-shadow: 0 1px 0 var(--border); }
     body > header h1, body > header .text-white { color: var(--ink) !important; }
     body > header .text-gray-400, body > header .text-gray-200 { color: var(--muted) !important; }
-    body > header .bg-emerald-500\/20 { background: var(--brand-surface); }
+    body > header .bg-emerald-500\/20 { background: var(--brand-surface); border-color: var(--brand-border); color: var(--blue); }
     body > header .border-emerald-500 { border-color: var(--brand-border); }
-    .workspace-layout { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: calc(100vh - 64px); }
-    #left-nav { background: var(--nav-surface); border-right: 1px solid var(--border); padding: 20px 12px; min-width: 0; }
-    #left-nav .nav-group-label { padding: 10px 10px 6px; color: var(--utility-faint); font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
-    #left-nav [data-action] { display: flex; align-items: center; width: 100%; min-height: 34px; padding: 7px 10px; border: 0; border-radius: 5px; background: transparent; color: var(--utility-muted); text-align: left; cursor: pointer; }
-    #left-nav [data-action]:hover, #left-nav [data-action].active { background: var(--surface-selected); color: var(--link); }
-    #left-nav [data-action] .nav-count { margin-left: auto; color: var(--utility-faint); font-size: 11px; }
-    .workspace-layout > main { width: 100%; max-width: none; min-width: 0; margin: 0; padding: 24px 28px 48px; }
-    .shell-context { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; min-width: 0; }
-    .shell-context h2 { margin: 0; color: var(--ink); font-size: 20px; line-height: 1.25; }
-    .shell-context p { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
+    body > header .text-emerald-400 { color: var(--blue) !important; }
+    body > header span[class~="bg-emerald-950"] { background: var(--brand-surface); color: var(--link) !important; border-color: var(--brand-border); border-radius: 999px; font-weight: 600; }
+    #user-badge { background: var(--chip-surface) !important; border-color: var(--control-border) !important; color: var(--control-text); }
+    #user-badge [data-action="logout"] { background: transparent; border: 0; padding: 2px 8px; border-radius: 6px; color: var(--utility-muted) !important; font-weight: 600; }
+    #user-badge [data-action="logout"]:hover { color: var(--critical-text) !important; background: var(--critical-surface); }
+    .header-actions { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+    #user-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .mobile-only-nav-btn { display: none; padding: 6px 10px; border: 1px solid var(--control-border); border-radius: 8px; background: var(--control-surface); color: var(--control-text); font-size: 12px; font-weight: 600; cursor: pointer; }
+    .workspace-layout { display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: calc(100vh - 60px); }
+    #left-nav { background: var(--nav-surface); border-right: 1px solid var(--border); padding: 16px 12px; min-width: 0; }
+    #left-nav .nav-group-label { padding: 12px 10px 6px; color: var(--utility-faint); font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+    #left-nav [data-action] { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 7px 10px; margin-bottom: 2px; border: 0; border-left: 3px solid transparent; border-radius: 8px; background: transparent; color: var(--utility-muted); font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
+    #left-nav [data-action]:hover { background: var(--chip-surface); color: var(--ink); }
+    #left-nav [data-action].active { background: var(--surface-selected); border-left-color: var(--blue); color: var(--link); font-weight: 600; }
+    #left-nav [data-action] .nav-count { margin-left: auto; padding: 1px 7px; border-radius: 999px; background: var(--chip-surface); color: var(--utility-muted); font-size: 11px; font-weight: 600; }
+    #left-nav [data-action].active .nav-count { background: var(--brand-surface); color: var(--link); }
+    .workspace-layout > main { width: 100%; max-width: none; min-width: 0; margin: 0; padding: 20px 24px 48px; }
+    .shell-context { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; min-width: 0; }
+    .shell-context h2 { margin: 0; color: var(--ink); font-size: 20px; font-weight: 700; line-height: 1.25; }
+    .shell-context p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
     #cluster-context { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    #cluster-context select { min-height: 34px; max-width: 100%; padding: 0 30px 0 10px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); color: var(--ink); }
-    #global-nav { display: flex; align-items: center; gap: 4px; margin-left: 30px; min-width: 0; }
-    #global-nav a, #global-nav button { border: 0; border-bottom: 2px solid transparent; padding: 21px 12px 19px; background: transparent; color: var(--utility-muted); font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; cursor: pointer; }
+    #cluster-context select { min-height: 36px; max-width: 100%; padding: 0 30px 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--ink); }
+    #global-nav { display: flex; align-items: center; gap: 4px; margin-left: 16px; min-width: 0; }
+    #global-nav a, #global-nav button { border: 0; border-bottom: 2px solid transparent; border-radius: 8px 8px 0 0; padding: 18px 12px 16px; background: transparent; color: var(--utility-muted); font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; cursor: pointer; }
     #global-nav a:hover, #global-nav button:hover, #global-nav .active { color: var(--link); border-bottom-color: var(--blue); }
     .theme-control { display: flex; align-items: center; gap: 6px; }
-    #theme-select { min-height: 30px; padding: 0 24px 0 8px; border: 1px solid var(--control-border); border-radius: 5px; background: var(--control-surface); color: var(--control-text); font-size: 12px; }
+    #theme-select { min-height: 34px; padding: 0 24px 0 10px; border: 1px solid var(--control-border); border-radius: 8px; background: var(--control-surface); color: var(--control-text); font-size: 12px; font-weight: 500; }
     #theme-select option { background: var(--control-surface); color: var(--control-text); }
     #scan-spinner { display: none; width: 12px; height: 12px; border: 2px solid rgb(255 255 255 / .45); border-top-color: #fff; border-radius: 50%; }
     #scan-spinner[aria-busy="true"] { display: inline-block; animation: dashboard-spin .8s linear infinite; }
     @keyframes dashboard-spin { to { transform: rotate(360deg); } }
-    .card { background: var(--surface); border-color: var(--border); border-radius: 6px; box-shadow: 0 1px 2px rgb(16 24 40 / .04); }
-    .overview-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(260px, .65fr); gap: 16px; margin-bottom: 18px; }
-    .overview-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; min-width: 0; }
-    .overview-panel h3 { margin: 0; color: var(--ink); font-size: 13px; }
+    .card { background: var(--surface); border-color: var(--border); border-radius: 10px; box-shadow: 0 1px 3px rgb(16 24 40 / .05); min-width: 0; }
+    .overview-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(260px, .65fr); gap: 16px; margin-bottom: 16px; }
+    .overview-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; min-width: 0; box-shadow: 0 1px 3px rgb(16 24 40 / .05); }
+    .overview-panel h3 { margin: 0; color: var(--ink); font-size: 13px; font-weight: 600; }
     .overview-panel .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--border); }
     .overview-panel .panel-body { min-width: 0; padding: 14px 16px; }
     #triage-queue { min-width: 0; }
@@ -406,70 +425,94 @@
     [data-issue-row]:last-child { border-bottom: 0; }
     [data-issue-name] { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
     .issue-row-meta { min-width: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-    .issue-row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-    .shell-kpi { min-width: 0; }
+    .issue-row-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .shell-kpi { min-width: 0; padding: 8px 10px; border-radius: 8px; background: var(--surface-muted); border: 1px solid var(--border); }
     .shell-kpi .text-2xl { color: var(--ink) !important; }
     .workspace-layout #stat-issues { color: var(--ink) !important; }
     .shell-health-line { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
-    .shell-health-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--green); }
+    .shell-health-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgb(0 168 107 / 0.16); }
     #section-approvals, #section-anomalies, #section-metrics, #section-analyzers, #section-hygiene, #section-chat, #section-playbooks, #section-settings { min-width: 0; }
     #section-approvals h2, #section-anomalies h2, #section-metrics h2, #section-analyzers h2, #section-hygiene h2, #section-chat h2, #section-playbooks h2, #section-settings h2 { color: var(--ink); }
     #section-anomalies { display: block; }
     #section-anomalies > .flex:first-child { padding: 0 0 14px; }
-    #section-anomalies #issues-container { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+    #section-anomalies #issues-container { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
     #section-anomalies #issues-container > .card { border: 0; border-radius: 0; box-shadow: none; }
-    .workspace-layout input:not([type="checkbox"]), .workspace-layout select, .workspace-layout textarea { color: var(--ink); background: var(--surface); border-color: var(--border); }
-    .dashboard-tabs { gap: 4px; border-color: var(--border) !important; }
-    .dashboard-tabs .nav-tab { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted) !important; cursor: pointer; padding: 10px 12px; }
-    .dashboard-tabs .nav-tab:hover, .dashboard-tabs .nav-tab.active { color: var(--link) !important; border-bottom-color: var(--blue); }
-    #modal-backdrop { background: rgb(15 23 42 / .42); }
-    #modal-dialog { width: min(720px, calc(100vw - 32px)); max-height: min(80vh, 720px); min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 7px; box-shadow: 0 20px 50px rgb(15 23 42 / .25); }
+    .workspace-layout input:not([type="checkbox"]), .workspace-layout select, .workspace-layout textarea { color: var(--ink); background: var(--surface); border-color: var(--border); border-radius: 8px; outline: 2px solid transparent; outline-offset: 2px; }
+    .workspace-layout input:not([type="checkbox"]):not([type="radio"]):focus-visible, .workspace-layout select:focus-visible, .workspace-layout textarea:focus-visible { outline-color: var(--blue); border-color: var(--blue); }
+    .workspace-layout input:not([type="checkbox"]):not([type="radio"]):user-invalid, .workspace-layout select:user-invalid, .workspace-layout textarea:user-invalid { border-color: var(--red); }
+    .workspace-layout input:not([type="checkbox"]):not([type="radio"]):user-invalid:focus-visible, .workspace-layout select:user-invalid:focus-visible, .workspace-layout textarea:user-invalid:focus-visible { outline-color: var(--red); }
+    .dashboard-tabs { gap: 4px; border-color: var(--border) !important; scrollbar-width: none; max-width: 100%; }
+    .dashboard-tabs::-webkit-scrollbar { display: none; }
+    .dashboard-tabs .nav-tab { border: 0; border-bottom: 2px solid transparent; border-radius: 8px 8px 0 0; background: transparent; color: var(--muted) !important; cursor: pointer; padding: 10px 12px; font-weight: 500; }
+    .dashboard-tabs .nav-tab:hover, .dashboard-tabs .nav-tab.active { color: var(--link) !important; border-bottom-color: var(--blue); font-weight: 600; }
+    .chat-card { height: clamp(320px, 60dvh, 540px); min-height: 300px; }
+    #modal-backdrop { background: rgb(15 23 42 / .50); }
+    #modal-dialog { width: min(720px, calc(100vw - 24px)); max-height: min(85dvh, 720px); min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 20px 50px rgb(15 23 42 / .28); }
     #modal-dialog #modal-title { min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
-    #modal-dialog #modal-content { max-height: calc(80vh - 96px); overflow: auto; color: var(--code-text); background: var(--code-surface); border-color: var(--border); }
+    #modal-dialog #modal-content { max-height: calc(85dvh - 96px); overflow: auto; color: var(--code-text); background: var(--code-surface); border-color: var(--border); border-radius: 8px; }
+    #modal-dialog [data-action="close-modal"] { padding: 4px 12px; border: 1px solid var(--control-border); border-radius: 8px; background: var(--chip-surface); color: var(--control-text); font-size: 12px; font-weight: 600; }
+    #modal-dialog [data-action="close-modal"]:hover { border-color: var(--blue); color: var(--link); }
     #modal-backdrop.hidden { display: none; }
+    button, select, summary, a[href], input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]) { min-block-size: 24px; }
+    button { min-inline-size: 24px; }
     @media (max-width: 900px) {
-      .workspace-layout { grid-template-columns: 190px minmax(0, 1fr); }
-      .workspace-layout > main { padding: 20px 18px 36px; }
-      #global-nav { margin-left: 12px; }
+      .workspace-layout { grid-template-columns: 200px minmax(0, 1fr); }
+      .workspace-layout > main { padding: 18px 16px 36px; }
+      #global-nav { margin-left: 8px; }
       #global-nav a, #global-nav button { padding-left: 8px; padding-right: 8px; }
       .overview-grid { grid-template-columns: 1fr; }
     }
-    @media (max-width: 640px) {
-      body > header { padding-left: 14px !important; padding-right: 14px !important; align-items: flex-start; flex-wrap: wrap; }
-      body > header > div:first-child { min-width: 0; }
-      body > header > div:last-child { width: 100%; justify-content: space-between; padding-bottom: 10px; }
-      #global-nav { order: 3; width: 100%; margin: 0; overflow-x: auto; }
-      #global-nav a, #global-nav button { padding-top: 8px; padding-bottom: 8px; }
+    @media (max-width: 768px) {
+      .mobile-only-nav-btn { display: inline-flex; align-items: center; gap: 6px; min-block-size: 40px; }
       .workspace-layout { display: block; min-height: 0; }
-      #left-nav { border-right: 0; border-bottom: 1px solid var(--border); padding: 8px 10px; overflow-x: auto; }
-      #left-nav .nav-group-label { display: inline-block; padding: 5px 8px; }
-      #left-nav [data-nav-group] { display: inline-flex; align-items: center; gap: 3px; margin-right: 10px; }
-      #left-nav [data-action] { width: auto; white-space: nowrap; }
-      .workspace-layout > main { padding: 16px 12px 28px; }
+      #left-nav { display: none; border-right: 0; border-bottom: 1px solid var(--border); padding: 10px 12px; }
+      #left-nav.mobile-open { display: block; }
+      #left-nav [data-action] { min-block-size: 44px; }
+      body > header { position: static !important; padding: 10px 14px !important; flex-wrap: wrap; gap: 10px; }
+      #global-nav { order: 3; width: 100%; margin: 0; overflow-x: auto; scrollbar-width: none; }
+      #global-nav::-webkit-scrollbar { display: none; }
+      #global-nav a, #global-nav button { padding: 8px 10px; min-block-size: 44px; }
+    }
+    @media (max-width: 640px) {
+      body > header > div:first-child { min-width: 0; flex: 1 1 auto; }
+      .header-brand-sub { display: none; }
+      .header-actions { width: 100%; justify-content: space-between; }
+      #user-name { max-width: 110px; }
+      .workspace-layout > main { padding: 14px 12px 28px; }
       .shell-context { align-items: flex-start; flex-direction: column; }
       .shell-context h2 { font-size: 18px; }
-      .dashboard-tabs { gap: 10px; }
-      .dashboard-tabs button { white-space: nowrap; }
+      .dashboard-tabs { gap: 4px; }
+      .dashboard-tabs button { white-space: nowrap; min-block-size: 44px; }
+      input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), select, textarea { font-size: 16px; min-block-size: 44px; }
+      button, a[href], summary, #theme-select, #btn-scan, #mobile-nav-toggle, #user-badge button { min-block-size: 44px; }
+      .mobile-stack-controls { flex-direction: column; align-items: stretch !important; width: 100%; }
+      .mobile-stack-controls > * { width: 100% !important; min-width: 0; }
+      #filter-search { width: 100% !important; }
     }
-    html { color-scheme: light; scrollbar-gutter: stable; }
+    @media (pointer: coarse) {
+      button, select, summary, a[href], input:not([type="checkbox"]):not([type="radio"]):not([type="hidden"]), .nav-tab, #left-nav [data-action] { min-block-size: 44px; }
+    }
     html[data-theme="dark"] { color-scheme: dark; }
     @media (prefers-color-scheme: dark) {
     html[data-theme="system"] { color-scheme: dark; }
     }
     .skip-link { position: absolute; left: -9999px; top: auto; width: 1px; height: 1px; overflow: hidden; }
-    .skip-link:focus-visible { position: fixed; left: 12px; top: 12px; width: auto; height: auto; overflow: visible; padding: 8px 14px; border-radius: 6px; background: var(--blue); color: #fff; font-weight: 600; z-index: 100; outline: 2px solid #fff; outline-offset: 2px; text-decoration: none; }
+    .skip-link:focus-visible { position: fixed; left: 12px; top: 12px; width: auto; height: auto; overflow: visible; padding: 8px 14px; border-radius: 8px; background: var(--blue); color: #fff; font-weight: 600; z-index: 100; outline: 2px solid #fff; outline-offset: 2px; text-decoration: none; }
     :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
     button, select, summary, a { touch-action: manipulation; }
     #stat-issues, #stat-pending, #stat-completed, #stat-analyzers, #overview-critical, #overview-high, #overview-evidence, #overview-review, .nav-count, #tab-badge-pending, #metric-error-count, #metric-scan-errors, #metric-analyzer-errors, #metric-provider-errors, #metric-token-prompt, #metric-token-completion, #metric-token-total, table { font-variant-numeric: tabular-nums; }
-    #issues-container > .card, #proposals-container > .card, #analyzers-grid > .card, #playbook-catalog > .card { content-visibility: auto; contain-intrinsic-size: auto 96px; }
+    #analyzers-grid > .card, #playbook-catalog > .card { content-visibility: auto; contain-intrinsic-size: auto 96px; }
     @media (prefers-reduced-motion: reduce) {
-      #scan-spinner[aria-busy="true"] { animation: none !important; }
-      .transition { transition: none !important; }
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
     }
     body { background: var(--page-bg); color: var(--ink); }
     body > header .text-gray-400 { color: var(--utility-muted) !important; }
     body > header .text-gray-200 { color: var(--utility-primary) !important; }
-    body > header .text-emerald-400 { color: var(--success-text) !important; }
     body > header [class~="bg-[#21262d]"] { background: var(--chip-surface) !important; }
     body > header [class~="border-[#30363d]"] { border-color: var(--control-border) !important; }
     .workspace-layout .text-white { color: var(--utility-strong) !important; }
@@ -481,15 +524,18 @@
     .workspace-layout .text-amber-300, .workspace-layout .text-amber-400 { color: var(--warning-text) !important; }
     .workspace-layout .text-emerald-400 { color: var(--success-text) !important; }
     .workspace-layout [class~="text-red-300"], .workspace-layout [class~="text-red-400"] { color: var(--critical-text) !important; }
-    .workspace-layout [class~="bg-gray-800"], .workspace-layout [class~="bg-[#21262d]"] { background: var(--chip-surface) !important; }
-    .workspace-layout [class~="bg-[#0d1117]"], .workspace-layout [class~="bg-[#161b22]"] { background: var(--control-surface) !important; }
-    .workspace-layout [class~="border-[#30363d]"] { border-color: var(--control-border) !important; }
-    .workspace-layout pre { background: var(--code-surface); border-color: var(--control-border); color: var(--code-text); }
+    .workspace-layout [class~="bg-gray-800"], .workspace-layout [class~="bg-[#21262d]"] { background: var(--chip-surface) !important; color: var(--control-text) !important; border: 1px solid var(--control-border); }
+    .workspace-layout [class~="bg-[#0d1117]"], .workspace-layout [class~="bg-[#161b22]"], .workspace-layout [class~="bg-gray-900"] { background: var(--control-surface) !important; color: var(--control-text); border-color: var(--control-border); }
+    .workspace-layout [class~="border-[#30363d]"], .workspace-layout [class~="border-gray-700"] { border-color: var(--control-border) !important; }
+    .workspace-layout pre { background: var(--code-surface); border-color: var(--control-border); color: var(--code-text); overflow-x: auto; max-width: 100%; }
     .workspace-layout .playbook-form input:not([type=checkbox]), .workspace-layout .playbook-form select, .workspace-layout .playbook-form textarea { color: var(--control-text); background: var(--control-surface); border-color: var(--control-border); }
     .workspace-layout input::placeholder, .workspace-layout textarea::placeholder { color: var(--utility-faint); opacity: 1; }
-    .workspace-layout button[class~="bg-blue-600"], .workspace-layout button[class~="bg-emerald-600"], .workspace-layout button[class~="bg-red-700"] { color: #fff !important; }
-    .workspace-layout button[class~="bg-blue-600/30"] { color: var(--info-text) !important; background: var(--medium-surface) !important; }
-    .workspace-layout button[class~="bg-emerald-600/30"] { color: var(--success-text) !important; background: var(--success-surface) !important; }
+    .workspace-layout button[class~="bg-blue-600"], body > header button[class~="bg-blue-600"], #auth-panel button[class~="bg-blue-600"], #auth-panel a[class~="bg-blue-600"] { background: var(--blue) !important; color: #fff !important; border-color: transparent; }
+    .workspace-layout button[class~="bg-blue-600"]:hover, body > header button[class~="bg-blue-600"]:hover, #auth-panel button[class~="bg-blue-600"]:hover, #auth-panel a[class~="bg-blue-600"]:hover { background: var(--blue-hover) !important; }
+    .workspace-layout button[class~="bg-emerald-600"], .workspace-layout button[class~="bg-red-700"] { color: #fff !important; }
+    .workspace-layout button[class~="bg-blue-600/30"] { color: var(--info-text) !important; background: var(--medium-surface) !important; border: 1px solid var(--medium-border) !important; }
+    .workspace-layout button[class~="bg-purple-600/30"] { color: var(--purple-text) !important; background: var(--purple-surface) !important; border: 1px solid var(--purple-border) !important; }
+    .workspace-layout button[class~="bg-emerald-600/30"] { color: var(--success-text) !important; background: var(--success-surface) !important; border: 1px solid var(--success-border) !important; }
     .workspace-layout .badge-critical { background: var(--critical-surface); color: var(--critical-text); border-color: var(--critical-border); }
     .workspace-layout .badge-high { background: var(--high-surface); color: var(--high-text); border-color: var(--high-border); }
     .workspace-layout .badge-medium { background: var(--medium-surface); color: var(--medium-text); border-color: var(--medium-border); }
@@ -504,15 +550,16 @@
   <!-- Top Navigation -->
   <header class="border-b border-[#30363d] px-6 py-4 flex items-center justify-between bg-[#161b22] sticky top-0 z-30">
     <div class="flex items-center space-x-3">
+      <button type="button" id="mobile-nav-toggle" data-action="toggle-mobile-nav" aria-expanded="false" aria-controls="left-nav" class="mobile-only-nav-btn">Sections</button>
       <div class="w-9 h-9 rounded-lg bg-emerald-500/20 border border-emerald-500 flex items-center justify-center text-emerald-400">
-        <span aria-hidden="true" class="text-lg font-bold">S</span>
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
       </div>
       <div>
         <h1 class="text-base font-bold text-white tracking-wide flex items-center gap-2">
           Kubebee SRE
           <span class="text-xs px-2 py-0.5 rounded bg-emerald-950 text-emerald-400 border border-emerald-800 font-mono">v1.2.0</span>
         </h1>
-        <p class="text-xs text-gray-400">AI-assisted Kubernetes issue triage (<span id="domain-label" class="text-blue-400">sre.kubebee.com</span>)</p>
+        <p class="header-brand-sub text-xs text-gray-400">AI-assisted Kubernetes issue triage (<span id="domain-label" class="text-blue-400">sre.kubebee.com</span>)</p>
       </div>
     </div>
     <nav id="global-nav" aria-label="Global navigation">
@@ -520,7 +567,7 @@
       <button type="button" data-action="nav-section" data-tab="analyzers">Clusters</button>
       <button type="button" data-action="nav-section" data-tab="chat">AI Operations</button>
     </nav>
-    <div class="flex items-center space-x-4">
+    <div class="header-actions">
       <div class="text-xs text-gray-400 hidden sm:block">
         Provider: <strong id="openai-provider-label" class="text-gray-200">Loading...</strong>
       </div>
@@ -690,7 +737,7 @@
           <h2 class="text-base font-semibold text-white">Remediation Proposals and Outcomes</h2>
           <p class="text-xs text-gray-400">Human-in-the-Loop: No write actions will execute without explicit SRE authorization.</p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2 mobile-stack-controls">
           <select id="proposal-group-filter" aria-label="Filter proposals by category" data-action="proposal-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
             <option value="">All Categories</option>
             <option value="Vulnerability">🛡️ Vulnerability</option>
@@ -737,7 +784,7 @@
           <h2 class="text-base font-semibold text-white">Detected Cluster Anomalies</h2>
           <p class="text-xs text-gray-400">Telemetry aggregated from pods, nodes, PVCs, services, and workloads.</p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2 mobile-stack-controls">
           <input type="text" id="filter-search" aria-label="Search anomalies by name or namespace" data-action="issue-filter" placeholder="Search name/namespace..." class="px-3 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500 w-48">
           <select id="filter-group" aria-label="Filter anomalies by category" data-action="issue-filter" class="px-2 py-1.5 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none">
             <option value="">All Categories</option>
@@ -873,7 +920,7 @@
           <h2 class="text-base font-semibold text-white">Cluster Pod Hygiene & Auto-Cleaner</h2>
           <p class="text-xs text-gray-400">Prune Evicted, Failed, Completed, and Stuck Terminating pods to keep nodes and etcd lean.</p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2 mobile-stack-controls">
           <button type="button" data-action="hygiene-refresh" class="px-3 py-1.5 bg-[#21262d] hover:bg-[#30363d] text-gray-200 text-xs rounded-md font-semibold transition">
             Refresh Candidates
           </button>
@@ -910,7 +957,7 @@
         <h2 class="text-base font-semibold text-white">Interactive SRE AI Assistant</h2>
         <p class="text-xs text-gray-400">Chat with the LLM triage agent regarding cluster anomalies, diagnostic logs, and kubectl commands.</p>
       </div>
-      <div class="card flex flex-col h-[520px]">
+      <div class="card flex flex-col chat-card">
         <div id="chat-messages" class="flex-1 p-4 overflow-y-auto space-y-3 text-xs">
           <div class="flex gap-2">
             <div class="w-6 h-6 rounded bg-blue-600/30 text-blue-400 flex items-center justify-center flex-shrink-0 font-bold">AI</div>
@@ -920,7 +967,7 @@
           </div>
         </div>
         <div class="p-3 border-t border-[#30363d] bg-[#161b22] flex gap-2">
-          <input type="text" id="chat-input" aria-label="Ask SRE AI about a cluster issue" data-action="chat-input" placeholder="Ask SRE AI about a cluster issue..." class="flex-1 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+          <input type="text" id="chat-input" aria-label="Ask SRE AI about a cluster issue" data-action="chat-input" placeholder="Ask SRE AI about a cluster issue..." class="flex-1 min-w-0 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
           <button type="button" data-action="chat-send" id="btn-chat-send" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold rounded-md transition flex items-center gap-1.5">
             <span>Send</span>
             <span aria-hidden="true">-></span>
@@ -933,7 +980,7 @@
 
     <div id="section-playbooks" class="space-y-4 hidden">
       <div id="playbook-panel">
-      <div class="flex items-center justify-between">
+      <div class="flex flex-wrap items-center justify-between gap-2">
         <h2 class="text-base font-semibold text-white">Playbooks</h2>
         <button data-action="playbook-refresh" type="button">Refresh</button>
       </div>
@@ -1085,8 +1132,8 @@
       <div class="card p-6 space-y-4 max-w-2xl">
         <h3 class="text-sm font-semibold text-white">Configure Incoming Webhook URL</h3>
         <p class="text-xs text-gray-400">Paste your Slack, Discord, or Microsoft Teams webhook endpoint below:</p>
-        <div class="flex gap-2">
-          <input type="password" id="settings-webhook-url" aria-label="Incoming webhook URL" autocomplete="off" placeholder="https://hooks.slack.com/services/... or https://discord.com/api/webhooks/..." class="flex-1 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
+        <div class="flex flex-wrap gap-2 mobile-stack-controls">
+          <input type="password" id="settings-webhook-url" aria-label="Incoming webhook URL" autocomplete="off" placeholder="https://hooks.slack.com/services/... or https://discord.com/api/webhooks/..." class="flex-1 min-w-0 px-3 py-2 bg-[#0d1117] border border-[#30363d] rounded-md text-xs text-gray-200 focus:outline-none focus:border-blue-500">
           <button type="button" data-action="save-webhook" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-md transition">Save</button>
         </div>
         <div>
@@ -1183,6 +1230,8 @@
 
   <script>
     const DASHBOARD_TOKEN_STORAGE_KEY = 'sre-agent-api-token';
+    const DASHBOARD_OIDC_ATTEMPT_KEY = 'sre-oidc-auto-attempted';
+    const DASHBOARD_OIDC_COOLDOWN_MS = 15000;
     let dashboardScriptLoaded = false;
     let dashboardScriptPromise = null;
     let dashboardLoadPromise = null;
@@ -1195,15 +1244,52 @@
       }
     }
 
-    function dashboardShowLogin(message) {
+    function dashboardAutoSSOBlocked() {
+      try {
+        const raw = sessionStorage.getItem(DASHBOARD_OIDC_ATTEMPT_KEY) || '';
+        if (!raw) return false;
+        if (raw === 'manual-logout') return true;
+        if (raw.startsWith('auto:')) {
+          const ts = Number(raw.slice(5));
+          if (Number.isFinite(ts) && Date.now() - ts < DASHBOARD_OIDC_COOLDOWN_MS) {
+            return true;
+          }
+          sessionStorage.removeItem(DASHBOARD_OIDC_ATTEMPT_KEY);
+          return false;
+        }
+        return true;
+      } catch (err) {
+        return true;
+      }
+    }
+
+    function dashboardClearAutoSSOAttempt() {
+      try {
+        sessionStorage.removeItem(DASHBOARD_OIDC_ATTEMPT_KEY);
+      } catch (err) {}
+    }
+
+    function dashboardHideLogin() {
+      const panel = document.getElementById('auth-panel');
+      if (panel) panel.classList.add('hidden');
+    }
+
+    function dashboardShowLogin(message, cfg) {
       document.getElementById('auth-panel').classList.remove('hidden');
       document.getElementById('auth-message').textContent = message;
+      const ssoLink = document.getElementById('auth-panel-sso-link');
+      if (ssoLink && cfg && cfg.oidc_enabled) {
+        const nextTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
+        ssoLink.href = nextTarget && nextTarget !== '/' ? `/auth/login?next=${encodeURIComponent(nextTarget)}` : '/auth/login';
+        if (cfg.provider_name) ssoLink.textContent = `Sign in with ${cfg.provider_name} SSO`;
+        ssoLink.classList.remove('hidden');
+      }
     }
 
     async function dashboardLogout() {
       try {
         sessionStorage.removeItem(DASHBOARD_TOKEN_STORAGE_KEY);
-        sessionStorage.setItem('sre-oidc-auto-attempted', 'manual-logout');
+        sessionStorage.setItem(DASHBOARD_OIDC_ATTEMPT_KEY, 'manual-logout');
       } catch (err) {
         // Storage can be unavailable in restricted browser contexts.
       }
@@ -1242,9 +1328,8 @@
       try {
         const data = await dashboardFetchAuthMe();
         if (data && data.authenticated) {
-          try {
-            sessionStorage.removeItem('sre-oidc-auto-attempted');
-          } catch (err) {}
+          dashboardClearAutoSSOAttempt();
+          dashboardHideLogin();
           const badge = document.getElementById('user-badge');
           const nameEl = document.getElementById('user-name');
           if (badge && nameEl) {
@@ -1270,18 +1355,25 @@
         const mePromise = dashboardFetchAuthMe();
         const response = await fetch('/static/app.js', { credentials: 'same-origin', headers });
         if (response.status === 401) {
-          dashboardShowLogin('Authentication required to load the dashboard.');
+          const cfg = await dashboardGetAuthConfig();
+          if (!token && cfg && cfg.oidc_enabled && cfg.auto_login && !dashboardAutoSSOBlocked()) {
+            try { sessionStorage.setItem(DASHBOARD_OIDC_ATTEMPT_KEY, 'auto:' + Date.now()); } catch (err) {}
+            const nextTarget = `${window.location.pathname || '/'}${window.location.search || ''}${window.location.hash || ''}`;
+            window.location.replace(nextTarget && nextTarget !== '/' ? `/auth/login?next=${encodeURIComponent(nextTarget)}` : '/auth/login');
+            return false;
+          }
+          dashboardShowLogin(cfg && cfg.oidc_enabled ? 'Sign in with SSO or enter an API token to continue.' : 'Authentication required to load the dashboard.', cfg);
           return false;
         }
         if (!response.ok) throw new Error('dashboard script request failed');
 
         const scriptText = await response.text();
+        await mePromise;
+        await dashboardCheckUser();
         const script = document.createElement('script');
         script.textContent = scriptText;
         document.body.appendChild(script);
         dashboardScriptLoaded = true;
-        await mePromise;
-        await dashboardCheckUser();
         return true;
       })().catch(() => {
         dashboardShowLogin('The dashboard could not be loaded.');
@@ -1312,6 +1404,17 @@
       const loaded = await dashboardLoadApp();
       if (loaded && typeof login === 'function') await login();
       return false;
+    }
+
+    const initialAuthForm = document.getElementById('auth-form');
+    if (initialAuthForm) {
+      initialAuthForm.addEventListener('submit', event => {
+        if (!dashboardScriptLoaded) dashboardLogin(event);
+      });
+    }
+    const initialSSOLink = document.getElementById('auth-panel-sso-link');
+    if (initialSSOLink) {
+      initialSSOLink.addEventListener('click', () => dashboardClearAutoSSOAttempt());
     }
 
     dashboardLoadApp();

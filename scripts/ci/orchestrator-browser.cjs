@@ -62,8 +62,12 @@ const assert = require('node:assert/strict');
     await page.locator('#evidence .card').first().getByText('Engineer feedback history',{exact:true}).click();
     assert.match(await page.locator('#evidence').textContent(), /FALSE/);
     assert.doesNotMatch(await page.locator('body').textContent(), /customer-alice|alice-private|private-workload/);
+    assert.equal(await page.locator('#auth-login-link').isVisible(),false,'Sign in link must stay hidden for signed-in user');
+    assert.equal(await page.locator('meta[name="text-scale"]').getAttribute('content'),'scale');
     if(config.artifacts){fs.mkdirSync(config.artifacts,{recursive:true});await page.screenshot({path:path.join(config.artifacts,'orchestrator-desktop.png'),fullPage:true});}
     await page.setViewportSize({width:390,height:844});
+    const mobileOverflow=await page.evaluate(()=>({scrollWidth:document.documentElement.scrollWidth,clientWidth:document.documentElement.clientWidth}));
+    assert.ok(mobileOverflow.scrollWidth<=mobileOverflow.clientWidth+1,`mobile overflow: ${mobileOverflow.scrollWidth} > ${mobileOverflow.clientWidth}`);
     if(config.artifacts)await page.screenshot({path:path.join(config.artifacts,'orchestrator-mobile.png'),fullPage:true});
     const adminContext=await browser.newContext({ignoreHTTPSErrors:true,extraHTTPHeaders:{Authorization:'Bearer fixture-admin'}});
     const admin=await adminContext.newPage();admin.on('pageerror',error=>errors.push(error.message));

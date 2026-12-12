@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -488,5 +489,174 @@ func TestServerOIDCProxyAccessTokenAuthentication(t *testing.T) {
 	handler.ServeHTTP(spoofRec, spoofReq)
 	if spoofRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 when X-Auth-Request-Email is sent without signed JWT, got %d", spoofRec.Code)
+	}
+
+	// Authorization: Bearer <proxy-jwt> must also authenticate via proxyVerifiers
+	// (matching ingress auth-response-headers forwarding Authorization alongside X-Auth-Request-*).
+	bearerProxyReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	bearerProxyReq.Header.Set("Authorization", "Bearer "+validProxyToken)
+	bearerProxyRec := httptest.NewRecorder()
+	handler.ServeHTTP(bearerProxyRec, bearerProxyReq)
+	if bearerProxyRec.Code != http.StatusOK || strings.Contains(bearerProxyRec.Body.String(), "loadProtectedDashboard") {
+		t.Fatalf("expected Authorization: Bearer proxy JWT to serve dashboard directly, got status=%d", bearerProxyRec.Code)
+	}
+
+	bearerStatusReq := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	bearerStatusReq.Header.Set("Authorization", "Bearer "+validProxyToken)
+	bearerStatusRec := httptest.NewRecorder()
+	handler.ServeHTTP(bearerStatusRec, bearerStatusReq)
+	if bearerStatusRec.Code != http.StatusOK {
+		t.Fatalf("expected /api/status with Authorization: Bearer proxy JWT to return 200, got %d", bearerStatusRec.Code)
+	}
+}
+
+func TestOIDCCallbackCompletesLoginExtendsShortIDTokenTTLAndServesDashboard(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issuer string
+	var expectedNonce string
+	oidcServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                                issuer,
+				"authorization_endpoint":                issuer + "/auth",
+				"token_endpoint":                        issuer + "/token",
+				"jwks_uri":                              issuer + "/keys",
+				"id_token_signing_alg_values_supported": []string{"RS256"},
+			})
+		case "/keys":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []any{map[string]any{
+					"kty": "RSA",
+					"alg": "RS256",
+					"kid": "cb-test",
+					"use": "sig",
+					"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+					"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+				}},
+			})
+		case "/token":
+			tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+				"iss":                issuer,
+				"aud":                "sre",
+				"azp":                "sre",
+				"sub":                "operator-1",
+				"email":              "operator@example.test",
+				"preferred_username": "operator",
+				"name":               "Cluster Operator",
+				"nonce":              expectedNonce,
+				"iat":                time.Now().Unix(),
+				"exp":                time.Now().Add(5 * time.Minute).Unix(),
+			})
+			tok.Header["kid"] = "cb-test"
+			idToken, signErr := tok.SignedString(key)
+			if signErr != nil {
+				t.Fatal(signErr)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "access-ok",
+				"token_type":   "Bearer",
+				"id_token":     idToken,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer oidcServer.Close()
+	issuer = oidcServer.URL
+
+	verifier, err := identity.NewOIDCVerifierWithClient(context.Background(), issuer, "sre", oidcServer.Client())
+	if err != nil {
+		t.Fatalf("NewOIDCVerifierWithClient error = %v", err)
+	}
+
+	auth := &oidcAuthenticator{
+		issuer:     issuer,
+		clientID:   "sre",
+		publicURL:  "https://sre.example.test",
+		verifier:   verifier,
+		oauthCfg:   &oauth2.Config{ClientID: "sre", Endpoint: verifier.OAuthEndpoint(), Scopes: []string{"openid", "email", "profile"}},
+		challenges: make(map[string]loginChallenge),
+		sessions:   make(map[string]browserSession),
+	}
+	srv := &Server{
+		authenticator:      newTokenAuthenticator("static-secret-token"),
+		oidcAuth:           auth,
+		oidcAutoLogin:      true,
+		publicURL:          "https://sre.example.test",
+		limiter:            newClientLimiter(600, 20),
+		authFailureLimiter: newClientLimiter(600, 20),
+	}
+	h, err := srv.newHandler()
+	if err != nil {
+		t.Fatalf("newHandler error = %v", err)
+	}
+
+	loginReq := httptest.NewRequest(http.MethodGet, "https://sre.example.test/auth/login", nil)
+	loginRec := httptest.NewRecorder()
+	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusSeeOther {
+		t.Fatalf("GET /auth/login status = %d, want 303", loginRec.Code)
+	}
+	loc, err := url.Parse(loginRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse login redirect: %v", err)
+	}
+	state := loc.Query().Get("state")
+	expectedNonce = loc.Query().Get("nonce")
+	var stateCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == "sre-login-state" {
+			stateCookie = c
+		}
+	}
+	if state == "" || expectedNonce == "" || stateCookie == nil {
+		t.Fatalf("missing state/nonce/cookie from /auth/login")
+	}
+
+	cbReq := httptest.NewRequest(http.MethodGet, "https://sre.example.test/auth/callback?state="+url.QueryEscape(state)+"&code=auth-code-1", nil)
+	cbReq.AddCookie(stateCookie)
+	cbReq = cbReq.WithContext(context.WithValue(cbReq.Context(), oauth2.HTTPClient, oidcServer.Client()))
+	cbRec := httptest.NewRecorder()
+	h.ServeHTTP(cbRec, cbReq)
+	if cbRec.Code != http.StatusSeeOther {
+		t.Fatalf("GET /auth/callback status = %d, want 303 (%s)", cbRec.Code, cbRec.Body.String())
+	}
+
+	var sessionCookie *http.Cookie
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == "sre-session" {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Value == "" {
+		t.Fatalf("expected sre-session cookie after /auth/callback")
+	}
+	if sessionCookie.MaxAge < int((11 * time.Hour).Seconds()) {
+		t.Fatalf("expected interactive browser session TTL >= 11h even with 5m ID token, got MaxAge=%d", sessionCookie.MaxAge)
+	}
+
+	dashReq := httptest.NewRequest(http.MethodGet, "https://sre.example.test/", nil)
+	dashReq.AddCookie(sessionCookie)
+	dashRec := httptest.NewRecorder()
+	h.ServeHTTP(dashRec, dashReq)
+	if dashRec.Code != http.StatusOK || strings.Contains(dashRec.Body.String(), "loadProtectedDashboard") {
+		t.Fatalf("expected authenticated dashboard HTML without bootstrap login prompt, got status=%d", dashRec.Code)
+	}
+
+	meReq := httptest.NewRequest(http.MethodGet, "https://sre.example.test/api/auth/me", nil)
+	meReq.AddCookie(sessionCookie)
+	meRec := httptest.NewRecorder()
+	h.ServeHTTP(meRec, meReq)
+	var me map[string]any
+	if err := json.Unmarshal(meRec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode /api/auth/me: %v", err)
+	}
+	if me["authenticated"] != true || me["email"] != "operator@example.test" {
+		t.Fatalf("expected authenticated operator in /api/auth/me, got %+v", me)
 	}
 }

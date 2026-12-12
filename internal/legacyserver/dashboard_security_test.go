@@ -462,3 +462,70 @@ func TestDashboardModernWebSpecHeadersCompressionETagAndA11y(t *testing.T) {
 		t.Fatalf("conditional GET /static/app.js status = %d, want 304", rrJS304.Code)
 	}
 }
+
+func TestDashboardUniFiStyleMobileAndModernWebSpecContracts(t *testing.T) {
+	indexBytes, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	bootstrapBytes, err := staticFS.ReadFile("static/bootstrap.html")
+	if err != nil {
+		t.Fatalf("read embedded bootstrap.html: %v", err)
+	}
+	appBytes, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
+
+	indexText := string(indexBytes)
+	bootstrapText := string(bootstrapBytes)
+	appText := string(appBytes)
+
+	for _, marker := range []string{
+		`<meta name="text-scale" content="scale">`,
+		`:user-invalid`,
+		`@media (pointer: coarse)`,
+		`min-block-size: 44px`,
+		`animation-duration: 0.01ms !important`,
+		`outline: 2px solid transparent`,
+		`#0066eb`,
+		`#3b8eff`,
+		`id="mobile-nav-toggle"`,
+		`mobile-stack-controls`,
+		`dashboardHideLogin()`,
+		`dashboardAutoSSOBlocked`,
+	} {
+		if !strings.Contains(indexText, marker) {
+			t.Errorf("dashboard index.html missing modern web / UniFi marker %q", marker)
+		}
+	}
+
+	for _, marker := range []string{
+		`<meta name="text-scale" content="scale">`,
+		`content="light dark"`,
+		`:user-invalid`,
+		`@media (pointer: coarse)`,
+		`min-block-size: 44px`,
+		`animation-duration: 0.01ms !important`,
+		`outline: 2px solid transparent`,
+		`#006fff`,
+		`#3b8eff`,
+		`pageshow`,
+		`/api/auth/me`,
+	} {
+		if !strings.Contains(bootstrapText, marker) {
+			t.Errorf("bootstrap.html missing modern web / UniFi / SSO marker %q", marker)
+		}
+	}
+
+	for _, marker := range []string{
+		`isImeComposing`,
+		`toggleMobileNav`,
+		`isAutoSSOBlocked`,
+		`clearAutoSSOAttempt`,
+	} {
+		if !strings.Contains(appText, marker) {
+			t.Errorf("app.js missing modern web / mobile / SSO marker %q", marker)
+		}
+	}
+}

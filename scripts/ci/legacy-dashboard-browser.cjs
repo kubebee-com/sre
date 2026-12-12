@@ -103,6 +103,54 @@ async function assertThemeModes(page) {
   });
 }
 
+async function assertModernWebAndMobileErgonomics(page) {
+  const checks = await page.evaluate(() => {
+    const textScale = document.querySelector('meta[name="text-scale"]')?.getAttribute('content');
+    const header = document.querySelector('body > header');
+    const headerHeight = header ? header.getBoundingClientRect().height : 0;
+    let hasUserInvalid = false;
+    let hasReducedMotion = false;
+    for (const sheet of Array.from(document.styleSheets)) {
+      let rules;
+      try {
+        rules = sheet.cssRules;
+      } catch (_) {
+        continue;
+      }
+      for (const rule of Array.from(rules)) {
+        if (rule.cssText && rule.cssText.includes(':user-invalid')) hasUserInvalid = true;
+        if (rule instanceof CSSMediaRule && rule.conditionText.includes('prefers-reduced-motion')) hasReducedMotion = true;
+      }
+    }
+    return {
+      textScale,
+      headerHeight,
+      hasUserInvalid,
+      hasReducedMotion,
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth
+    };
+  });
+  assert.equal(checks.textScale, 'scale', 'missing meta[name="text-scale"][content="scale"]');
+  assert.ok(checks.headerHeight <= 108, `desktop header height ${checks.headerHeight}px must be <= 108px`);
+  assert.equal(checks.hasUserInvalid, true, 'expected :user-invalid stylesheet rule');
+  assert.equal(checks.hasReducedMotion, true, 'expected prefers-reduced-motion media rule');
+  assert.ok(checks.scrollWidth <= checks.clientWidth + 1, `desktop horizontal overflow: ${checks.scrollWidth} > ${checks.clientWidth}`);
+
+  for (const vp of [{width: 390, height: 844}, {width: 360, height: 640}]) {
+    await page.setViewportSize(vp);
+    const mobileOverflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth
+    }));
+    assert.ok(
+      mobileOverflow.scrollWidth <= mobileOverflow.clientWidth + 1,
+      `mobile (${vp.width}x${vp.height}) horizontal overflow: ${mobileOverflow.scrollWidth} > ${mobileOverflow.clientWidth}`
+    );
+  }
+  await page.setViewportSize({width: 1440, height: 1000});
+}
+
 async function openResourceLogs(page, issueRow, issueName) {
   const modal = page.locator('#modal-backdrop');
   await issueRow.getByRole('button', {name: /resource logs/i}).click();
@@ -204,6 +252,7 @@ async function main() {
     assert.equal(analyzerResponse.ok, true, 'analyzer catalog must remain available');
     assert.doesNotMatch(analyzerResponse.text, /k8sgpt/i, 'analyzer API must not expose the external analyzer brand');
     await assertThemeModes(page);
+    await assertModernWebAndMobileErgonomics(page);
 
     const selectedIssue = await findIssueWithResourceLogs(page);
     const issueRow = selectedIssue.issueRow;
