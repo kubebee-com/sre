@@ -190,12 +190,12 @@ func TestPhasePRGuardrailsAndObsProxy(t *testing.T) {
 	}
 	hasObsPort := false
 	for _, env := range agentContainer.Env {
-		if env.Name == "SRE_EGRESS_ALLOW_LOCALHOST_PORTS" && strings.Contains(env.Value, "18083") {
+		if env.Name == "SWARM_EGRESS_PROXY" && strings.Contains(env.Value, "127.0.0.1:18083") {
 			hasObsPort = true
 		}
 	}
 	if !hasObsPort {
-		t.Fatal("expected agent container SRE_EGRESS_ALLOW_LOCALHOST_PORTS to include 18083")
+		t.Fatal("expected agent container SWARM_EGRESS_PROXY to include 127.0.0.1:18083")
 	}
 	writableGitops := false
 	hasReposMount := false

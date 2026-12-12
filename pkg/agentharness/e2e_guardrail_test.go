@@ -165,7 +165,7 @@ func TestE2E_SandboxPodIsolationAndReadOnlyGitOps(t *testing.T) {
 	for _, e := range agent.Env {
 		envMap[e.Name] = e
 	}
-	for _, wantKey := range []string{"LD_PRELOAD", "KUBECONFIG", "SRE_KUBE_PROXY_URL", "SRE_GITOPS_PROXY_URL", "HTTP_PROXY", "HTTPS_PROXY", "SRE_PROXY_TOKEN"} {
+	for _, wantKey := range []string{"LD_PRELOAD", "SWARM_EGRESS_REQUIRE_PROXY", "SWARM_EGRESS_PROXY", "KUBECONFIG", "SRE_KUBE_PROXY_URL", "SRE_GITOPS_PROXY_URL", "HTTP_PROXY", "HTTPS_PROXY", "SRE_PROXY_TOKEN"} {
 		if envMap[wantKey].Value == "" {
 			t.Errorf("agent env %s missing", wantKey)
 		}
