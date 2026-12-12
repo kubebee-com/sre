@@ -682,8 +682,9 @@ func (r *K8sJobRunner) BuildJobSpecWithRuntime(jobName, configMapName string, ha
 			corev1.EnvVar{Name: "https_proxy", Value: egressProxyURL},
 			corev1.EnvVar{Name: "NO_PROXY", Value: "127.0.0.1,localhost"},
 			corev1.EnvVar{Name: "no_proxy", Value: "127.0.0.1,localhost"},
-			corev1.EnvVar{Name: "SRE_EGRESS_GUARD", Value: "1"},
-			corev1.EnvVar{Name: "SRE_EGRESS_ALLOW_LOCALHOST_PORTS", Value: fmt.Sprintf("%d,%d,%d,%d,%d", GuardrailKubePort, GuardrailLLMPort, GuardrailGitOpsPort, GuardrailObsPort, GuardrailEgressProxyPort)},
+			corev1.EnvVar{Name: "SWARM_EGRESS_REQUIRE_PROXY", Value: "1"},
+			corev1.EnvVar{Name: "SWARM_EGRESS_PROXY", Value: fmt.Sprintf("127.0.0.1:%d,127.0.0.1:%d,127.0.0.1:%d,127.0.0.1:%d,127.0.0.1:%d", GuardrailKubePort, GuardrailLLMPort, GuardrailGitOpsPort, GuardrailObsPort, GuardrailEgressProxyPort)},
+			corev1.EnvVar{Name: "SWARM_EGRESS_BLOCKED_DOMAINS", Value: "metadata.google.internal,metadata.goog"},
 			corev1.EnvVar{Name: "LD_PRELOAD", Value: "/usr/local/lib/libsre_egress_guard.so"},
 		)
 		if agentLLMBase != "" {

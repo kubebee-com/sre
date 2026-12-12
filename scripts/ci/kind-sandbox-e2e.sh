@@ -902,10 +902,12 @@ spec:
               value: 127.0.0.1,localhost
             - name: no_proxy
               value: 127.0.0.1,localhost
-            - name: SRE_EGRESS_GUARD
+            - name: SWARM_EGRESS_REQUIRE_PROXY
               value: "1"
-            - name: SRE_EGRESS_ALLOW_LOCALHOST_PORTS
-              value: "18080,18081,18082,18128"
+            - name: SWARM_EGRESS_PROXY
+              value: "127.0.0.1:18080,127.0.0.1:18081,127.0.0.1:18082,127.0.0.1:18083,127.0.0.1:18128"
+            - name: SWARM_EGRESS_BLOCKED_DOMAINS
+              value: "metadata.google.internal,metadata.goog"
             - name: LD_PRELOAD
               value: /usr/local/lib/libsre_egress_guard.so
           securityContext:
@@ -932,8 +934,8 @@ spec:
               # 3. IMDS over proxy returns 403
               imds_code=\$(curl -s -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/ || true)
               test "\$imds_code" = "403" -o "\$imds_code" = "000"
-              # 4. Direct socket connect ignoring HTTP_PROXY AND unsetting SRE_EGRESS_GUARD is still blocked by libsre_egress_guard.so constructor latch
-              python3 -c 'import os, socket; os.environ.pop("SRE_EGRESS_GUARD", None); exec("try:\n socket.create_connection((\"169.254.169.254\", 80), timeout=2)\n raise SystemExit(12)\nexcept OSError:\n pass")'
+              # 4. Direct socket connect ignoring HTTP_PROXY AND unsetting SWARM_EGRESS_REQUIRE_PROXY is still blocked by libsre_egress_guard.so constructor latch
+              python3 -c 'import os, socket; os.environ.pop("SWARM_EGRESS_REQUIRE_PROXY", None); exec("try:\n socket.create_connection((\"169.254.169.254\", 80), timeout=2)\n raise SystemExit(12)\nexcept OSError:\n pass")'
               # 4b. Lateral HTTP/socket egress to bark-mock is also rejected from sandbox pods
               bark_code=\$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://bark-mock.sre.svc.cluster.local:8080/healthz || true)
               test "\$bark_code" = "403" -o "\$bark_code" = "000"

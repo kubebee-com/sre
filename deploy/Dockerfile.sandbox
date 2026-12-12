@@ -23,10 +23,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH:-$(go env GOARCH)} go bui
     -o /out/sre-agent ./cmd/sre-agent
 
 FROM ${NODE_IMAGE} AS c-builder
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+ARG AGENT_SWARM_EGRESS_GUARD_REF=v0.3.1
+ARG AGENT_SWARM_EGRESS_GUARD_SHA256=f9f244860fc1b716c0500be3e854030a075d8b908a560107a93cec7fb5d022b2
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY deploy/sandbox/egress_guard.c /tmp/egress_guard.c
-RUN gcc -shared -fPIC -O2 -Wall -Wextra -Werror /tmp/egress_guard.c -o /tmp/libsre_egress_guard.so -ldl
+RUN curl -fsSL "https://raw.githubusercontent.com/omnisolo-llc/agent-swarm/${AGENT_SWARM_EGRESS_GUARD_REF}/csrc/egress_guard/egress_guard.c" -o /tmp/egress_guard.c \
+    && echo "${AGENT_SWARM_EGRESS_GUARD_SHA256}  /tmp/egress_guard.c" | sha256sum -c - \
+    && gcc -shared -fPIC -O2 -Wall -Wextra -Werror /tmp/egress_guard.c -o /tmp/libsre_egress_guard.so -ldl
 
 FROM ${NODE_IMAGE}
 
