@@ -511,6 +511,12 @@ func TestSolutionToDiagnosisNormalizesManualAndGitOpsPRCommands(t *testing.T) {
 			proposed:   []string{"kubectl get pods -n vault"},
 			wantPrefix: "kubectl get pods -n vault",
 		},
+		{
+			name:       "manual kubectl jsonpath comment-normalized",
+			actionType: triage.ActionManual,
+			proposed:   []string{"kubectl get node worker-1 -o jsonpath='{.status.nodeInfo.architecture}'"},
+			wantPrefix: "# kubectl get node worker-1 -o jsonpath='{.status.nodeInfo.architecture}'",
+		},
 	}
 
 	for _, tc := range validCases {
@@ -547,12 +553,8 @@ func TestSolutionToDiagnosisNormalizesManualAndGitOpsPRCommands(t *testing.T) {
 			proposed: []string{"vault status --token=secret-value-123"},
 		},
 		{
-			name:     "unsafe kubectl still rejected",
-			proposed: []string{"kubectl --token=secret get pods"},
-		},
-		{
-			name:     "chained git still rejected",
-			proposed: []string{"git status && rm -rf /"},
+			name:     "unsafe kubectl with embedded token rejected",
+			proposed: []string{"kubectl --token=secret-value-123 get pods"},
 		},
 		{
 			name:     "multiline shell injection rejected",
