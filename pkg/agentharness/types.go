@@ -398,18 +398,11 @@ func normalizeProposedCommand(actionType triage.ActionType, proposed []string, f
 		return cand
 	}
 	// Manual and GitOpsPR proposals are informational guides (Executor treats them as
-	// non-executable). Comment-prefix non-allowlisted single-line instructions so
-	// ValidateDiagnosis continues enforcing credential/control-char checks without rejecting
-	// valid guidance like "vault status" or prose runbooks, while malformed kubectl/git or
-	// multiline strings still fail closed.
-	firstToken := ""
-	if fields := strings.Fields(cand); len(fields) > 0 {
-		firstToken = fields[0]
-	}
-	if !strings.HasPrefix(cand, "#") &&
-		firstToken != "kubectl" &&
-		firstToken != "git" &&
-		!strings.ContainsAny(cand, "\r\n") {
+	// non-executable). Comment-prefix single-line instructions that fail strict execution
+	// allowlisting (e.g. "vault status", "kubectl get node ... -o jsonpath='...'", or prose)
+	// so ValidateDiagnosis continues enforcing credential, redaction, control-char, and
+	// multiline safety checks without discarding operator runbooks.
+	if !strings.HasPrefix(cand, "#") && !strings.ContainsAny(cand, "\r\n") {
 		return "# " + cand
 	}
 	return cand
