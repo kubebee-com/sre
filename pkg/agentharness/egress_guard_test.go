@@ -83,7 +83,7 @@ func TestSandboxDockerfilePinsCanonicalAgentSwarmEgressGuard(t *testing.T) {
 	requiredSnippets := []string{
 		"ARG AGENT_SWARM_EGRESS_GUARD_REF=v0.3.1",
 		"ARG AGENT_SWARM_EGRESS_GUARD_SHA256=f9f244860fc1b716c0500be3e854030a075d8b908a560107a93cec7fb5d022b2",
-		"https://raw.githubusercontent.com/omnisolo-llc/agent-swarm/${AGENT_SWARM_EGRESS_GUARD_REF}/csrc/egress_guard/egress_guard.c",
+		"https://raw.githubusercontent.com/omnisolo-llc/omni-agent-swarm/${AGENT_SWARM_EGRESS_GUARD_REF}/csrc/egress_guard/egress_guard.c",
 		"sha256sum -c -",
 		"gcc -shared -fPIC -O2 -Wall -Wextra -Werror /tmp/egress_guard.c -o /tmp/libsre_egress_guard.so -ldl",
 		"COPY --from=c-builder /tmp/libsre_egress_guard.so /usr/local/lib/libsre_egress_guard.so",
