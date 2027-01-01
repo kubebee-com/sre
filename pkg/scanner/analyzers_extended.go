@@ -49,6 +49,7 @@ func (s *ClusterScanner) scanPodLogs(ctx context.Context, namespace string) ([]*
 		previous     bool
 		sinceSeconds int64
 	}
+	now := s.currentTime()
 	tasks := make([]logCheckTask, 0, len(pods.Items)*2)
 	for index := range pods.Items {
 		pod := &pods.Items[index]
@@ -56,12 +57,8 @@ func (s *ClusterScanner) scanPodLogs(ctx context.Context, namespace string) ([]*
 			continue
 		}
 		for _, target := range podLogTargets(pod) {
-			if target.restartCount > 0 {
-				tasks = append(tasks,
-					logCheckTask{pod: pod, target: target, previous: true},
-					logCheckTask{pod: pod, target: target, previous: false, sinceSeconds: activePodLogSinceSeconds},
-				)
-				continue
+			if shouldReadPreviousLogs(target, now) {
+				tasks = append(tasks, logCheckTask{pod: pod, target: target, previous: true})
 			}
 			if !target.canReadCurrentLogs {
 				continue
@@ -123,7 +120,6 @@ func (s *ClusterScanner) scanPodLogs(ctx context.Context, namespace string) ([]*
 					phase = "previous"
 				}
 				evidence := strings.Join(lines, "\n")
-				now := time.Now().UTC()
 				severity := classifyPodLogTaskSeverity(lines, task.previous, task.target.status, now)
 				issue := &Issue{
 					ID:        makeID(task.pod.Namespace, "Pod", task.pod.Name, "LogError-"+task.target.kind+"-"+task.target.name+"-"+phase),
@@ -153,6 +149,12 @@ type podLogTarget struct {
 	restartCount       int32
 	canReadCurrentLogs bool
 	status             corev1.ContainerStatus
+}
+
+// Historical failures on recovered containers expire with the restart window.
+// Keep previous logs for unready containers and ambiguous timestamps.
+func shouldReadPreviousLogs(target podLogTarget, now time.Time) bool {
+	return target.restartCount > 0 && classifyHighRestartSeverity(target.status, now) == SeverityHigh
 }
 
 func containerCanReadCurrentLogs(status corev1.ContainerStatus) bool {

@@ -9,6 +9,7 @@ import (
 
 // SanitizedDiagnosis is the projection safe for proposals, APIs, and notifications.
 type SanitizedDiagnosis struct {
+	Noise            bool                      `json:"noise,omitempty"`
 	IssueID          string                    `json:"issue_id"`
 	Summary          string                    `json:"summary"`
 	RootCause        string                    `json:"root_cause"`
@@ -46,6 +47,7 @@ func (d *Diagnosis) SanitizedWithRedactor(redactor *sanitizer.Redactor) *Sanitiz
 		redactor = sanitizer.DefaultRedactor()
 	}
 	result := &SanitizedDiagnosis{
+		Noise:           d.Noise,
 		Severity:        d.Severity,
 		ActionType:      d.ActionType,
 		TargetReplicas:  cloneInt32Pointer(d.TargetReplicas),
@@ -117,6 +119,7 @@ func (d *SanitizedDiagnosis) AsDiagnosis() *Diagnosis {
 		return nil
 	}
 	return &Diagnosis{
+		Noise:            d.Noise,
 		IssueID:          d.IssueID,
 		Summary:          d.Summary,
 		RootCause:        d.RootCause,

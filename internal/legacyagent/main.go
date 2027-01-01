@@ -1381,7 +1381,9 @@ func runSingleScanWithAutoInvestigator(
 	preAlert.settle(scanCtx)
 	routine := routineProvider(cfg, tp)
 
-	if amErr := alertmanager.SyncFoldedIssues(scanCtx, alertableIssues, preAlert.diagnoses(), isFullBaseScanPlan(cfg, plan)); amErr != nil {
+	diagnoses := preAlert.diagnoses()
+	actionable := actionableFindings(cfg, alertableIssues, diagnoses, eng)
+	if amErr := alertmanager.SyncFoldedIssues(scanCtx, actionable, diagnoses, isFullBaseScanPlan(cfg, plan)); amErr != nil {
 		log.Printf("Alertmanager notification sync failed: %s", sanitizeLog(cfg, amErr.Error()))
 	}
 
@@ -1405,7 +1407,12 @@ func runSingleScanWithAutoInvestigator(
 		historyEntries = autoInv.LoadHistoryEntries()
 	}
 
-	for _, issue := range foldedIssues {
+	for _, issue := range actionable {
+		// An in-flight diagnosis can finish after the dispatch deadline.
+		diag, analyzed, diagErr := preAlert.result(scanCtx, issue)
+		if (diagErr == nil && diag.IsNoise()) || autoInv.knownNoise(issue) {
+			continue
+		}
 		if eng.IsIssueSuppressed(issue) || isSolverSelfIssue(cfg, issue) {
 			continue
 		}
@@ -1430,13 +1437,13 @@ func runSingleScanWithAutoInvestigator(
 		} else {
 			// Pre-alert triage has diagnosed, or is diagnosing, the serious
 			// findings. The rest are routine.
-			diag, analyzed, err := preAlert.result(scanCtx, issue)
+			err := diagErr
 			if !analyzed {
 				if diag, err = routine.Diagnose(scanCtx, sanitizedIssue); err != nil {
 					log.Printf("Triage failed for issue %s: %s", sanitizeLog(cfg, issue.ID), sanitizeLog(cfg, err.Error()))
 				}
 			}
-			if err != nil || diag == nil {
+			if err != nil || diag == nil || diag.IsNoise() {
 				continue
 			}
 			// Only generate pending remediation proposals for actionable remediations

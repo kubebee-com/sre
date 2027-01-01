@@ -9,6 +9,7 @@ import (
 
 	"github.com/kubebee-com/sre/pkg/config"
 	"github.com/kubebee-com/sre/pkg/notifier"
+	"github.com/kubebee-com/sre/pkg/remediation"
 	"github.com/kubebee-com/sre/pkg/scanner"
 	"github.com/kubebee-com/sre/pkg/triage"
 )
@@ -29,9 +30,39 @@ import (
 // and with it the agent's readiness, for longer than that and one more call.
 // What is left over is diagnosed by the scans that follow.
 //
-// A diagnosis only ever adds annotations. Whether an alert is sent, and at
-// what severity, stays with the scanner, because provider output derives from
-// untrusted cluster data and must not be able to silence an alert.
+// Only an explicit, validated noise verdict suppresses dispatch. The finding
+// stays visible in the scan and is re-evaluated when its evidence changes.
+
+func (a *AutoInvestigator) knownNoise(issue *scanner.Issue) bool {
+	return a != nil && a.eng.KnownNoise(providerIssue(a.cfg, issue))
+}
+
+func (a *AutoInvestigator) recordNoise(issue *scanner.Issue, diag *triage.Diagnosis) bool {
+	if a == nil || !diag.IsNoise() {
+		return false
+	}
+	if !a.eng.RecordNoise(providerIssue(a.cfg, issue), diag) {
+		return false
+	}
+	log.Printf("Investigation classified issue %s as noise", sanitizeLog(a.cfg, issue.ID))
+	return true
+}
+
+// Keep the same decision for Alertmanager, playbooks and proposal notifications.
+func actionableFindings(cfg *config.Config, issues []*scanner.Issue, diagnoses map[*scanner.Issue]*triage.Diagnosis, eng *remediation.Engine) []*scanner.Issue {
+	actionable := make([]*scanner.Issue, 0, len(issues))
+	for _, i := range issues {
+		if diagnoses[i].IsNoise() {
+			log.Printf("Triage classified issue %s as noise", sanitizeLog(cfg, i.ID))
+			continue
+		}
+		if eng.KnownNoise(providerIssue(cfg, i)) {
+			continue
+		}
+		actionable = append(actionable, i)
+	}
+	return actionable
+}
 
 type preAlertOptions struct {
 	// wait is how long alert dispatch is held back for diagnoses.

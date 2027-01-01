@@ -21,6 +21,7 @@ const (
 )
 
 type Diagnosis struct {
+	Noise            bool             `json:"noise,omitempty"`
 	IssueID          string           `json:"issue_id"`
 	Summary          string           `json:"summary"`
 	RootCause        string           `json:"root_cause"`

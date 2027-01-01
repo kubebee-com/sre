@@ -177,7 +177,7 @@ func (a *AutoInvestigator) Enabled() bool {
 // Phase 1 AI sandbox investigation rather than creating an uninvestigated
 // proposal directly during a scan.
 func (a *AutoInvestigator) ShouldManageIssue(issue *scanner.Issue) bool {
-	return a.Enabled() && isAutoInvestigateCandidate(a.cfg, issue)
+	return a.Enabled() && isAutoInvestigateCandidate(a.cfg, issue) && !a.knownNoise(issue)
 }
 
 func isSolverSelfIssue(cfg *config.Config, issue *scanner.Issue) bool {
@@ -420,7 +420,7 @@ func (a *AutoInvestigator) executeAutoSolve(dedupKey string, issue *scanner.Issu
 	}
 
 	diag := sol.ToDiagnosis(issue)
-	if diag == nil {
+	if diag == nil || a.recordNoise(issue, diag) || a.knownNoise(issue) {
 		return
 	}
 	// Preserve issue target metadata when creating proposal.
@@ -694,6 +694,9 @@ func (a *AutoInvestigator) executeReSolve(proposal *remediation.Proposal, guidan
 		return
 	}
 
+	if a.recordNoise(issue, diag) {
+		return
+	}
 	if a.notif != nil {
 		notifyCtx, notifyCancel := context.WithTimeout(a.baseCtx, 30*time.Second)
 		defer notifyCancel()
