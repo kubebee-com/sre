@@ -13,6 +13,7 @@ import (
 )
 
 type rawSolutionPayload struct {
+	Noise            bool     `json:"noise,omitempty"`
 	Summary          string   `json:"summary"`
 	RootCause        string   `json:"root_cause"`
 	RemediationPlan  string   `json:"remediation_plan"`
@@ -79,6 +80,12 @@ func ParseSolutionOutput(raw string, harness HarnessKind, sandboxRuntime string,
 	}
 
 	actionType := normalizeAgentActionType(payload.ActionType)
+	if payload.Noise && (actionType != triage.ActionManual || rootCause == "" || len(commands) > 0 || payload.GitOpsPatch != "") {
+		return nil, errors.New("noise requires an evidenced Manual decision without remediation")
+	}
+	if actionType == triage.ActionGitOpsPR && (strings.Contains(payload.GitOpsPatch, "[REDACTED]") || redactor.SanitizeText(payload.GitOpsPatch) != payload.GitOpsPatch) {
+		return nil, errors.New("proposed patch contains redacted content")
+	}
 	confidence := payload.ConfidenceScore
 	if confidence < 0 {
 		confidence = 0
@@ -88,6 +95,7 @@ func ParseSolutionOutput(raw string, harness HarnessKind, sandboxRuntime string,
 	}
 
 	return &Solution{
+		Noise:            payload.Noise,
 		Harness:          harness,
 		SandboxRuntime:   sandboxRuntime,
 		Summary:          summary,

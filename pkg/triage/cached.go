@@ -246,7 +246,7 @@ func (p *CachedProvider) Diagnose(ctx context.Context, issue *scanner.Issue) (*D
 		return nil, err
 	}
 	defensive := p.safeDiagnosis(diagnosis)
-	if !bypassCache {
+	if !bypassCache && !defensive.IsNoise() {
 		if encoded, encodeErr := json.Marshal(defensive); encodeErr == nil {
 			p.store(ctx, key, encoded)
 		}

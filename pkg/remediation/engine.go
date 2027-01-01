@@ -136,6 +136,7 @@ type EngineVerificationOptions struct {
 }
 
 type Engine struct {
+	noise                  triage.NoiseVerdicts
 	persistenceErrors      atomic.Uint64
 	store                  ProposalStore
 	executor               ProposalExecutor
@@ -313,6 +314,11 @@ func (e *Engine) CreateProposalForActor(issue *scanner.Issue, diag *triage.Diagn
 	}
 	if issue == nil || triage.ValidateDiagnosis(diag, issue.ID) != nil {
 		return nil, errors.New("invalid proposal diagnosis")
+	}
+	// An explicitly requested diagnosis can still be inspected by its caller.
+	// Keep its decision available to automatic scans of the same evidence.
+	if diag.IsNoise() {
+		e.RecordNoise(issue, diag)
 	}
 	if proposalTargetsRequired(diag.ActionType) && (strings.TrimSpace(issue.TargetUID) == "" || strings.TrimSpace(issue.TargetResourceVersion) == "") {
 		return nil, ErrMissingPrecondition
@@ -982,6 +988,16 @@ func (e *Engine) MatchingSuppression(issue *scanner.Issue) (*SuppressionRule, bo
 		}
 	}
 	return nil, false
+}
+
+// RecordNoise shares the solver verdict with scheduled and webhook scans.
+func (e *Engine) RecordNoise(issue *scanner.Issue, diag *triage.Diagnosis) bool {
+	return e != nil && e.noise.Record(issue, diag, time.Now())
+}
+
+// KnownNoise checks only the current evidence, never an entire controller.
+func (e *Engine) KnownNoise(issue *scanner.Issue) bool {
+	return e != nil && e.noise.Contains(issue, time.Now())
 }
 
 // IsIssueSuppressed reports whether issue is currently suppressed by any active ignore rule.

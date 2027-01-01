@@ -2,6 +2,26 @@
 
 Kubebee SRE supports an optional **two-phase, approval-gated AI agent remediation workflow** backed by real coding/SRE agent CLIs — **`codex` (default)** and **`agy`** — running inside isolated ephemeral Kubernetes `Job` sandboxes.
 
+## Notification decisions
+
+Initial triage and investigation can set `noise: true` for an expected or
+fully recovered condition. The decision requires a Manual action and a
+root cause supported by evidence. Initial triage must return a comment
+as its command. Investigations must return no commands or patch.
+
+The finding stays in the dashboard. Automatic scans omit confirmed noise
+from Alertmanager, remediation proposals, PRs and push notifications.
+A full scan also resolves a previously firing alert. A missing or failed
+diagnosis leaves the original alert policy in effect. Dispatch waits up
+to 20 seconds for triage, so a later decision can stop subsequent alerts
+but cannot retract an earlier delivery.
+
+Decisions are held in memory for up to six hours. Changed evidence,
+affected resources, target identity or severity require fresh evaluation.
+Previous-container errors age out after 24 hours for healthy containers.
+The Kubernetes planning job checks each proposed GitOps diff against its
+selected checkout before returning it for approval.
+
 ## Workflow
 
 1. **Phase 1 — Create Solution (Read-Only Sandbox)**:

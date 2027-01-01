@@ -102,6 +102,9 @@ func (p *MemoizedProvider) Remembered(issue *scanner.Issue) (*Diagnosis, bool) {
 		return nil, false
 	}
 	reuse := diagnosisReuseChanged
+	if kept.diagnosis.IsNoise() && kept.evidence != evidence {
+		return nil, false
+	}
 	if kept.evidence == evidence {
 		reuse = diagnosisReuseUnchanged
 	}
@@ -165,6 +168,8 @@ func evidenceDigest(issue *scanner.Issue) string {
 			_, _ = io.WriteString(hash, strconv.Itoa(len(value))+":"+value)
 		}
 	}
+	write(issue.TargetUID, issue.FoldKey)
+	write(issue.AffectedResources...)
 	write(issue.Namespace, issue.Kind, issue.Name, issue.Summary, issue.Details, issue.LogsSnippet, issue.SpecSnippet)
 	write(issue.Events...)
 	return hex.EncodeToString(hash.Sum(nil))

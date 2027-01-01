@@ -893,7 +893,7 @@ func (p optionAwareLogPods) GetLogs(name string, opts *corev1.PodLogOptions) *re
 	return req
 }
 
-func TestScanPodLogsDowngradesOnlyStaleReadyPreviousErrors(t *testing.T) {
+func TestScanPodLogsExpiresOnlyStaleReadyPreviousErrors(t *testing.T) {
 	now := time.Now().UTC()
 	staleFinished := metav1.NewTime(now.Add(-48 * time.Hour))
 	recentFinished := metav1.NewTime(now.Add(-6 * time.Hour))
@@ -963,11 +963,11 @@ func TestScanPodLogsDowngradesOnlyStaleReadyPreviousErrors(t *testing.T) {
 			sevByPod[issue.Name] = issue.Severity
 		}
 	}
-	if len(sevByPod) != 5 {
-		t.Fatalf("expected 5 PodLogError issues, got %d: %#v", len(sevByPod), issues)
+	if len(issues) != 4 || len(sevByPod) != 4 {
+		t.Fatalf("expected exactly four distinct current or unresolved findings, got %v", sevByPod)
 	}
-	if sevByPod["stale-ready"] != SeverityMedium {
-		t.Errorf("stale-ready previous PodLogError severity = %q, want MEDIUM", sevByPod["stale-ready"])
+	if _, ok := sevByPod["stale-ready"]; ok {
+		t.Error("recovered historical crash was reported again")
 	}
 	for _, wantHigh := range []string{"stale-active-err", "recent-ready", "stale-unready", "stale-zero-finished"} {
 		if sevByPod[wantHigh] != SeverityHigh {
