@@ -1100,10 +1100,15 @@ func runScannerLoopWithAutoInvestigator(
 	if cfg == nil || cfg.ScanInterval <= 0 || sc == nil || tp == nil || eng == nil || srv == nil || readiness == nil {
 		return
 	}
+	var initialScan atomic.Bool
 	runner, err := scheduler.New(scheduler.Options{
 		Interval: cfg.ScanInterval,
 		Jitter:   cfg.ScanJitter,
 		Job: func(scanCtx context.Context) error {
+			if initialScan.CompareAndSwap(false, true) {
+				host, _ := os.Hostname()
+				scanCtx = context.WithValue(scanCtx, startupKey{}, startupPod{leaderElectionNamespace(nil), host})
+			}
 			err := runSingleScanWithAutoInvestigator(scanCtx, cfg, sc, tp, eng, notif, srv, cfg.ScanPlan(), autoInv)
 			readiness.MarkScanResult(err)
 			if err != nil && scanCtx.Err() == nil {
@@ -1375,7 +1380,7 @@ func runSingleScanWithAutoInvestigator(
 	// Diagnose the serious findings before their alerts go out, so that the
 	// alerts carry an analysis. See alert_triage.go.
 	alertmanager := srv.Alertmanager()
-	alertableIssues := filterAlertableIssues(cfg, foldedIssues)
+	alertableIssues := startupDispatch(scanCtx, filterAlertableIssues(cfg, foldedIssues))
 	preAlert := startAlertTriage(scanCtx, cfg, alertmanager, tp, alertableIssues)
 	defer preAlert.wait()
 	preAlert.settle(scanCtx)

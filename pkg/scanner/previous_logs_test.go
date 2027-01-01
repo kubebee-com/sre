@@ -22,3 +22,25 @@ func TestPreviousLogWindowOnRecoveredContainer(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviousCrashOnRecoveredContainerStopsPaging(t *testing.T) {
+	now := time.Now()
+	crash := []string{"level=fatal msg=\"Error starting manager: Operation cannot be fulfilled\""}
+	for _, tc := range []struct {
+		age             time.Duration
+		ready, previous bool
+		want            Severity
+	}{
+		{6 * time.Hour, true, true, SeverityMedium},
+		{6 * time.Hour, true, false, SeverityHigh},
+		{6 * time.Hour, false, true, SeverityHigh},
+		{time.Minute, true, true, SeverityHigh},
+		{time.Hour, true, true, SeverityHigh},
+	} {
+		at := metav1.NewTime(now.Add(-tc.age))
+		cs := corev1.ContainerStatus{Ready: tc.ready, RestartCount: 1, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: at}}, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: at}}}
+		if got := classifyPodLogTaskSeverity(crash, tc.previous, cs, now); got != tc.want {
+			t.Errorf("%+v returned %s", tc, got)
+		}
+	}
+}

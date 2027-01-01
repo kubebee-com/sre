@@ -409,12 +409,15 @@ func classifyPodLogSeverity(lines []string) Severity {
 	return SeverityMedium
 }
 
-// classifyPodLogTaskSeverity downgrades stale (>24h) previous-container log errors
-// on currently ready containers to MEDIUM while keeping active, recent, or unready
-// serious errors at HIGH.
+// Keep serious historical failures visible during the restart window. A
+// healthy replacement running beyond the active log window no longer pages.
 func classifyPodLogTaskSeverity(lines []string, previous bool, status corev1.ContainerStatus, now time.Time) Severity {
 	severity := classifyPodLogSeverity(lines)
 	if previous && severity == SeverityHigh {
+		if running := status.State.Running; status.Ready && running != nil && !running.StartedAt.IsZero() &&
+			now.Sub(running.StartedAt.Time) > time.Duration(activePodLogSinceSeconds)*time.Second {
+			return SeverityMedium
+		}
 		return classifyHighRestartSeverity(status, now)
 	}
 	return severity
