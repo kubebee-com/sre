@@ -105,13 +105,8 @@ func (s *ClusterScanner) scanPodLogs(ctx context.Context, namespace string) ([]*
 					logErrors = append(logErrors, logErr)
 					mu.Unlock()
 				}
-				var lines []string
 				selfAgent := isSelfAgentPod(task.pod, s.solverNamespaceName())
-				if task.target.restartCount == 0 {
-					lines = matchLogLinesForPod(logs, true, selfAgent)
-				} else {
-					lines = matchLogLinesForPod(logs, false, selfAgent)
-				}
+				lines := matchContainerLogLines(logs, task.target, task.previous, task.pod.Spec.HostPID, selfAgent)
 				if len(lines) == 0 {
 					continue
 				}
@@ -320,8 +315,17 @@ func isSelfAgentOrchestrationLog(lower string) bool {
 	return false
 }
 
+// Check the entire line for independent fatal signals even when one
+// operation was explicitly described as non-fatal.
+func hasFatalSignal(lower string) bool {
+	return strings.Contains(strings.ReplaceAll(lower, "non-fatal", ""), "fatal")
+}
+
 func hasProcessCrashSignal(lower string) bool {
-	for _, token := range []string{"panic:", "panic ", "fatal", "oom"} {
+	if hasFatalSignal(lower) {
+		return true
+	}
+	for _, token := range []string{"panic:", "panic ", "oom"} {
 		if strings.Contains(lower, token) {
 			return true
 		}
@@ -358,6 +362,9 @@ func hasStandardErrorSignal(lower string) bool {
 }
 
 func hasOperationalFailureSignal(lower string) bool {
+	if strings.Contains(lower, "non-fatal") && strings.Contains(lower, "failed") {
+		return true
+	}
 	for _, token := range []string{
 		"level=error", `"level":"error"`, "severity=error", `"severity":"error"`,
 		"gslb error:", "error:", "failed to ", "unable to ",
@@ -373,8 +380,11 @@ func hasOperationalFailureSignal(lower string) bool {
 }
 
 func hasSeriousControllerFailureSignal(lower string) bool {
+	if hasFatalSignal(lower) {
+		return true
+	}
 	for _, token := range []string{
-		"fatal", "panic:", "panic ", "level=fatal", `"level":"fatal"`,
+		"panic:", "panic ",
 		"severity=critical", "health=critical",
 		"reconciliation failed", "reconcile failed", "sync failed", "discovery failed",
 		"health check failed", "healthcheck failed", "gslb error:", "gslb gc error:",
