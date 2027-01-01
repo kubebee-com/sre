@@ -21,7 +21,7 @@ import (
 // asked about; see routineProvider.
 //
 // It is bounded and it fails open. Alert dispatch waits at most
-// preAlertLimits.wait for diagnoses, and an alert whose diagnosis is late or
+// the dispatch window for diagnoses. An alert whose diagnosis is late or
 // failed is sent as it is. A late diagnosis is not cancelled: it runs on while
 // the scan continues, the proposal loop takes its result, and the provider's
 // memory of it (triage.MemoizedProvider) annotates the alert on the next scan
@@ -65,7 +65,7 @@ func actionableFindings(cfg *config.Config, issues []*scanner.Issue, diagnoses m
 }
 
 type preAlertOptions struct {
-	// wait is how long alert dispatch is held back for diagnoses.
+	// wait caps the delay for batches containing a critical finding.
 	wait time.Duration
 	// budget is how far into a scan the provider may still be asked.
 	budget time.Duration
@@ -191,7 +191,7 @@ func (d *alertDiagnosis) finished() bool {
 // settle holds alert dispatch until every diagnosis is in, the wait runs out,
 // or the scan is cancelled. Diagnoses still in flight run on.
 func (t *alertTriage) settle(ctx context.Context) {
-	timer := time.NewTimer(preAlertLimits.wait)
+	timer := time.NewTimer(t.dispatchWait())
 	defer timer.Stop()
 waiting:
 	for _, candidate := range t.candidates {

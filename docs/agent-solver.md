@@ -12,13 +12,18 @@ as its command. Investigations must return no commands or patch.
 The finding stays in the dashboard. Automatic scans omit confirmed noise
 from Alertmanager, remediation proposals, PRs and push notifications.
 A full scan also resolves a previously firing alert. A missing or failed
-diagnosis leaves the original alert policy in effect. Dispatch waits up
-to 20 seconds for triage, so a later decision can stop subsequent alerts
-but cannot retract an earlier delivery.
+diagnosis leaves the original alert policy in effect. Batches with critical findings wait up to 20 seconds. Others can use
+the 90-second triage budget for pending decisions. Later decisions stop
+subsequent alerts but cannot retract an earlier delivery.
+
+The first periodic scan gates readiness. It keeps the local agent's own
+startup replica and endpoint mismatches visible without dispatching them.
+Later scans check them normally.
 
 Decisions are held in memory for up to six hours. Changed evidence,
 affected resources, target identity or severity require fresh evaluation.
-Previous-container errors age out after 24 hours for healthy containers.
+Previous-container errors stop paging after an hour of healthy replacement
+runtime and age out of scans after 24 hours.
 The Kubernetes planning job checks each proposed GitOps diff against its
 selected checkout before returning it for approval.
 
