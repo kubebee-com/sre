@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
+	"github.com/kubebee-com/sre/pkg/identity"
 	"github.com/kubebee-com/sre/pkg/maintenance"
 	maintkube "github.com/kubebee-com/sre/pkg/maintenance/kube"
 )
@@ -518,6 +519,7 @@ cluster:
 		{"unknown field", "/api/v1/maintenance/settings", `{"unknown_field":true}`, http.StatusBadRequest},
 		{"duplicate key", "/api/v1/maintenance/settings", `{"dry_run":true,"dry_run":false}`, http.StatusBadRequest},
 		{"bad dry_run bool", "/api/v1/maintenance/settings?dry_run=maybe", string(directPayload), http.StatusBadRequest},
+		{"repeated dry_run param", "/api/v1/maintenance/settings?dry_run=true&dry_run=false", string(directPayload), http.StatusBadRequest},
 		{"oversized body", "/api/v1/maintenance/settings", `{"commit_message":"` + strings.Repeat("a", 70000) + `"}`, http.StatusRequestEntityTooLarge},
 	} {
 		rr = maintenanceRequest(h, http.MethodPost, tc.path, tc.body, testAPIToken)
@@ -616,5 +618,167 @@ func TestMaintenanceStatusBlockedWhenVaultSealedAndReadOnlyWithoutGitOps(t *test
 	rr = maintenanceRequest(h, http.MethodPost, "/api/v1/maintenance/settings?dry_run=true", string(payload), testAPIToken)
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("POST settings without GitOps: got %d want 503 body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestMaintenanceEndpointsOIDCSessionCookieAuthAndActorAttribution(t *testing.T) {
+	const initialYAML = "cluster:\n  k3s:\n    version: v1.35.6+k3s1\n"
+
+	var (
+		mu         sync.Mutex
+		lastPRBody string
+		writeCount int
+	)
+	ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/myk3s/contents/data/configs/cluster.yml":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sha":      "sha-oidc-1",
+				"encoding": "base64",
+				"content":  base64.StdEncoding.EncodeToString([]byte(initialYAML)),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/myk3s/pulls":
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/myk3s/git/ref/heads/main":
+			_ = json.NewEncoder(w).Encode(map[string]any{"object": map[string]string{"sha": "head-main"}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/repos/acme/myk3s/git/ref/heads/"):
+			http.Error(w, "not found", http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/myk3s/git/refs":
+			writeCount++
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"ref":"refs/heads/sre-fix/auto-maintenance-settings"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/repos/acme/myk3s/contents/data/configs/cluster.yml":
+			writeCount++
+			_, _ = w.Write([]byte(`{"commit":{"sha":"commit-oidc"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/myk3s/pulls":
+			writeCount++
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			lastPRBody = body.Body
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   21,
+				"state":    "open",
+				"html_url": "https://github.com/acme/myk3s/pull/21",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghServer.Close()
+
+	kubeServer, kubeClient, _ := newTestKubeMaintenanceCluster(t, false)
+	defer kubeServer.Close()
+
+	collector, err := maintkube.NewCollector(kubeClient, maintkube.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	maintSvc, err := maintenance.NewServiceFromConfig(maintenance.Config{
+		RepoURL:    "https://github.com/acme/myk3s.git",
+		APIBaseURL: ghServer.URL,
+		Token:      "oidc-gitops-tok",
+	}, collector, ghServer.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewServer(0, nil, nil, nil, nil, ServerOptions{
+		APIToken:       testAPIToken,
+		AllowedOrigins: []string{"https://sre.kubeb.com"},
+		Maintenance:    maintSvc,
+	})
+	s.oidcAuth = &oidcAuthenticator{
+		publicURL: "https://sre.kubeb.com",
+		sessions: map[string]browserSession{
+			"valid-oidc-session": {
+				principal: identity.Principal{
+					ID:                "user-123",
+					Issuer:            "https://sso.kubeb.com/realms/infra",
+					Email:             "operator@kubeb.com",
+					PreferredUsername: "operator",
+				},
+				expires: time.Now().Add(time.Hour),
+			},
+			"expired-oidc-session": {
+				principal: identity.Principal{
+					ID:     "user-expired",
+					Issuer: "https://sso.kubeb.com/realms/infra",
+					Email:  "expired@kubeb.com",
+				},
+				expires: time.Now().Add(-time.Minute),
+			},
+		},
+	}
+	h := testHandler(t, s)
+
+	doCookieReq := func(method, path, body, sessionID, contentType, origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "192.0.2.30:5555"
+		if sessionID != "" {
+			req.AddCookie(&http.Cookie{Name: "sre-session", Value: sessionID})
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Expired or unknown OIDC cookie must be rejected with 401.
+	if rr := doCookieReq(http.MethodGet, "/api/v1/maintenance/status", "", "expired-oidc-session", "", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expired OIDC session: got %d want 401", rr.Code)
+	}
+	if rr := doCookieReq(http.MethodGet, "/api/v1/maintenance/settings", "", "unknown-session", "", ""); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown OIDC session: got %d want 401", rr.Code)
+	}
+
+	// Untrusted cross-origin preflight is rejected with 403.
+	if rr := doCookieReq(http.MethodOptions, "/api/v1/maintenance/settings", "", "valid-oidc-session", "", "https://evil.example"); rr.Code != http.StatusForbidden {
+		t.Fatalf("untrusted CORS preflight: got %d want 403", rr.Code)
+	}
+
+	// Non-JSON form POST with OIDC cookie is rejected with 415 (blocks form CSRF).
+	if rr := doCookieReq(http.MethodPost, "/api/v1/maintenance/settings", "a=1", "valid-oidc-session", "application/x-www-form-urlencoded", ""); rr.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("form POST with OIDC cookie: got %d want 415", rr.Code)
+	}
+
+	// Valid OIDC cookie accesses status, settings, dry-run, and creates PR attributed to operator@kubeb.com.
+	if rr := doCookieReq(http.MethodGet, "/api/v1/maintenance/status", "", "valid-oidc-session", "", ""); rr.Code != http.StatusOK {
+		t.Fatalf("OIDC GET status: got %d want 200 body=%s", rr.Code, rr.Body.String())
+	}
+	if rr := doCookieReq(http.MethodGet, "/api/v1/maintenance/settings", "", "valid-oidc-session", "", ""); rr.Code != http.StatusOK {
+		t.Fatalf("OIDC GET settings: got %d want 200 body=%s", rr.Code, rr.Body.String())
+	}
+
+	payload, _ := json.Marshal(maintenance.UpdateSettingsRequest{Settings: maintenance.DefaultSettings()})
+	if rr := doCookieReq(http.MethodPost, "/api/v1/maintenance/settings?dry_run=true", string(payload), "valid-oidc-session", "application/json", "https://sre.kubeb.com"); rr.Code != http.StatusOK {
+		t.Fatalf("OIDC POST dry-run: got %d want 200 body=%s", rr.Code, rr.Body.String())
+	}
+	mu.Lock()
+	if writeCount != 0 {
+		mu.Unlock()
+		t.Fatalf("OIDC dry-run triggered %d GitHub writes; want 0", writeCount)
+	}
+	mu.Unlock()
+
+	rr := doCookieReq(http.MethodPost, "/api/v1/maintenance/settings", string(payload), "valid-oidc-session", "application/json", "https://sre.kubeb.com")
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("OIDC live POST: got %d want 201 body=%s", rr.Code, rr.Body.String())
+	}
+	mu.Lock()
+	bodyText := lastPRBody
+	mu.Unlock()
+	if !strings.Contains(bodyText, "operator@kubeb.com") {
+		t.Fatalf("expected OIDC actor email in PR body, got %q", bodyText)
 	}
 }

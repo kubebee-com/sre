@@ -305,6 +305,17 @@ func (c *Collector) collectLonghornHealth(ctx context.Context, nodes []maintenan
 		if !isLonghornCorePod(pod) {
 			continue
 		}
+		isIM := isLonghornInstanceManagerPod(pod)
+		nodeName := strings.TrimSpace(pod.Spec.NodeName)
+		if isIM && nodeName != "" {
+			seenInstanceManagerWithNode = true
+		}
+		// Skip terminal evicted pods so a replaced pod does not permanently
+		// block maintenance; if no active replacement exists on the node,
+		// missingIMNodes (or PodsTotal==0) still fails closed.
+		if isEvictedPod(pod) {
+			continue
+		}
 		health.PodsTotal++
 		ready := podIsReady(pod)
 		if ready {
@@ -312,9 +323,8 @@ func (c *Collector) collectLonghornHealth(ctx context.Context, nodes []maintenan
 		} else {
 			notReady = append(notReady, pod.Name)
 		}
-		if isLonghornInstanceManagerPod(pod) && strings.TrimSpace(pod.Spec.NodeName) != "" {
-			seenInstanceManagerWithNode = true
-			seenInstanceManagerNodes[strings.TrimSpace(pod.Spec.NodeName)] = true
+		if isIM && nodeName != "" {
+			seenInstanceManagerNodes[nodeName] = true
 		}
 	}
 
@@ -392,7 +402,7 @@ func (c *Collector) collectCNPGHealth(ctx context.Context) (*maintenance.CNPGHea
 
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.Status.Phase == corev1.PodSucceeded {
+		if pod.Status.Phase == corev1.PodSucceeded || !isCNPGInstancePod(pod) {
 			continue
 		}
 		clusterName := strings.TrimSpace(pod.Labels["cnpg.io/cluster"])
@@ -430,6 +440,30 @@ func (c *Collector) collectCNPGHealth(ctx context.Context) (*maintenance.CNPGHea
 	}
 	sort.Strings(health.UnhealthyClusters)
 	return health, nil
+}
+
+func isEvictedPod(pod *corev1.Pod) bool {
+	return pod != nil &&
+		pod.Status.Phase == corev1.PodFailed &&
+		strings.EqualFold(strings.TrimSpace(pod.Status.Reason), "Evicted")
+}
+
+func isCNPGInstancePod(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	if strings.TrimSpace(pod.Labels["cnpg.io/jobRole"]) != "" {
+		return false
+	}
+	if podRole := strings.ToLower(strings.TrimSpace(pod.Labels["cnpg.io/podRole"])); podRole != "" && podRole != "instance" {
+		return false
+	}
+	for _, ref := range pod.OwnerReferences {
+		if strings.EqualFold(strings.TrimSpace(ref.Kind), "Job") {
+			return false
+		}
+	}
+	return true
 }
 
 func podIsReady(pod *corev1.Pod) bool {

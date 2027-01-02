@@ -63,13 +63,19 @@ func (s *Server) handleUpdateMaintenanceSettings(w http.ResponseWriter, r *http.
 	}
 
 	dryRun := false
-	if rawDryRun := strings.TrimSpace(r.URL.Query().Get("dry_run")); rawDryRun != "" {
-		parsed, err := strconv.ParseBool(rawDryRun)
-		if err != nil {
-			s.writeError(w, http.StatusBadRequest, "dry_run query parameter must be a boolean")
+	if rawValues, ok := r.URL.Query()["dry_run"]; ok {
+		if len(rawValues) > 1 {
+			s.writeError(w, http.StatusBadRequest, "dry_run query parameter must not be repeated")
 			return
 		}
-		dryRun = parsed
+		if rawDryRun := strings.TrimSpace(rawValues[0]); rawDryRun != "" {
+			parsed, err := strconv.ParseBool(rawDryRun)
+			if err != nil {
+				s.writeError(w, http.StatusBadRequest, "dry_run query parameter must be a boolean")
+				return
+			}
+			dryRun = parsed
+		}
 	}
 
 	req, err := maintenance.DecodeUpdateSettingsRequest(r.Body)

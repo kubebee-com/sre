@@ -374,3 +374,191 @@ func TestCollectorDetectsLonghornInstanceManagerUnhealthyMissingAndKuredTaint(t 
 		t.Fatalf("expected actionable Longhorn detail mentioning unhealthy & missing IM, got %q", snap.Longhorn.Detail)
 	}
 }
+
+func TestCollectorIgnoresCNPGJobPodsAndEvictedReplacedLonghornPods(t *testing.T) {
+	now := time.Date(2027, 1, 2, 19, 0, 0, 0, time.UTC)
+
+	nodesList := corev1.NodeList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+		Items: []corev1.Node{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "sjc-1-1"},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+					NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: "v1.35.6+k3s1"},
+				},
+			},
+		},
+	}
+
+	// Evicted old instance-manager + healthy replacement on sjc-1-1.
+	longhornWithReplacement := corev1.PodList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+		Items: []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "instance-manager-evicted",
+					Namespace: "longhorn-system",
+					Labels:    map[string]string{"longhorn.io/component": "instance-manager"},
+				},
+				Spec:   corev1.PodSpec{NodeName: "sjc-1-1"},
+				Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "instance-manager-healthy",
+					Namespace: "longhorn-system",
+					Labels:    map[string]string{"longhorn.io/component": "instance-manager"},
+				},
+				Spec: corev1.PodSpec{NodeName: "sjc-1-1"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+		},
+	}
+
+	// Only an evicted instance-manager with NO replacement (must still fail closed).
+	longhornEvictedOnly := corev1.PodList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+		Items: []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "longhorn-manager-1",
+					Namespace: "longhorn-system",
+					Labels:    map[string]string{"app": "longhorn-manager"},
+				},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "instance-manager-evicted",
+					Namespace: "longhorn-system",
+					Labels:    map[string]string{"longhorn.io/component": "instance-manager"},
+				},
+				Spec:   corev1.PodSpec{NodeName: "sjc-1-1"},
+				Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted"},
+			},
+		},
+	}
+
+	// Healthy CNPG primary + failed initdb Job pod + failed pooler pod (must not poison CNPG gate).
+	cnpgPods := corev1.PodList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+		Items: []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "keycloak-db-1",
+					Namespace: "keycloak",
+					Labels: map[string]string{
+						"cnpg.io/cluster":      "keycloak-db",
+						"cnpg.io/podRole":      "instance",
+						"cnpg.io/instanceRole": "primary",
+					},
+				},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "keycloak-db-1-initdb-abc",
+					Namespace: "keycloak",
+					Labels: map[string]string{
+						"cnpg.io/cluster": "keycloak-db",
+						"cnpg.io/jobRole": "initdb",
+					},
+					OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: "keycloak-db-1-initdb"}},
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodFailed},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "keycloak-db-pooler-xyz",
+					Namespace: "keycloak",
+					Labels: map[string]string{
+						"cnpg.io/cluster": "keycloak-db",
+						"cnpg.io/podRole": "pooler",
+					},
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodFailed},
+			},
+		},
+	}
+
+	var (
+		mu              sync.Mutex
+		currentLonghorn = longhornWithReplacement
+	)
+	kubeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/nodes":
+			_ = json.NewEncoder(w).Encode(nodesList)
+		case "/apis/apps/v1/namespaces/kube-system/daemonsets/kured":
+			http.NotFound(w, r)
+		case "/apis/apps/v1/namespaces/kured/daemonsets/kured":
+			_ = json.NewEncoder(w).Encode(appsv1.DaemonSet{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"},
+				ObjectMeta: metav1.ObjectMeta{Name: "kured", Namespace: "kured"},
+				Status:     appsv1.DaemonSetStatus{DesiredNumberScheduled: 1, NumberReady: 1},
+			})
+		case "/api/v1/namespaces/vault/pods":
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+				Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Name: "vault-0", Namespace: "vault", Labels: map[string]string{"app.kubernetes.io/name": "vault"}},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+				}},
+			})
+		case "/api/v1/namespaces/longhorn-system/pods":
+			mu.Lock()
+			lh := currentLonghorn
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(lh)
+		case "/api/v1/pods":
+			_ = json.NewEncoder(w).Encode(cnpgPods)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer kubeAPI.Close()
+
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: kubeAPI.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector, err := NewCollector(client, Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Evicted+replaced Longhorn IM and failed CNPG Job/pooler pods must not block healthy cluster.
+	snap, err := collector.CollectClusterStatus(context.Background())
+	if err != nil {
+		t.Fatalf("CollectClusterStatus() error = %v", err)
+	}
+	if snap.CNPG == nil || snap.CNPG.ClustersTotal != 1 || snap.CNPG.ClustersHealthy != 1 || snap.CNPG.PodsTotal != 1 || snap.CNPG.PodsReady != 1 {
+		t.Fatalf("expected 1/1 healthy CNPG instance cluster ignoring Job/pooler pods, got %+v", snap.CNPG)
+	}
+	if snap.Longhorn == nil || snap.Longhorn.PodsTotal != 1 || snap.Longhorn.PodsReady != 1 {
+		t.Fatalf("expected 1/1 healthy Longhorn after evicted IM replacement, got %+v", snap.Longhorn)
+	}
+
+	// 2. Evicted Longhorn IM WITHOUT replacement must fail closed on missing node IM.
+	mu.Lock()
+	currentLonghorn = longhornEvictedOnly
+	mu.Unlock()
+	snap2, err := collector.CollectClusterStatus(context.Background())
+	if err != nil {
+		t.Fatalf("CollectClusterStatus() evicted-only error = %v", err)
+	}
+	if snap2.Longhorn == nil || snap2.Longhorn.PodsReady != 1 || snap2.Longhorn.PodsTotal != 2 || !strings.Contains(snap2.Longhorn.Detail, "sjc-1-1") {
+		t.Fatalf("expected evicted-only Longhorn IM to fail closed on sjc-1-1, got %+v", snap2.Longhorn)
+	}
+}
