@@ -11,6 +11,7 @@ import (
 	"github.com/kubebee-com/sre/pkg/identity"
 	"github.com/kubebee-com/sre/pkg/investigation"
 	"github.com/kubebee-com/sre/pkg/knowledge"
+	"github.com/kubebee-com/sre/pkg/maintenance"
 	"github.com/kubebee-com/sre/pkg/operations"
 	"github.com/kubebee-com/sre/pkg/orchestrator"
 	"github.com/kubebee-com/sre/pkg/storage/postgres"
@@ -82,7 +83,11 @@ func Run(ctx context.Context) error {
 	if err := notifications.RegisterRoutes(ctx); err != nil {
 		return err
 	}
-	handler, err := orchestrator.New(orchestrator.Config{Messaging: config.Messaging, Queue: queue, Notifications: notifications, Execution: &execution.Service{Fleet: agents, Enabled: os.Getenv("SRE_EXECUTOR_ENABLED") == "true"}, Fleet: agents, DB: db, Policy: policy, Verifier: verifier, Investigations: investigations, PublicURL: publicURL, OAuth: &oauth2.Config{ClientID: clientID, ClientSecret: os.Getenv("SRE_OIDC_CLIENT_SECRET"), Endpoint: verifier.OAuthEndpoint(), RedirectURL: publicURL + "/auth/callback", Scopes: []string{"openid", "profile", "groups"}}})
+	maintService, err := maintenance.NewServiceFromEnv(config.Maintenance, nil, nil)
+	if err != nil {
+		return err
+	}
+	handler, err := orchestrator.New(orchestrator.Config{Messaging: config.Messaging, Queue: queue, Notifications: notifications, Execution: &execution.Service{Fleet: agents, Enabled: os.Getenv("SRE_EXECUTOR_ENABLED") == "true"}, Fleet: agents, DB: db, Policy: policy, Verifier: verifier, Investigations: investigations, Maintenance: maintService, PublicURL: publicURL, OAuth: &oauth2.Config{ClientID: clientID, ClientSecret: os.Getenv("SRE_OIDC_CLIENT_SECRET"), Endpoint: verifier.OAuthEndpoint(), RedirectURL: publicURL + "/auth/callback", Scopes: []string{"openid", "profile", "groups"}}})
 	if err != nil {
 		return err
 	}

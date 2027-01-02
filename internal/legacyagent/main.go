@@ -404,6 +404,9 @@ func LegacyMain() {
 		reposCount = 1
 	}
 
+	log.Printf("Startup: Initializing Auto-Maintenance service...")
+	maintenanceService := buildMaintenanceService(cfg, k8sClient)
+
 	// 4. Initialize Web Server & Dashboard
 	log.Printf("Startup: Initializing API server on port %d...", cfg.Port)
 	apiServer := server.NewServer(cfg.Port, clusterScanner, triageProvider, remediationEngine, webhookNotifier, server.ServerOptions{
@@ -440,6 +443,7 @@ func LegacyMain() {
 			}
 		},
 		Playbooks:       playbookService,
+		Maintenance:     maintenanceService,
 		AgentSolver:     agentSolver,
 		ReSolveProposal: reSolveFn,
 		Runtime: server.RuntimeSettings{
@@ -1660,6 +1664,11 @@ func providerSecretValues(cfg *config.Config) []string {
 		cfg.BarkEncryptionKey,
 		cfg.BarkEncryptionIV,
 		os.Getenv("SRE_FALCO_WEBHOOK_SECRET"),
+		os.Getenv("SRE_MAINTENANCE_GITOPS_TOKEN"),
+		os.Getenv("SRE_GITOPS_TOKEN"),
+		os.Getenv("GITOPS_TOKEN"),
+		os.Getenv("GITHUB_TOKEN"),
+		os.Getenv("SRE_MAINTENANCE_CLUSTER_STATUS_TOKEN"),
 	}
 	values = append(values, notifier.ExtractBarkURLSecrets(cfg.BarkURL)...)
 	for _, k := range cfg.BarkDeviceKeys {
