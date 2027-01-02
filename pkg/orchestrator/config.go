@@ -10,6 +10,7 @@ import (
 	"github.com/kubebee-com/sre/pkg/delivery"
 	"github.com/kubebee-com/sre/pkg/identity"
 	"github.com/kubebee-com/sre/pkg/investigation"
+	"github.com/kubebee-com/sre/pkg/maintenance"
 	"github.com/kubebee-com/sre/pkg/messaging"
 	"github.com/kubebee-com/sre/pkg/ownership"
 	"github.com/kubebee-com/sre/pkg/triage"
@@ -35,6 +36,7 @@ type DeploymentConfig struct {
 	Messaging     []messaging.Config      `json:"messaging,omitempty"`
 	RetentionDays int                     `json:"retention_days,omitempty"`
 	Notifications []delivery.Route        `json:"notifications,omitempty"`
+	Maintenance   *maintenance.Config     `json:"maintenance,omitempty"`
 	Applications  []ownership.Application `json:"applications"`
 	Bindings      []authorization.Binding `json:"bindings"`
 	Providers     []ProviderConfig        `json:"providers"`
@@ -116,6 +118,11 @@ func ReadDeploymentConfig(reader io.Reader) (DeploymentConfig, error) {
 			if policy.Authorize(p, channel.Scope, authorization.Read) != nil {
 				return config, ErrDeploymentConfig
 			}
+		}
+	}
+	if config.Maintenance != nil {
+		if config.Maintenance.Validate() != nil {
+			return config, ErrDeploymentConfig
 		}
 	}
 	return config, nil

@@ -13,6 +13,7 @@ import (
 	"github.com/kubebee-com/sre/pkg/fleet"
 	"github.com/kubebee-com/sre/pkg/identity"
 	"github.com/kubebee-com/sre/pkg/investigation"
+	"github.com/kubebee-com/sre/pkg/maintenance"
 	"github.com/kubebee-com/sre/pkg/messaging"
 	"github.com/kubebee-com/sre/pkg/storage/postgres"
 	"github.com/kubebee-com/sre/pkg/webhttp"
@@ -44,6 +45,7 @@ type Config struct {
 	Policy         *authorization.Policy
 	Verifier       Verifier
 	Investigations *investigation.Service
+	Maintenance    *maintenance.Service
 	PublicURL      string
 	FalcoSecret    string `json:"-" yaml:"-"`
 }
@@ -144,6 +146,9 @@ func New(config Config) (*Server, error) {
 	mux.HandleFunc("POST /api/incidents/{incident}/investigate", s.investigate)
 	mux.HandleFunc("POST /api/incidents/{incident}/feedback", s.submitFeedback)
 	mux.HandleFunc("GET /api/incidents/{incident}/items/{item}/feedback", s.feedbackHistory)
+	mux.HandleFunc("GET /api/v1/maintenance/status", s.maintenanceStatus)
+	mux.HandleFunc("GET /api/v1/maintenance/settings", s.getMaintenanceSettings)
+	mux.HandleFunc("POST /api/v1/maintenance/settings", s.updateMaintenanceSettings)
 	files, _ := fs.Sub(assets, "static")
 	static := webhttp.NewEmbeddedStaticHandler(files, "public, no-cache")
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
