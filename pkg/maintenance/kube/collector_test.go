@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -254,5 +255,122 @@ func TestCollectorReadsClusterStateStrictlyReadOnlyOverRealKubeClient(t *testing
 	}
 	if !status.K3s.VersionSkew || status.K3s.MinVersion != "v1.35.5+k3s1" || status.K3s.MaxVersion != "v1.35.6+k3s1" {
 		t.Fatalf("expected K3s version skew detected from live nodes, got %+v", status.K3s)
+	}
+}
+
+func TestCollectorDetectsLonghornInstanceManagerUnhealthyMissingAndKuredTaint(t *testing.T) {
+	now := time.Date(2027, 1, 2, 18, 30, 0, 0, time.UTC)
+
+	nodesList := corev1.NodeList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"},
+		Items: []corev1.Node{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "sjc-1-1"},
+				Spec: corev1.NodeSpec{
+					Taints: []corev1.Taint{{Key: KuredRebootTaintKey, Effect: corev1.TaintEffectPreferNoSchedule}},
+				},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+					NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: "v1.35.6+k3s1"},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "sjc-1-2"},
+				Status: corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+					NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: "v1.35.6+k3s1"},
+				},
+			},
+		},
+	}
+
+	// sjc-1-1 has a NotReady instance-manager; sjc-1-2 is completely missing its instance-manager!
+	longhornPods := corev1.PodList{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+		Items: []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "longhorn-manager-1",
+					Namespace: "longhorn-system",
+					Labels:    map[string]string{"app": "longhorn-manager"},
+				},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "instance-manager-abc123",
+					Namespace: "longhorn-system",
+					Labels:    map[string]string{"longhorn.io/component": "instance-manager"},
+				},
+				Spec: corev1.PodSpec{NodeName: "sjc-1-1"},
+				Status: corev1.PodStatus{
+					Phase:      corev1.PodRunning,
+					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+				},
+			},
+		},
+	}
+
+	kubeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "write forbidden", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/nodes":
+			_ = json.NewEncoder(w).Encode(nodesList)
+		case "/apis/apps/v1/namespaces/kube-system/daemonsets/kured":
+			http.NotFound(w, r)
+		case "/apis/apps/v1/namespaces/kured/daemonsets/kured":
+			_ = json.NewEncoder(w).Encode(appsv1.DaemonSet{
+				TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "DaemonSet"},
+				ObjectMeta: metav1.ObjectMeta{Name: "kured", Namespace: "kured"},
+				Status:     appsv1.DaemonSetStatus{DesiredNumberScheduled: 2, NumberReady: 2},
+			})
+		case "/api/v1/namespaces/vault/pods":
+			_ = json.NewEncoder(w).Encode(corev1.PodList{
+				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
+				Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Name: "vault-0", Namespace: "vault", Labels: map[string]string{"app.kubernetes.io/name": "vault", "vault-sealed": "false"}},
+					Status:     corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+				}},
+			})
+		case "/api/v1/namespaces/longhorn-system/pods":
+			_ = json.NewEncoder(w).Encode(longhornPods)
+		case "/api/v1/pods":
+			_ = json.NewEncoder(w).Encode(corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer kubeAPI.Close()
+
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: kubeAPI.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector, err := NewCollector(client, Options{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := collector.CollectClusterStatus(context.Background())
+	if err != nil {
+		t.Fatalf("CollectClusterStatus() error = %v", err)
+	}
+	if snap.Kured.DaemonSetNamespace != "kured" {
+		t.Fatalf("expected kured discovered in kured namespace, got %+v", snap.Kured)
+	}
+	if !snap.Nodes[0].RebootInProgress || snap.Kured.NodesRebooting != 1 {
+		t.Fatalf("expected kured taint to mark sjc-1-1 reboot_in_progress, got node=%+v kured=%+v", snap.Nodes[0], snap.Kured)
+	}
+	if snap.Longhorn == nil || snap.Longhorn.PodsReady != 1 || snap.Longhorn.PodsTotal != 3 {
+		t.Fatalf("expected Longhorn 1/3 ready (1 manager ready, 1 IM not ready, 1 missing IM on sjc-1-2), got %+v", snap.Longhorn)
+	}
+	if !strings.Contains(snap.Longhorn.Detail, "instance-manager-abc123") || !strings.Contains(snap.Longhorn.Detail, "sjc-1-2") {
+		t.Fatalf("expected actionable Longhorn detail mentioning unhealthy & missing IM, got %q", snap.Longhorn.Detail)
 	}
 }

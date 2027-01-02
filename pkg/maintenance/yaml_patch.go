@@ -4,15 +4,21 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
+var minorChannelRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+$`)
+
 // ClusterConfigMeta holds parsed auto-maintenance settings and related
 // cluster metadata extracted from data/configs/cluster.yml.
 type ClusterConfigMeta struct {
 	HasAutoMaintenance bool
+	IsCanonicalSchema  bool
+	AlertFilterRegexp  string
 	Settings           Settings
 	K3sVersion         string
 	SystemTimeZone     string
@@ -26,13 +32,13 @@ type clusterYAMLPartial struct {
 		K3s struct {
 			Version string `yaml:"version"`
 		} `yaml:"k3s"`
-		AutoMaintenance *Settings `yaml:"auto_maintenance"`
 	} `yaml:"cluster"`
 }
 
 // ParseClusterConfigYAML extracts cluster.auto_maintenance, cluster.k3s.version,
-// and cluster.system.timezone from a cluster.yml document. Missing fields in
-// auto_maintenance fall back to DefaultSettings().
+// and cluster.system.timezone from a cluster.yml document. Supports both the
+// canonical nested myk3s cluster.auto_maintenance schema and legacy flat keys.
+// Missing fields fall back to DefaultSettings().
 func ParseClusterConfigYAML(raw []byte) (ClusterConfigMeta, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return ClusterConfigMeta{}, errors.New("cluster config YAML is empty")
@@ -72,14 +78,16 @@ func ParseClusterConfigYAML(raw []byte) (ClusterConfigMeta, error) {
 	}
 
 	meta.HasAutoMaintenance = true
-	// Start from defaults so omitted keys in partial YAML stay safely populated.
 	merged := DefaultSettings()
 	if meta.SystemTimeZone != "" {
 		merged.OSUpdates.TimeZone = meta.SystemTimeZone
 	}
-	if err := autoNode.Decode(&merged); err != nil {
+	isCanonical, alertRegexp, err := decodeAutoMaintenanceNode(autoNode, &merged)
+	if err != nil {
 		return ClusterConfigMeta{}, fmt.Errorf("decode cluster.auto_maintenance: %w", err)
 	}
+	meta.IsCanonicalSchema = isCanonical
+	meta.AlertFilterRegexp = alertRegexp
 	if normalized, err := NormalizeAndValidate(merged); err == nil {
 		meta.Settings = normalized
 	} else {
@@ -88,8 +96,154 @@ func ParseClusterConfigYAML(raw []byte) (ClusterConfigMeta, error) {
 	return meta, nil
 }
 
+func decodeAutoMaintenanceNode(autoNode *yaml.Node, dst *Settings) (bool, string, error) {
+	isCanonical := false
+	alertRegexp := ""
+	var firstErr error
+	readBool := func(m *yaml.Node, key string) (bool, bool) {
+		v, ok, err := nodeBool(findMapValue(m, key))
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return v, ok
+	}
+	readStr := func(m *yaml.Node, key string) (string, bool) {
+		v, ok, err := nodeString(findMapValue(m, key))
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return v, ok
+	}
+	readSlice := func(m *yaml.Node, key string) ([]string, bool) {
+		v, ok, err := nodeStringSlice(findMapValue(m, key))
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		return v, ok
+	}
+
+	if tz, ok := readStr(autoNode, "timezone"); ok && tz != "" {
+		dst.OSUpdates.TimeZone = tz
+		isCanonical = true
+	}
+
+	if osNode := findMapValue(autoNode, "os_updates"); osNode != nil && osNode.Kind == yaml.MappingNode {
+		if v, ok := readBool(osNode, "enabled"); ok {
+			dst.OSUpdates.UnattendedUpgradesEnabled = v
+			isCanonical = true
+		} else if v, ok := readBool(osNode, "unattended_upgrades_enabled"); ok {
+			dst.OSUpdates.UnattendedUpgradesEnabled = v
+		}
+		if tz, ok := readStr(osNode, "time_zone"); ok && tz != "" && findMapValue(autoNode, "timezone") == nil {
+			dst.OSUpdates.TimeZone = tz
+		}
+
+		rebootSrc := osNode
+		rebootKey, daysKey := "auto_reboot_enabled", "reboot_days"
+		if rebootNode := findMapValue(osNode, "reboot"); rebootNode != nil && rebootNode.Kind == yaml.MappingNode {
+			isCanonical = true
+			rebootSrc = rebootNode
+			rebootKey, daysKey = "enabled", "days"
+		}
+		if v, ok := readBool(rebootSrc, rebootKey); ok {
+			dst.OSUpdates.AutoRebootEnabled = v
+		}
+		if days, ok := readSlice(rebootSrc, daysKey); ok {
+			dst.OSUpdates.RebootDays = days
+		}
+		if st, ok := readStr(rebootSrc, "start_time"); ok {
+			dst.OSUpdates.StartTime = st
+		}
+		if et, ok := readStr(rebootSrc, "end_time"); ok {
+			dst.OSUpdates.EndTime = et
+		}
+		if delay, ok := readStr(rebootSrc, "lock_release_delay"); ok {
+			dst.OSUpdates.LockReleaseDelay = delay
+		}
+	}
+
+	if k3sNode := findMapValue(autoNode, "k3s_upgrade"); k3sNode != nil && k3sNode.Kind == yaml.MappingNode {
+		if v, ok := readBool(k3sNode, "enabled"); ok {
+			dst.K3sUpgrade.Enabled = v
+		}
+		if ch, ok := readStr(k3sNode, "channel"); ok {
+			lower := strings.ToLower(strings.TrimSpace(ch))
+			switch {
+			case lower == ChannelMinor:
+				dst.K3sUpgrade.Channel = ChannelMinor
+			case lower == ChannelPatch || minorChannelRe.MatchString(lower):
+				dst.K3sUpgrade.Channel = ChannelPatch
+			default:
+				dst.K3sUpgrade.Channel = ch
+			}
+		}
+		if days, ok := readSlice(k3sNode, "days"); ok && len(days) > 0 {
+			dst.K3sUpgrade.Day = days[0]
+			isCanonical = true
+		} else if d, ok := readStr(k3sNode, "day"); ok {
+			dst.K3sUpgrade.Day = d
+		}
+		kStart, hasKStart := readStr(k3sNode, "start_time")
+		kEnd, hasKEnd := readStr(k3sNode, "end_time")
+		if hasKStart && hasKEnd {
+			dst.K3sUpgrade.Window = kStart + "-" + kEnd
+			isCanonical = true
+		} else if win, ok := readStr(k3sNode, "window"); ok {
+			dst.K3sUpgrade.Window = win
+		}
+		if conc, ok, err := nodeInt(findMapValue(k3sNode, "concurrency")); err != nil && firstErr == nil {
+			firstErr = err
+		} else if ok {
+			dst.K3sUpgrade.Concurrency = conc
+		}
+		if mode, ok := readStr(k3sNode, "approval_mode"); ok {
+			switch strings.ToLower(strings.TrimSpace(mode)) {
+			case "auto-merge-patch-cve", ApprovalModePatchCVE:
+				dst.K3sUpgrade.ApprovalMode = ApprovalModePatchCVE
+			case ApprovalModePR:
+				dst.K3sUpgrade.ApprovalMode = ApprovalModePR
+			default:
+				dst.K3sUpgrade.ApprovalMode = mode
+			}
+		}
+	}
+
+	if gatesNode := findMapValue(autoNode, "safety_gates"); gatesNode != nil && gatesNode.Kind == yaml.MappingNode {
+		gateMap := []struct {
+			canonical string
+			legacy    string
+			dst       *bool
+		}{
+			{"vault_not_ready", "require_vault_unsealed", &dst.SafetyGates.RequireVaultUnsealed},
+			{"longhorn_instance_manager_not_ready", "require_longhorn_ready", &dst.SafetyGates.RequireLonghornReady},
+			{"cnpg_instance_not_ready", "require_cnpg_healthy", &dst.SafetyGates.RequireCNPGHealthy},
+			{"kube_node_not_ready", "require_nodes_ready", &dst.SafetyGates.RequireNodesReady},
+		}
+		for _, gm := range gateMap {
+			if v, ok := readBool(gatesNode, gm.canonical); ok {
+				*gm.dst = v
+				isCanonical = true
+			} else if v, ok := readBool(gatesNode, gm.legacy); ok {
+				*gm.dst = v
+			}
+		}
+		if v, ok := readBool(gatesNode, "abort_on_critical_alerts"); ok {
+			dst.SafetyGates.AbortOnCriticalAlerts = v
+		}
+		if rx, ok := readStr(gatesNode, "alert_filter_regexp"); ok {
+			alertRegexp = rx
+		}
+	}
+
+	if firstErr != nil {
+		return false, "", firstErr
+	}
+	return isCanonical, alertRegexp, nil
+}
+
 // PatchClusterConfigYAML validates settings and surgically updates only
-// cluster.auto_maintenance in raw while preserving comments and untouched lines.
+// cluster.auto_maintenance in raw using the canonical myk3s nested schema while
+// preserving unrelated lines, comments, and extra myk3s policy fields.
 func PatchClusterConfigYAML(raw []byte, settings Settings) ([]byte, bool, error) {
 	normalized, err := NormalizeAndValidate(settings)
 	if err != nil {
@@ -100,7 +254,11 @@ func PatchClusterConfigYAML(raw []byte, settings Settings) ([]byte, bool, error)
 	if err != nil {
 		return nil, false, err
 	}
-	if existing.HasAutoMaintenance && EqualSettings(existing.Settings, normalized) {
+	wantRegexp := BuildAlertFilterRegexp(normalized.SafetyGates)
+	if existing.HasAutoMaintenance &&
+		existing.IsCanonicalSchema &&
+		existing.AlertFilterRegexp == wantRegexp &&
+		EqualSettings(existing.Settings, normalized) {
 		return append([]byte(nil), raw...), false, nil
 	}
 
@@ -120,7 +278,7 @@ func PatchClusterConfigYAML(raw []byte, settings Settings) ([]byte, bool, error)
 	// Prefer surgical line-range splicing for standard block-style YAML so
 	// unrelated comments and formatting across large cluster.yml files stay untouched.
 	if clusterNode.Style&yaml.FlowStyle == 0 {
-		if spliced, ok := spliceAutoMaintenanceBlock(raw, root, clusterNode, normalized); ok {
+		if spliced, ok := spliceAutoMaintenanceBlock(raw, root, clusterNode, normalized, existing.K3sVersion); ok {
 			if verifyPatchedYAML(spliced, normalized) == nil {
 				changed := !bytes.Equal(raw, spliced)
 				return spliced, changed, nil
@@ -129,7 +287,7 @@ func PatchClusterConfigYAML(raw []byte, settings Settings) ([]byte, bool, error)
 	}
 
 	// Fallback: full yaml.Node AST update for flow-style or edge-case YAML.
-	updated, err := replaceAutoMaintenanceAST(&doc, clusterNode, normalized)
+	updated, err := replaceAutoMaintenanceAST(&doc, clusterNode, normalized, existing.K3sVersion)
 	if err != nil {
 		return nil, false, err
 	}
@@ -144,13 +302,16 @@ func verifyPatchedYAML(updated []byte, want Settings) error {
 	if err != nil {
 		return fmt.Errorf("verify patched cluster YAML: %w", err)
 	}
-	if !reparsed.HasAutoMaintenance || !EqualSettings(reparsed.Settings, want) {
+	if !reparsed.HasAutoMaintenance || !reparsed.IsCanonicalSchema || !EqualSettings(reparsed.Settings, want) {
 		return errors.New("patched cluster YAML failed round-trip verification")
+	}
+	if reparsed.AlertFilterRegexp != BuildAlertFilterRegexp(want.SafetyGates) {
+		return errors.New("patched cluster YAML alert_filter_regexp mismatch")
 	}
 	return nil
 }
 
-func spliceAutoMaintenanceBlock(raw []byte, root, clusterNode *yaml.Node, settings Settings) ([]byte, bool) {
+func spliceAutoMaintenanceBlock(raw []byte, root, clusterNode *yaml.Node, settings Settings, k3sVersion string) ([]byte, bool) {
 	lineEnding := "\n"
 	if bytes.Contains(raw, []byte("\r\n")) {
 		lineEnding = "\r\n"
@@ -162,18 +323,11 @@ func spliceAutoMaintenanceBlock(raw []byte, root, clusterNode *yaml.Node, settin
 		lines = lines[:len(lines)-1]
 	}
 
-	// Determine child indentation inside cluster mapping (default 2 spaces).
 	childIndent := 2
 	if len(clusterNode.Content) >= 2 && clusterNode.Content[0].Column > 1 {
 		childIndent = clusterNode.Content[0].Column - 1
 	}
 
-	renderedLines, err := renderAutoMaintenanceBlock(settings, childIndent)
-	if err != nil {
-		return nil, false
-	}
-
-	// Check if auto_maintenance already exists under cluster.
 	keyIdx := -1
 	for i := 0; i+1 < len(clusterNode.Content); i += 2 {
 		if clusterNode.Content[i].Value == "auto_maintenance" {
@@ -184,18 +338,26 @@ func spliceAutoMaintenanceBlock(raw []byte, root, clusterNode *yaml.Node, settin
 
 	var outLines []string
 	if keyIdx >= 0 {
-		startLine := clusterNode.Content[keyIdx].Line - 1 // 0-indexed
+		startLine := clusterNode.Content[keyIdx].Line - 1
 		if startLine < 0 || startLine >= len(lines) {
 			return nil, false
 		}
 		endLine := findBlockEndLine(lines, startLine, childIndent)
+		renderedLines, err := patchExistingBlockLines(lines[startLine:endLine], childIndent, settings, k3sVersion)
+		if err != nil {
+			return nil, false
+		}
 		outLines = make([]string, 0, len(lines)-(endLine-startLine)+len(renderedLines))
 		outLines = append(outLines, lines[:startLine]...)
 		outLines = append(outLines, renderedLines...)
 		outLines = append(outLines, lines[endLine:]...)
 	} else {
+		renderedLines, err := renderNewAutoMaintenanceBlock(settings, k3sVersion, childIndent)
+		if err != nil {
+			return nil, false
+		}
 		insertLine := findClusterInsertLine(lines, root)
-		outLines = make([]string, 0, len(lines)+len(renderedLines)+1)
+		outLines = make([]string, 0, len(lines)+len(renderedLines)+2)
 		outLines = append(outLines, lines[:insertLine]...)
 		if insertLine > 0 && strings.TrimSpace(outLines[len(outLines)-1]) != "" {
 			outLines = append(outLines, "")
@@ -214,6 +376,160 @@ func spliceAutoMaintenanceBlock(raw []byte, root, clusterNode *yaml.Node, settin
 	return []byte(joined), true
 }
 
+func patchExistingBlockLines(blockLines []string, baseIndent int, settings Settings, k3sVersion string) ([]string, error) {
+	dedented := make([]string, len(blockLines))
+	for i, line := range blockLines {
+		if leadingSpaces(line) >= baseIndent {
+			dedented[i] = line[baseIndent:]
+		} else {
+			dedented[i] = line
+		}
+	}
+	var subDoc yaml.Node
+	if err := yaml.Unmarshal([]byte(strings.Join(dedented, "\n")+"\n"), &subDoc); err != nil {
+		return nil, err
+	}
+	subMap := documentMapping(&subDoc)
+	if subMap == nil {
+		return nil, errors.New("auto_maintenance block is not a mapping")
+	}
+	autoNode := findMapValue(subMap, "auto_maintenance")
+	if autoNode == nil || autoNode.Kind != yaml.MappingNode {
+		autoNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setMapValue(subMap, "auto_maintenance", autoNode)
+	}
+	applySettingsToAutoMaintenanceNode(autoNode, settings, k3sVersion)
+	return encodeYAMLNodeIndented(&subDoc, baseIndent)
+}
+
+func renderNewAutoMaintenanceBlock(settings Settings, k3sVersion string, baseIndent int) ([]string, error) {
+	autoNode := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	applySettingsToAutoMaintenanceNode(autoNode, settings, k3sVersion)
+	wrapper := &yaml.Node{
+		Kind: yaml.MappingNode,
+		Tag:  "!!map",
+		Content: []*yaml.Node{
+			scalarNode("auto_maintenance", 0),
+			autoNode,
+		},
+	}
+	return encodeYAMLNodeIndented(wrapper, baseIndent)
+}
+
+func encodeYAMLNodeIndented(node *yaml.Node, baseIndent int) ([]string, error) {
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(node); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	prefix := strings.Repeat(" ", baseIndent)
+	rawLines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	out := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		if strings.TrimSpace(line) == "" {
+			out = append(out, "")
+		} else {
+			out = append(out, prefix+line)
+		}
+	}
+	return out, nil
+}
+
+func applySettingsToAutoMaintenanceNode(autoNode *yaml.Node, settings Settings, k3sVersion string) {
+	setMapValue(autoNode, "timezone", scalarNode(settings.OSUpdates.TimeZone, yaml.DoubleQuotedStyle))
+
+	// os_updates (preserve existing Ansible keys such as cadence, weekly_day, upgrade_time, etc.)
+	osNode := ensureMapNode(autoNode, "os_updates")
+	deleteMapKeys(osNode, "unattended_upgrades_enabled", "auto_reboot_enabled", "reboot_days", "start_time", "end_time", "time_zone", "lock_release_delay")
+	setMapValue(osNode, "enabled", boolNode(settings.OSUpdates.UnattendedUpgradesEnabled))
+
+	rebootNode := ensureMapNode(osNode, "reboot")
+	setMapValue(rebootNode, "enabled", boolNode(settings.OSUpdates.AutoRebootEnabled))
+	setMapValue(rebootNode, "lock_release_delay", scalarNode(settings.OSUpdates.LockReleaseDelay, yaml.DoubleQuotedStyle))
+	setMapValue(rebootNode, "days", stringSliceNode(settings.OSUpdates.RebootDays))
+	setMapValue(rebootNode, "start_time", scalarNode(settings.OSUpdates.StartTime, yaml.DoubleQuotedStyle))
+	setMapValue(rebootNode, "end_time", scalarNode(settings.OSUpdates.EndTime, yaml.DoubleQuotedStyle))
+
+	// k3s_upgrade (preserve post_complete_delay and sync suspended if present)
+	k3sNode := ensureMapNode(autoNode, "k3s_upgrade")
+	deleteMapKeys(k3sNode, "day", "window")
+	setMapValue(k3sNode, "enabled", boolNode(settings.K3sUpgrade.Enabled))
+	if findMapValue(k3sNode, "suspended") != nil {
+		setMapValue(k3sNode, "suspended", boolNode(!settings.K3sUpgrade.Enabled))
+	}
+
+	existingChannel, _, _ := nodeString(findMapValue(k3sNode, "channel"))
+	yamlChannel := resolveYAMLK3sChannel(settings.K3sUpgrade.Channel, k3sVersion, existingChannel)
+	setMapValue(k3sNode, "channel", scalarNode(yamlChannel, yaml.DoubleQuotedStyle))
+
+	yamlApproval := ApprovalModePR
+	if settings.K3sUpgrade.ApprovalMode == ApprovalModePatchCVE {
+		yamlApproval = "auto-merge-patch-cve"
+	}
+	setMapValue(k3sNode, "approval_mode", scalarNode(yamlApproval, yaml.DoubleQuotedStyle))
+	setMapValue(k3sNode, "days", stringSliceNode([]string{settings.K3sUpgrade.Day}))
+
+	kStart, kEnd := splitWindowStrings(settings.K3sUpgrade.Window)
+	setMapValue(k3sNode, "start_time", scalarNode(kStart, yaml.DoubleQuotedStyle))
+	setMapValue(k3sNode, "end_time", scalarNode(kEnd, yaml.DoubleQuotedStyle))
+	setMapValue(k3sNode, "concurrency", intNode(settings.K3sUpgrade.Concurrency))
+
+	// safety_gates (canonical myk3s booleans + synchronized alert_filter_regexp)
+	gatesNode := ensureMapNode(autoNode, "safety_gates")
+	deleteMapKeys(gatesNode, "require_vault_unsealed", "require_longhorn_ready", "require_cnpg_healthy", "require_nodes_ready")
+	setMapValue(gatesNode, "vault_not_ready", boolNode(settings.SafetyGates.RequireVaultUnsealed))
+	setMapValue(gatesNode, "longhorn_instance_manager_not_ready", boolNode(settings.SafetyGates.RequireLonghornReady))
+	setMapValue(gatesNode, "cnpg_instance_not_ready", boolNode(settings.SafetyGates.RequireCNPGHealthy))
+	setMapValue(gatesNode, "kube_node_not_ready", boolNode(settings.SafetyGates.RequireNodesReady))
+	setMapValue(gatesNode, "abort_on_critical_alerts", boolNode(settings.SafetyGates.AbortOnCriticalAlerts))
+	setMapValue(gatesNode, "alert_filter_regexp", scalarNode(BuildAlertFilterRegexp(settings.SafetyGates), yaml.DoubleQuotedStyle))
+}
+
+func resolveYAMLK3sChannel(apiChannel, k3sVersion, existingChannel string) string {
+	if apiChannel == ChannelMinor {
+		return ChannelMinor
+	}
+	if pv := parseK3sVersion(k3sVersion); pv.valid {
+		return fmt.Sprintf("v%d.%d", pv.major, pv.minor)
+	}
+	if minorChannelRe.MatchString(strings.TrimSpace(existingChannel)) {
+		return strings.TrimSpace(existingChannel)
+	}
+	return ChannelPatch
+}
+
+func splitWindowStrings(window string) (string, string) {
+	parts := strings.Split(window, "-")
+	if len(parts) != 2 {
+		return "", ""
+	}
+	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+}
+
+func replaceAutoMaintenanceAST(doc *yaml.Node, clusterNode *yaml.Node, settings Settings, k3sVersion string) ([]byte, error) {
+	autoNode := findMapValue(clusterNode, "auto_maintenance")
+	if autoNode == nil || autoNode.Kind != yaml.MappingNode {
+		autoNode = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+		setMapValue(clusterNode, "auto_maintenance", autoNode)
+	}
+	applySettingsToAutoMaintenanceNode(autoNode, settings, k3sVersion)
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // findBlockEndLine finds the exclusive 0-indexed line where a YAML mapping
 // block starting at startLine with baseIndent ends, preserving trailing blank
 // lines and comments belonging to the following sibling key.
@@ -226,13 +542,11 @@ func findBlockEndLine(lines []string, startLine, baseIndent int) int {
 			end++
 			continue
 		}
-		indent := leadingSpaces(line)
-		if indent <= baseIndent {
+		if leadingSpaces(line) <= baseIndent {
 			break
 		}
 		end++
 	}
-	// Backtrack over trailing blank lines and comments that belong to the next sibling.
 	for end > startLine+1 {
 		trimmed := strings.TrimSpace(lines[end-1])
 		if trimmed == "" || (strings.HasPrefix(trimmed, "#") && leadingSpaces(lines[end-1]) <= baseIndent) {
@@ -274,72 +588,6 @@ func findClusterInsertLine(lines []string, root *yaml.Node) int {
 	return insert
 }
 
-func renderAutoMaintenanceBlock(settings Settings, baseIndent int) ([]string, error) {
-	wrapper := struct {
-		AutoMaintenance Settings `yaml:"auto_maintenance"`
-	}{
-		AutoMaintenance: settings,
-	}
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(wrapper); err != nil {
-		return nil, err
-	}
-	_ = enc.Close()
-
-	prefix := strings.Repeat(" ", baseIndent)
-	rawLines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
-	out := make([]string, 0, len(rawLines))
-	for _, line := range rawLines {
-		if strings.TrimSpace(line) == "" {
-			out = append(out, "")
-		} else {
-			out = append(out, prefix+line)
-		}
-	}
-	return out, nil
-}
-
-func replaceAutoMaintenanceAST(doc *yaml.Node, clusterNode *yaml.Node, settings Settings) ([]byte, error) {
-	var valDoc yaml.Node
-	rawVal, err := yaml.Marshal(settings)
-	if err != nil {
-		return nil, err
-	}
-	if err := yaml.Unmarshal(rawVal, &valDoc); err != nil {
-		return nil, err
-	}
-	if len(valDoc.Content) == 0 {
-		return nil, errors.New("failed to encode auto_maintenance YAML node")
-	}
-	valNode := valDoc.Content[0]
-
-	replaced := false
-	for i := 0; i+1 < len(clusterNode.Content); i += 2 {
-		if clusterNode.Content[i].Value == "auto_maintenance" {
-			clusterNode.Content[i+1] = valNode
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		clusterNode.Content = append(clusterNode.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "auto_maintenance"},
-			valNode,
-		)
-	}
-
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(doc); err != nil {
-		return nil, err
-	}
-	_ = enc.Close()
-	return buf.Bytes(), nil
-}
-
 func documentMapping(doc *yaml.Node) *yaml.Node {
 	if doc == nil {
 		return nil
@@ -368,6 +616,118 @@ func findMapValue(mapping *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
+func ensureMapNode(mapping *yaml.Node, key string) *yaml.Node {
+	if existing := findMapValue(mapping, key); existing != nil && existing.Kind == yaml.MappingNode {
+		return existing
+	}
+	child := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	setMapValue(mapping, key, child)
+	return child
+}
+
+func setMapValue(mapping *yaml.Node, key string, val *yaml.Node) {
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if mapping.Content[i].Value == key {
+			// Preserve existing inline comments on the value node when replacing scalars/sequences.
+			prev := mapping.Content[i+1]
+			if val.LineComment == "" && prev.LineComment != "" {
+				val.LineComment = prev.LineComment
+			}
+			if val.FootComment == "" && prev.FootComment != "" {
+				val.FootComment = prev.FootComment
+			}
+			mapping.Content[i+1] = val
+			return
+		}
+	}
+	mapping.Content = append(mapping.Content, scalarNode(key, 0), val)
+}
+
+func deleteMapKeys(mapping *yaml.Node, keys ...string) {
+	if mapping == nil || mapping.Kind != yaml.MappingNode || len(keys) == 0 {
+		return
+	}
+	drop := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		drop[k] = true
+	}
+	filtered := make([]*yaml.Node, 0, len(mapping.Content))
+	for i := 0; i+1 < len(mapping.Content); i += 2 {
+		if drop[mapping.Content[i].Value] {
+			continue
+		}
+		filtered = append(filtered, mapping.Content[i], mapping.Content[i+1])
+	}
+	mapping.Content = filtered
+}
+
+func scalarNode(val string, style yaml.Style) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: val, Style: style}
+}
+
+func boolNode(val bool) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(val)}
+}
+
+func intNode(val int) *yaml.Node {
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: strconv.Itoa(val)}
+}
+
+func stringSliceNode(vals []string) *yaml.Node {
+	seq := &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+	if len(vals) == 0 {
+		seq.Style = yaml.FlowStyle
+		return seq
+	}
+	for _, v := range vals {
+		seq.Content = append(seq.Content, scalarNode(v, 0))
+	}
+	return seq
+}
+
+func nodeString(n *yaml.Node) (string, bool, error) {
+	if n == nil || n.Tag == "!!null" {
+		return "", false, nil
+	}
+	if n.Kind != yaml.ScalarNode {
+		return "", false, fmt.Errorf("expected scalar string, got kind %d", n.Kind)
+	}
+	return n.Value, true, nil
+}
+
+func nodeBool(n *yaml.Node) (bool, bool, error) {
+	if n == nil || n.Tag == "!!null" {
+		return false, false, nil
+	}
+	var b bool
+	if err := n.Decode(&b); err != nil {
+		return false, false, err
+	}
+	return b, true, nil
+}
+
+func nodeInt(n *yaml.Node) (int, bool, error) {
+	if n == nil || n.Tag == "!!null" {
+		return 0, false, nil
+	}
+	var v int
+	if err := n.Decode(&v); err != nil {
+		return 0, false, err
+	}
+	return v, true, nil
+}
+
+func nodeStringSlice(n *yaml.Node) ([]string, bool, error) {
+	if n == nil || n.Tag == "!!null" {
+		return nil, false, nil
+	}
+	var out []string
+	if err := n.Decode(&out); err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
+}
+
 func leadingSpaces(s string) int {
 	n := 0
 	for _, r := range s {
@@ -378,184 +738,4 @@ func leadingSpaces(s string) int {
 		}
 	}
 	return n
-}
-
-// UnifiedDiff produces a deterministic unified diff with 3 lines of context
-// between before and after. Returns empty string if before == after.
-func UnifiedDiff(filePath, before, after string) string {
-	if before == after {
-		return ""
-	}
-	a := splitLinesPreserveContent(before)
-	b := splitLinesPreserveContent(after)
-
-	// Trim identical prefix and suffix to keep LCS O(changed^2) fast even on
-	// multi-thousand-line cluster.yml files.
-	prefix := 0
-	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
-		prefix++
-	}
-	suffix := 0
-	for suffix < len(a)-prefix && suffix < len(b)-prefix && a[len(a)-1-suffix] == b[len(b)-1-suffix] {
-		suffix++
-	}
-
-	type diffOp struct {
-		kind byte // ' ', '-', '+'
-		line string
-	}
-	ops := make([]diffOp, 0, len(a)+len(b))
-	for i := 0; i < prefix; i++ {
-		ops = append(ops, diffOp{kind: ' ', line: a[i]})
-	}
-
-	midA := a[prefix : len(a)-suffix]
-	midB := b[prefix : len(b)-suffix]
-	ops = append(ops, lcsDiffOps(midA, midB, func(k byte, l string) diffOp {
-		return diffOp{kind: k, line: l}
-	})...)
-
-	for i := len(a) - suffix; i < len(a); i++ {
-		ops = append(ops, diffOp{kind: ' ', line: a[i]})
-	}
-
-	// Build unified diff hunks with 3 lines of context.
-	const ctxLines = 3
-	type hunkRange struct{ start, end int }
-	var ranges []hunkRange
-	for i, op := range ops {
-		if op.kind == ' ' {
-			continue
-		}
-		s := i - ctxLines
-		if s < 0 {
-			s = 0
-		}
-		e := i + ctxLines + 1
-		if e > len(ops) {
-			e = len(ops)
-		}
-		if len(ranges) > 0 && s <= ranges[len(ranges)-1].end {
-			if e > ranges[len(ranges)-1].end {
-				ranges[len(ranges)-1].end = e
-			}
-		} else {
-			ranges = append(ranges, hunkRange{start: s, end: e})
-		}
-	}
-	if len(ranges) == 0 {
-		return ""
-	}
-
-	cleanPath := strings.TrimPrefix(strings.TrimSpace(filePath), "/")
-	if cleanPath == "" {
-		cleanPath = DefaultConfigPath
-	}
-	var out strings.Builder
-	fmt.Fprintf(&out, "--- a/%s\n+++ b/%s\n", cleanPath, cleanPath)
-	for _, r := range ranges {
-		oldStart, newStart := 1, 1
-		for i := 0; i < r.start; i++ {
-			if ops[i].kind != '+' {
-				oldStart++
-			}
-			if ops[i].kind != '-' {
-				newStart++
-			}
-		}
-		oldCount, newCount := 0, 0
-		for i := r.start; i < r.end; i++ {
-			if ops[i].kind != '+' {
-				oldCount++
-			}
-			if ops[i].kind != '-' {
-				newCount++
-			}
-		}
-		fmt.Fprintf(&out, "@@ -%d,%d +%d,%d @@\n", oldStart, oldCount, newStart, newCount)
-		for i := r.start; i < r.end; i++ {
-			out.WriteByte(ops[i].kind)
-			out.WriteString(ops[i].line)
-			out.WriteByte('\n')
-		}
-	}
-	return out.String()
-}
-
-func splitLinesPreserveContent(s string) []string {
-	if s == "" {
-		return nil
-	}
-	normalized := strings.ReplaceAll(s, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	return lines
-}
-
-func lcsDiffOps[T any](a, b []string, makeOp func(byte, string) T) []T {
-	m, n := len(a), len(b)
-	if m == 0 {
-		res := make([]T, 0, n)
-		for _, l := range b {
-			res = append(res, makeOp('+', l))
-		}
-		return res
-	}
-	if n == 0 {
-		res := make([]T, 0, m)
-		for _, l := range a {
-			res = append(res, makeOp('-', l))
-		}
-		return res
-	}
-	// Bound DP table size for pathological huge diffs.
-	if m*n > 250000 {
-		res := make([]T, 0, m+n)
-		for _, l := range a {
-			res = append(res, makeOp('-', l))
-		}
-		for _, l := range b {
-			res = append(res, makeOp('+', l))
-		}
-		return res
-	}
-	dp := make([][]int, m+1)
-	for i := range dp {
-		dp[i] = make([]int, n+1)
-	}
-	for i := m - 1; i >= 0; i-- {
-		for j := n - 1; j >= 0; j-- {
-			if a[i] == b[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
-			} else {
-				dp[i][j] = dp[i][j+1]
-			}
-		}
-	}
-	res := make([]T, 0, m+n)
-	i, j := 0, 0
-	for i < m && j < n {
-		if a[i] == b[j] {
-			res = append(res, makeOp(' ', a[i]))
-			i++
-			j++
-		} else if dp[i+1][j] >= dp[i][j+1] {
-			res = append(res, makeOp('-', a[i]))
-			i++
-		} else {
-			res = append(res, makeOp('+', b[j]))
-			j++
-		}
-	}
-	for ; i < m; i++ {
-		res = append(res, makeOp('-', a[i]))
-	}
-	for ; j < n; j++ {
-		res = append(res, makeOp('+', b[j]))
-	}
-	return res
 }

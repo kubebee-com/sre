@@ -303,13 +303,17 @@ func NormalizeAndValidate(in Settings) (Settings, error) {
 
 	out.OSUpdates.LockReleaseDelay = strings.TrimSpace(in.OSUpdates.LockReleaseDelay)
 	if out.OSUpdates.LockReleaseDelay == "" {
-		addErr("os_updates.lock_release_delay", "must be a Go duration between 0s and 4h (e.g. 30m)")
+		addErr("os_updates.lock_release_delay", "must be a whole-unit duration between 0s and 4h (e.g. 10m, 30m, 1h)")
 	} else {
 		d, err := time.ParseDuration(out.OSUpdates.LockReleaseDelay)
 		if err != nil {
 			addErr("os_updates.lock_release_delay", fmt.Sprintf("invalid duration %q", out.OSUpdates.LockReleaseDelay))
 		} else if d < 0 || d > MaxLockReleaseDelay {
 			addErr("os_updates.lock_release_delay", fmt.Sprintf("must be between 0s and %s", MaxLockReleaseDelay))
+		} else if d%time.Second != 0 {
+			addErr("os_updates.lock_release_delay", "must be a whole number of seconds, minutes, or hours (e.g. 10m, 30m, 1h)")
+		} else {
+			out.OSUpdates.LockReleaseDelay = formatCanonicalDuration(d, out.OSUpdates.LockReleaseDelay)
 		}
 	}
 
@@ -440,8 +444,8 @@ func nextWindowForDays(now time.Time, loc *time.Location, days []string, startMi
 	}
 
 	localNow := now.In(loc)
-	durMinutes := windowDurationMinutes(startMin, endMin)
 	baseDate := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	overnight := endMin < startMin
 
 	// Start at offset -1 to catch an overnight window that began yesterday and is still active.
 	for offset := -1; offset <= 8; offset++ {
@@ -450,8 +454,15 @@ func nextWindowForDays(now time.Time, loc *time.Location, days []string, startMi
 		if !ok {
 			continue
 		}
-		startLocal := time.Date(dayDate.Year(), dayDate.Month(), dayDate.Day(), startMin/60, startMin%60, 0, 0, loc)
-		endLocal := startLocal.Add(time.Duration(durMinutes) * time.Minute)
+		startLocal := resolveLocalWallClock(dayDate, startMin, loc)
+		endDate := dayDate
+		if overnight {
+			endDate = dayDate.AddDate(0, 0, 1)
+		}
+		endLocal := resolveLocalWallClock(endDate, endMin, loc)
+		if !endLocal.After(startLocal) {
+			continue
+		}
 		if !endLocal.After(localNow) {
 			continue
 		}
@@ -469,6 +480,76 @@ func nextWindowForDays(now time.Time, loc *time.Location, days []string, startMi
 		}
 	}
 	return WindowSchedule{Enabled: true}
+}
+
+// resolveLocalWallClock builds a wall-clock timestamp on dayDate at minuteOfDay
+// in loc. If minuteOfDay falls inside a DST spring-forward gap (where Go's
+// time.Date rolls backward to the pre-transition hour), it advances forward to
+// the first valid local instant at or after the transition.
+func resolveLocalWallClock(dayDate time.Time, minuteOfDay int, loc *time.Location) time.Time {
+	cand := time.Date(dayDate.Year(), dayDate.Month(), dayDate.Day(), minuteOfDay/60, minuteOfDay%60, 0, 0, loc)
+	if cand.Year() == dayDate.Year() && cand.Month() == dayDate.Month() && cand.Day() == dayDate.Day() &&
+		cand.Hour()*60+cand.Minute() == minuteOfDay {
+		return cand
+	}
+	// Advance in 1-minute steps from cand (at most 120 minutes) to land at the
+	// exact start of the post-gap local clock time (e.g. 03:00 PDT for 02:00).
+	for step := 1; step <= 120; step++ {
+		next := cand.Add(time.Duration(step) * time.Minute)
+		if next.Year() == dayDate.Year() && next.Month() == dayDate.Month() && next.Day() == dayDate.Day() &&
+			next.Hour()*60+next.Minute() >= minuteOfDay {
+			return next
+		}
+	}
+	return cand
+}
+
+// formatCanonicalDuration formats a non-negative whole-second duration using
+// single-unit Go/kured tokens matching ^[0-9]+(s|m|h)$ (e.g. 0s, 10m, 90m, 2h).
+func formatCanonicalDuration(d time.Duration, raw string) string {
+	if d == 0 {
+		return "0s"
+	}
+	// Preserve caller's preferred single unit if it is already canonical (e.g. 60m vs 1h).
+	trimmed := strings.TrimSpace(raw)
+	if d%time.Hour == 0 && strings.HasSuffix(trimmed, "h") && !strings.ContainsAny(trimmed, ".ms") {
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	}
+	if d%time.Minute == 0 && strings.HasSuffix(trimmed, "m") && !strings.ContainsAny(trimmed, ".hs") {
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	}
+	if d%time.Second == 0 && strings.HasSuffix(trimmed, "s") && !strings.ContainsAny(trimmed, ".hm") {
+		return fmt.Sprintf("%ds", int(d/time.Second))
+	}
+	if d%time.Hour == 0 {
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	}
+	if d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	}
+	return fmt.Sprintf("%ds", int(d/time.Second))
+}
+
+// BuildAlertFilterRegexp builds the canonical kured alertFilterRegexp matching
+// the enabled safety gates and always preserving AutoRebootDisabled.
+func BuildAlertFilterRegexp(g SafetyGatesSettings) string {
+	alerts := []string{"AutoRebootDisabled"}
+	if g.RequireVaultUnsealed {
+		alerts = append(alerts, "VaultNotReady")
+	}
+	if g.RequireLonghornReady {
+		alerts = append(alerts, "LonghornInstanceManagerNotReady")
+	}
+	if g.RequireCNPGHealthy {
+		alerts = append(alerts, "CNPGInstanceNotReady")
+	}
+	if g.RequireNodesReady {
+		alerts = append(alerts, "KubeNodeNotReady")
+	}
+	if g.AbortOnCriticalAlerts {
+		alerts = append(alerts, "AutoMaintenanceCriticalAlertFiring")
+	}
+	return "^(" + strings.Join(alerts, "|") + ")$"
 }
 
 func parseClockMinutes(raw string) (int, bool) {

@@ -67,7 +67,7 @@ type Service struct {
 // Returns (nil, nil) when no maintenance configuration is present.
 func NewServiceFromEnv(base *Config, cluster ClusterStatusProvider, httpClient *http.Client) (*Service, error) {
 	var effective Config
-	configured := base != nil
+	configured := base != nil || cluster != nil
 	if base != nil {
 		effective = *base
 	}
@@ -231,30 +231,36 @@ func (s *Service) GetSettings(ctx context.Context) (SettingsResponse, error) {
 // K3s version comparisons, and next maintenance windows.
 func (s *Service) GetStatus(ctx context.Context) (StatusSnapshot, error) {
 	now := s.currentTime()
-	settings := DefaultSettings()
-	configuredK3s := ""
-	gitopsSource := SourceUnconfigured
-
-	if s != nil && s.GitOps != nil {
-		file, err := s.GitOps.ReadConfig(ctx)
-		if err != nil {
-			gitopsSource = SourceUnavailable
-		} else if parsed, pErr := ParseClusterConfigYAML(file.Content); pErr != nil {
-			gitopsSource = SourceUnavailable
-		} else {
-			settings = parsed.Settings
-			configuredK3s = parsed.K3sVersion
-			gitopsSource = SourceOK
-		}
-	}
-
 	var (
 		wg            sync.WaitGroup
+		settings      = DefaultSettings()
+		configuredK3s = ""
+		gitopsSource  = SourceUnconfigured
 		clusterSnap   *ClusterSnapshot
 		clusterSource = SourceUnconfigured
 		alerts        []ActiveAlert
 		alertSource   = SourceUnconfigured
 	)
+
+	if s != nil && s.GitOps != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			file, err := s.GitOps.ReadConfig(ctx)
+			if err != nil {
+				gitopsSource = SourceUnavailable
+				return
+			}
+			parsed, pErr := ParseClusterConfigYAML(file.Content)
+			if pErr != nil {
+				gitopsSource = SourceUnavailable
+				return
+			}
+			settings = parsed.Settings
+			configuredK3s = parsed.K3sVersion
+			gitopsSource = SourceOK
+		}()
+	}
 
 	if s != nil && s.Cluster != nil {
 		wg.Add(1)

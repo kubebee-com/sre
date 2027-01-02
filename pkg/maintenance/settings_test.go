@@ -49,6 +49,17 @@ func TestNormalizeAndValidateCanonicalizesAndChecksEdgeCases(t *testing.T) {
 		t.Fatalf("expected lowercased k3s fields, got %+v", got.K3sUpgrade)
 	}
 
+	// Compound durations canonicalize to single-unit myk3s-compatible tokens.
+	compound := DefaultSettings()
+	compound.OSUpdates.LockReleaseDelay = "1h30m"
+	gotCompound, err := NormalizeAndValidate(compound)
+	if err != nil {
+		t.Fatalf("NormalizeAndValidate(1h30m) error = %v", err)
+	}
+	if gotCompound.OSUpdates.LockReleaseDelay != "90m" {
+		t.Fatalf("expected 1h30m canonicalized to 90m, got %q", gotCompound.OSUpdates.LockReleaseDelay)
+	}
+
 	// Empty reboot_days is allowed when auto_reboot_enabled is false.
 	disabledReboot := DefaultSettings()
 	disabledReboot.OSUpdates.AutoRebootEnabled = false
@@ -117,6 +128,11 @@ func TestNormalizeAndValidateRejectsInvalidFields(t *testing.T) {
 		{
 			name:      "excessive lock_release_delay",
 			mutate:    func(s *Settings) { s.OSUpdates.LockReleaseDelay = "5h" },
+			wantField: "os_updates.lock_release_delay",
+		},
+		{
+			name:      "sub-second lock_release_delay rejected",
+			mutate:    func(s *Settings) { s.OSUpdates.LockReleaseDelay = "500ms" },
 			wantField: "os_updates.lock_release_delay",
 		},
 		{
@@ -231,6 +247,34 @@ func TestComputeNextWindowsHandlesActiveFutureAndOvernight(t *testing.T) {
 	}
 }
 
+func TestComputeNextWindowsHandlesDSTTransitionsAccurately(t *testing.T) {
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Spring forward: Sunday 2027-03-14 02:00 PST jumps directly to 03:00 PDT.
+	// A 02:00-06:00 window must start at 03:00 PDT (not 01:00 PST!) and end at 06:00 PDT.
+	s := DefaultSettings()
+	s.OSUpdates.StartTime = "02:00"
+	s.OSUpdates.EndTime = "06:00"
+	satBeforeSpring := time.Date(2027, 3, 13, 18, 0, 0, 0, loc)
+	wSpring := ComputeNextWindows(s, satBeforeSpring)
+	if wSpring.OSReboot.LocalStart != "2027-03-14 03:00 PDT" || wSpring.OSReboot.LocalEnd != "2027-03-14 06:00 PDT" {
+		t.Fatalf("spring-forward DST window wrong: got %s -> %s", wSpring.OSReboot.LocalStart, wSpring.OSReboot.LocalEnd)
+	}
+
+	// Fall back: Sunday 2027-11-07 clocks repeat 01:00-02:00.
+	// A 01:00-05:00 window must end at 05:00 PST (not 04:00 PST).
+	s.OSUpdates.StartTime = "01:00"
+	s.OSUpdates.EndTime = "05:00"
+	satBeforeFall := time.Date(2027, 11, 6, 18, 0, 0, 0, loc)
+	wFall := ComputeNextWindows(s, satBeforeFall)
+	if wFall.OSReboot.LocalEnd != "2027-11-07 05:00 PST" {
+		t.Fatalf("fall-back DST window wrong: got %s -> %s", wFall.OSReboot.LocalStart, wFall.OSReboot.LocalEnd)
+	}
+}
+
 func TestPatchClusterConfigYAMLPreservesCommentsAndProducesSurgicalDiff(t *testing.T) {
 	initial := `# Top-level cluster config comment
 cluster:
@@ -331,15 +375,154 @@ cluster:
 		t.Fatalf("trailing sibling lost after in-place update:\n%s", updated2Str)
 	}
 	diff2 := UnifiedDiff(DefaultConfigPath, withFollowingSibling, updated2Str)
-	if !strings.Contains(diff2, "-      lock_release_delay: 30m") || !strings.Contains(diff2, "+      lock_release_delay: 45m") {
+	if !strings.Contains(diff2, `-        lock_release_delay: "30m"`) || !strings.Contains(diff2, `+        lock_release_delay: "45m"`) {
 		t.Fatalf("expected surgical lock_release_delay diff, got:\n%s", diff2)
 	}
-	if !strings.Contains(diff2, "-      require_cnpg_healthy: true") || !strings.Contains(diff2, "+      require_cnpg_healthy: false") {
+	if !strings.Contains(diff2, "-      cnpg_instance_not_ready: true") || !strings.Contains(diff2, "+      cnpg_instance_not_ready: false") {
 		t.Fatalf("expected surgical safety_gates diff, got:\n%s", diff2)
+	}
+	if !strings.Contains(diff2, `+      alert_filter_regexp: "^(AutoRebootDisabled|VaultNotReady|LonghornInstanceManagerNotReady|KubeNodeNotReady|AutoMaintenanceCriticalAlertFiring)$"`) {
+		t.Fatalf("expected synchronized alert_filter_regexp update in diff, got:\n%s", diff2)
 	}
 
 	// 5. Reject empty or non-cluster YAML.
 	if _, _, err := PatchClusterConfigYAML([]byte("other:\n  key: val\n"), desired); err == nil {
 		t.Fatal("expected error for YAML missing cluster root")
+	}
+}
+
+func TestPatchClusterConfigYAMLMatchesCanonicalMyk3sSchemaAndPreservesExtraFields(t *testing.T) {
+	canonicalClusterYAML := `# Top-level header
+cluster:
+  system:
+    timezone: "America/Los_Angeles"
+    primary_dns_name: n.kubeb.com
+
+  # Centralized Auto-Maintenance Policy
+  auto_maintenance:
+    timezone: "America/Los_Angeles"
+    os_updates:
+      # Deterministic host OS & CVE patching via unattended-upgrades.
+      enabled: true
+      cadence: "weekly"
+      weekly_day: "Sun"
+      upgrade_time: "01:00"
+      security_only: true
+      remove_unused_dependencies: true
+      remove_unused_kernel_packages: true
+      unattended_automatic_reboot: false
+      reboot:
+        enabled: true
+        suspended: false
+        period: "5m"
+        lock_release_delay: "10m"
+        drain_timeout: "45m"
+        days:
+          - su
+        start_time: "02:00"
+        end_time: "06:00"
+        prometheus_url: "http://monitoring-prometheus.monitoring.svc.cluster.local:9090"
+    k3s_upgrade:
+      enabled: true
+      suspended: false
+      channel: "v1.35"
+      approval_mode: "pr"
+      days:
+        - su
+      start_time: "03:00"
+      end_time: "06:00"
+      concurrency: 1
+      post_complete_delay: "5m"
+    safety_gates:
+      vault_not_ready: true
+      longhorn_instance_manager_not_ready: true
+      cnpg_instance_not_ready: true
+      kube_node_not_ready: true
+      abort_on_critical_alerts: true
+      alert_filter_regexp: "^(AutoRebootDisabled|VaultNotReady|LonghornInstanceManagerNotReady|CNPGInstanceNotReady|KubeNodeNotReady|AutoMaintenanceCriticalAlertFiring)$"
+
+  k3s:
+    version: "v1.35.6+k3s1"
+`
+
+	// 1. Parse canonical myk3s nested schema accurately.
+	meta, err := ParseClusterConfigYAML([]byte(canonicalClusterYAML))
+	if err != nil {
+		t.Fatalf("ParseClusterConfigYAML() error = %v", err)
+	}
+	if !meta.HasAutoMaintenance || !meta.IsCanonicalSchema {
+		t.Fatalf("expected canonical auto_maintenance detected, got %+v", meta)
+	}
+	if meta.Settings.OSUpdates.LockReleaseDelay != "10m" ||
+		meta.Settings.OSUpdates.StartTime != "02:00" ||
+		meta.Settings.OSUpdates.EndTime != "06:00" ||
+		meta.Settings.OSUpdates.TimeZone != "America/Los_Angeles" ||
+		meta.Settings.K3sUpgrade.Channel != ChannelPatch ||
+		meta.Settings.K3sUpgrade.Day != "su" ||
+		meta.Settings.K3sUpgrade.Window != "03:00-06:00" ||
+		meta.Settings.K3sUpgrade.ApprovalMode != ApprovalModePR {
+		t.Fatalf("canonical parse mismatch: %+v", meta.Settings)
+	}
+
+	// 2. Patching identical settings is a strict no-op.
+	noop, changed, err := PatchClusterConfigYAML([]byte(canonicalClusterYAML), meta.Settings)
+	if err != nil {
+		t.Fatalf("PatchClusterConfigYAML(noop) error = %v", err)
+	}
+	if changed || string(noop) != canonicalClusterYAML {
+		t.Fatalf("expected strict no-op on identical canonical YAML; diff:\n%s", UnifiedDiff(DefaultConfigPath, canonicalClusterYAML, string(noop)))
+	}
+
+	// 3. Updating settings preserves all Ansible/kured/system-upgrade fields, comments,
+	//    minor-pinned channel, hyphenated approval_mode, quoted HH:MM times, and synced alert_filter_regexp.
+	next := meta.Settings
+	next.OSUpdates.StartTime = "22:00"
+	next.OSUpdates.EndTime = "23:59"
+	next.OSUpdates.LockReleaseDelay = "15m"
+	next.OSUpdates.RebootDays = []string{"su", "we"}
+	next.K3sUpgrade.Enabled = false
+	next.K3sUpgrade.ApprovalMode = ApprovalModePatchCVE
+	next.SafetyGates.RequireCNPGHealthy = false
+
+	patched, changed, err := PatchClusterConfigYAML([]byte(canonicalClusterYAML), next)
+	if err != nil {
+		t.Fatalf("PatchClusterConfigYAML(update) error = %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	patchedStr := string(patched)
+	for _, mustKeep := range []string{
+		`cadence: "weekly"`,
+		`weekly_day: "Sun"`,
+		`upgrade_time: "01:00"`,
+		`security_only: true`,
+		`remove_unused_dependencies: true`,
+		`remove_unused_kernel_packages: true`,
+		`unattended_automatic_reboot: false`,
+		`period: "5m"`,
+		`drain_timeout: "45m"`,
+		`prometheus_url: "http://monitoring-prometheus.monitoring.svc.cluster.local:9090"`,
+		`post_complete_delay: "5m"`,
+		`# Deterministic host OS & CVE patching via unattended-upgrades.`,
+		`channel: "v1.35"`,
+		`approval_mode: "auto-merge-patch-cve"`,
+		`start_time: "22:00"`,
+		`end_time: "23:59"`,
+		`suspended: true`,
+		`alert_filter_regexp: "^(AutoRebootDisabled|VaultNotReady|LonghornInstanceManagerNotReady|KubeNodeNotReady|AutoMaintenanceCriticalAlertFiring)$"`,
+	} {
+		if !strings.Contains(patchedStr, mustKeep) {
+			t.Fatalf("expected %q in patched canonical YAML:\n%s", mustKeep, patchedStr)
+		}
+	}
+
+	// 4. Round-trip parse matches next exactly.
+	reparsed, err := ParseClusterConfigYAML(patched)
+	if err != nil {
+		t.Fatalf("reparse failed: %v", err)
+	}
+	if !EqualSettings(reparsed.Settings, next) {
+		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", reparsed.Settings, next)
 	}
 }

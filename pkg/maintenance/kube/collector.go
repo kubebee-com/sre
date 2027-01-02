@@ -29,6 +29,8 @@ const (
 	KuredLockAnnotation = "weave.works/kured-node-lock"
 	// KuredRebootNeededAnnotation marks nodes pending a reboot.
 	KuredRebootNeededAnnotation = "weave.works/kured-reboot-needed"
+	// KuredRebootTaintKey is the PreferNoSchedule taint applied by Kured during node drain/reboot.
+	KuredRebootTaintKey = "weave.works/kured-node-reboot"
 	// KubebeeRebootRequiredAnnotation is Kubebee's node annotation for pending OS reboots.
 	KubebeeRebootRequiredAnnotation = "sre.kubebee.com/reboot-required"
 	// NodeRebootRequiredAnnotation is an alternate node annotation for pending reboots.
@@ -113,7 +115,7 @@ func (c *Collector) CollectClusterStatus(ctx context.Context) (maintenance.Clust
 	if err != nil {
 		return maintenance.ClusterSnapshot{}, err
 	}
-	longhornHealth, err := c.collectLonghornHealth(ctx)
+	longhornHealth, err := c.collectLonghornHealth(ctx, nodes)
 	if err != nil {
 		return maintenance.ClusterSnapshot{}, err
 	}
@@ -195,7 +197,14 @@ func inspectNode(node *corev1.Node, now time.Time, kuredLockHolder string) maint
 
 	inMaint, stuckDrain, _, reason := scanner.EvaluateNodeMaintenance(node, now)
 	kuredAnn := strings.TrimSpace(node.Annotations[scanner.KuredRebootAnnotation])
-	rebootInProgress := kuredAnn != "" || (kuredLockHolder != "" && kuredLockHolder == node.Name)
+	hasKuredTaint := false
+	for _, taint := range node.Spec.Taints {
+		if taint.Key == KuredRebootTaintKey {
+			hasKuredTaint = true
+			break
+		}
+	}
+	rebootInProgress := kuredAnn != "" || hasKuredTaint || (kuredLockHolder != "" && kuredLockHolder == node.Name)
 	rebootRequired := isRebootRequiredNode(node)
 	if rebootInProgress && reason == "" {
 		reason = "Kured reboot lock held by node"
@@ -278,13 +287,16 @@ func (c *Collector) collectVaultHealth(ctx context.Context) (*maintenance.Worklo
 	return health, nil
 }
 
-func (c *Collector) collectLonghornHealth(ctx context.Context) (*maintenance.WorkloadHealth, error) {
+func (c *Collector) collectLonghornHealth(ctx context.Context, nodes []maintenance.NodeStatus) (*maintenance.WorkloadHealth, error) {
 	pods, err := c.client.CoreV1().Pods(c.opts.LonghornNamespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("list longhorn pods: %w", err)
 	}
 	health := &maintenance.WorkloadHealth{}
 	var notReady []string
+	seenInstanceManagerWithNode := false
+	seenInstanceManagerNodes := make(map[string]bool)
+
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if pod.Status.Phase == corev1.PodSucceeded {
@@ -294,22 +306,62 @@ func (c *Collector) collectLonghornHealth(ctx context.Context) (*maintenance.Wor
 			continue
 		}
 		health.PodsTotal++
-		if podIsReady(pod) {
+		ready := podIsReady(pod)
+		if ready {
 			health.PodsReady++
 		} else {
 			notReady = append(notReady, pod.Name)
 		}
+		if isLonghornInstanceManagerPod(pod) && strings.TrimSpace(pod.Spec.NodeName) != "" {
+			seenInstanceManagerWithNode = true
+			seenInstanceManagerNodes[strings.TrimSpace(pod.Spec.NodeName)] = true
+		}
 	}
+
+	var missingIMNodes []string
+	if seenInstanceManagerWithNode && len(nodes) > 0 {
+		for _, n := range nodes {
+			if !seenInstanceManagerNodes[n.Name] {
+				missingIMNodes = append(missingIMNodes, n.Name)
+			}
+		}
+		if len(missingIMNodes) > 0 {
+			sort.Strings(missingIMNodes)
+			// Account for nodes lacking any instance-manager pod so gate fails closed.
+			health.PodsTotal += len(missingIMNodes)
+		}
+	}
+
+	var details []string
 	if len(notReady) > 0 {
 		sort.Strings(notReady)
-		health.Detail = fmt.Sprintf("%d/%d Longhorn pods ready; not ready: %s", health.PodsReady, health.PodsTotal, strings.Join(notReady, ", "))
+		details = append(details, fmt.Sprintf("%d/%d Longhorn pods ready; not ready: %s", health.PodsReady, health.PodsTotal, strings.Join(notReady, ", ")))
+	}
+	if len(missingIMNodes) > 0 {
+		details = append(details, fmt.Sprintf("missing ready instance-manager on node(s): %s", strings.Join(missingIMNodes, ", ")))
+	}
+	if len(details) > 0 {
+		health.Detail = strings.Join(details, "; ")
 	}
 	return health, nil
+}
+
+func isLonghornInstanceManagerPod(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(pod.Labels["longhorn.io/component"]), "instance-manager") {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(pod.Name), "instance-manager-")
 }
 
 func isLonghornCorePod(pod *corev1.Pod) bool {
 	if pod == nil {
 		return false
+	}
+	if isLonghornInstanceManagerPod(pod) {
+		return true
 	}
 	app := strings.ToLower(strings.TrimSpace(pod.Labels["app"]))
 	switch app {

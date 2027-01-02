@@ -331,21 +331,35 @@ func classifyBlockingAlert(a ActiveAlert, gates SafetyGatesSettings) (string, bo
 	name := strings.ToLower(strings.TrimSpace(a.Name))
 	ns := strings.ToLower(strings.TrimSpace(a.Namespace))
 	sev := strings.ToLower(strings.TrimSpace(a.Severity))
+	isMaintenanceGate := strings.EqualFold(strings.TrimSpace(a.Labels["maintenance_gate"]), "true")
+
+	// Ignore dead-man switches and the intentional AutoRebootDisabled pause signal.
+	switch name {
+	case "watchdog", "infoinhibitor", "autorebootdisabled":
+		return "", false
+	case "automaintenancecriticalalertfiring":
+		if gates.AbortOnCriticalAlerts {
+			return "critical_alerts_clear", true
+		}
+		return "", false
+	}
+
+	isSevere := sev == "critical" || sev == "error" || sev == "page" || isMaintenanceGate
 
 	switch {
-	case strings.Contains(name, "vault") || ns == "vault":
-		if gates.RequireVaultUnsealed && (sev == "critical" || sev == "error" || sev == "page" || strings.Contains(name, "sealed") || strings.Contains(name, "down")) {
+	case name == "vaultnotready" || strings.Contains(name, "vault") || ns == "vault":
+		if gates.RequireVaultUnsealed && (isSevere || strings.Contains(name, "sealed") || strings.Contains(name, "down") || strings.Contains(name, "notready")) {
 			return "vault_unsealed", true
 		}
-	case strings.Contains(name, "longhorn") || ns == "longhorn-system":
-		if gates.RequireLonghornReady && (sev == "critical" || sev == "error" || sev == "page" || strings.Contains(name, "degraded") || strings.Contains(name, "faulted") || strings.Contains(name, "down")) {
+	case name == "longhorninstancemanagernotready" || strings.Contains(name, "longhorn") || ns == "longhorn-system":
+		if gates.RequireLonghornReady && (isSevere || strings.Contains(name, "degraded") || strings.Contains(name, "faulted") || strings.Contains(name, "down") || strings.Contains(name, "notready")) {
 			return "longhorn_ready", true
 		}
-	case strings.Contains(name, "cnpg") || strings.Contains(name, "cloudnativepg") || strings.Contains(name, "postgres"):
-		if gates.RequireCNPGHealthy && (sev == "critical" || sev == "error" || sev == "page" || strings.Contains(name, "down") || strings.Contains(name, "unhealthy")) {
+	case name == "cnpginstancenotready" || strings.Contains(name, "cnpg") || strings.Contains(name, "cloudnativepg") || strings.Contains(name, "postgres"):
+		if gates.RequireCNPGHealthy && (isSevere || strings.Contains(name, "down") || strings.Contains(name, "unhealthy") || strings.Contains(name, "notready")) {
 			return "cnpg_healthy", true
 		}
-	case strings.Contains(name, "nodenotready") || strings.Contains(name, "kubenodenotready") || strings.Contains(name, "nodepressure"):
+	case name == "kubenodenotready" || strings.Contains(name, "nodenotready") || strings.Contains(name, "nodepressure"):
 		if gates.RequireNodesReady {
 			return "nodes_ready", true
 		}

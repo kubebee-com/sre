@@ -426,16 +426,20 @@ func (c *GitHubGitOpsClient) ApplyConfigPR(ctx context.Context, req ApplyPRReque
 		return PullRequestInfo{}, err
 	}
 
-	branchExisted, err := c.ensureBranch(ctx, token, req.BaseBranch, req.Branch)
+	branchExisted, err := c.ensureBranch(ctx, token, req.BaseBranch, req.Branch, existingPR == nil)
 	if err != nil {
 		return PullRequestInfo{}, err
 	}
 
-	// If the branch already existed, read the branch's current file SHA so the
-	// commit updates cleanly without spurious 409s against the branch tip.
+	// If an open PR branch already existed, read the branch's current file SHA so
+	// the commit updates cleanly without spurious 409s against the branch tip.
 	fileSHA := req.BaseFileSHA
-	if branchExisted {
-		if branchFile, rErr := c.readFileAtRef(ctx, req.FilePath, req.Branch); rErr == nil && branchFile.SHA != "" {
+	if branchExisted && existingPR != nil {
+		branchFile, rErr := c.readFileAtRef(ctx, req.FilePath, req.Branch)
+		if rErr != nil {
+			return PullRequestInfo{}, fmt.Errorf("read current file SHA on open PR branch %s: %w", req.Branch, rErr)
+		}
+		if branchFile.SHA != "" {
 			fileSHA = branchFile.SHA
 		}
 	}
@@ -462,7 +466,7 @@ func (c *GitHubGitOpsClient) ApplyConfigPR(ctx context.Context, req ApplyPRReque
 	return pr, nil
 }
 
-func (c *GitHubGitOpsClient) ensureBranch(ctx context.Context, token, baseBranch, branch string) (bool, error) {
+func (c *GitHubGitOpsClient) ensureBranch(ctx context.Context, token, baseBranch, branch string, resetIfStale bool) (bool, error) {
 	// Check if feature branch already exists.
 	branchRefURL := fmt.Sprintf("%s/repos/%s/%s/git/ref/heads/%s",
 		c.apiBaseURL, url.PathEscape(c.owner), url.PathEscape(c.repo), escapeRepoFilePath(branch))
@@ -471,36 +475,43 @@ func (c *GitHubGitOpsClient) ensureBranch(ctx context.Context, token, baseBranch
 		return false, err
 	}
 	if status == http.StatusOK {
-		return true, nil
+		if !resetIfStale {
+			return true, nil
+		}
+		// No open PR exists for this branch (e.g. previous PR was merged or closed
+		// without deleting the branch); reset it cleanly to current baseBranch HEAD.
+		baseSHA, err := c.resolveBranchHeadSHA(ctx, token, baseBranch)
+		if err != nil {
+			return false, err
+		}
+		updateRefURL := fmt.Sprintf("%s/repos/%s/%s/git/refs/heads/%s",
+			c.apiBaseURL, url.PathEscape(c.owner), url.PathEscape(c.repo), escapeRepoFilePath(branch))
+		_, patchStatus, err := c.doJSON(ctx, http.MethodPatch, updateRefURL, token, map[string]any{
+			"sha":   baseSHA,
+			"force": true,
+		})
+		if err != nil {
+			return false, err
+		}
+		if patchStatus < 200 || patchStatus >= 300 {
+			return false, fmt.Errorf("reset stale branch %s HTTP %d: %w", branch, patchStatus, ErrUnavailable)
+		}
+		return false, nil
 	}
 	if status != http.StatusNotFound {
 		return false, fmt.Errorf("check branch %s HTTP %d: %w", branch, status, ErrUnavailable)
 	}
 
-	// Read base branch HEAD SHA.
-	baseRefURL := fmt.Sprintf("%s/repos/%s/%s/git/ref/heads/%s",
-		c.apiBaseURL, url.PathEscape(c.owner), url.PathEscape(c.repo), escapeRepoFilePath(baseBranch))
-	baseBody, baseStatus, err := c.doJSON(ctx, http.MethodGet, baseRefURL, token, nil)
+	baseSHA, err := c.resolveBranchHeadSHA(ctx, token, baseBranch)
 	if err != nil {
 		return false, err
-	}
-	if baseStatus != http.StatusOK {
-		return false, fmt.Errorf("resolve base branch %s HTTP %d: %w", baseBranch, baseStatus, ErrUnavailable)
-	}
-	var refPayload struct {
-		Object struct {
-			SHA string `json:"sha"`
-		} `json:"object"`
-	}
-	if err := json.Unmarshal(baseBody, &refPayload); err != nil || strings.TrimSpace(refPayload.Object.SHA) == "" {
-		return false, fmt.Errorf("invalid base branch ref payload for %s", baseBranch)
 	}
 
 	createRefURL := fmt.Sprintf("%s/repos/%s/%s/git/refs",
 		c.apiBaseURL, url.PathEscape(c.owner), url.PathEscape(c.repo))
 	_, createStatus, err := c.doJSON(ctx, http.MethodPost, createRefURL, token, map[string]string{
 		"ref": "refs/heads/" + branch,
-		"sha": refPayload.Object.SHA,
+		"sha": baseSHA,
 	})
 	if err != nil {
 		return false, err
@@ -513,6 +524,27 @@ func (c *GitHubGitOpsClient) ensureBranch(ctx context.Context, token, baseBranch
 		return false, fmt.Errorf("create branch %s HTTP %d: %w", branch, createStatus, ErrUnavailable)
 	}
 	return false, nil
+}
+
+func (c *GitHubGitOpsClient) resolveBranchHeadSHA(ctx context.Context, token, branch string) (string, error) {
+	baseRefURL := fmt.Sprintf("%s/repos/%s/%s/git/ref/heads/%s",
+		c.apiBaseURL, url.PathEscape(c.owner), url.PathEscape(c.repo), escapeRepoFilePath(branch))
+	baseBody, baseStatus, err := c.doJSON(ctx, http.MethodGet, baseRefURL, token, nil)
+	if err != nil {
+		return "", err
+	}
+	if baseStatus != http.StatusOK {
+		return "", fmt.Errorf("resolve base branch %s HTTP %d: %w", branch, baseStatus, ErrUnavailable)
+	}
+	var refPayload struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := json.Unmarshal(baseBody, &refPayload); err != nil || strings.TrimSpace(refPayload.Object.SHA) == "" {
+		return "", fmt.Errorf("invalid base branch ref payload for %s", branch)
+	}
+	return strings.TrimSpace(refPayload.Object.SHA), nil
 }
 
 func (c *GitHubGitOpsClient) commitFile(ctx context.Context, token, filePath, branch, sha, message string, content []byte) (string, error) {
@@ -558,7 +590,7 @@ func (c *GitHubGitOpsClient) createPullRequest(ctx context.Context, token, title
 	if err != nil {
 		return PullRequestInfo{}, err
 	}
-	if status == http.StatusConflict {
+	if status == http.StatusConflict || status == http.StatusUnprocessableEntity {
 		return PullRequestInfo{}, ErrConflict
 	}
 	if status < 200 || status >= 300 {
