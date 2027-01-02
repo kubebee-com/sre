@@ -7,7 +7,7 @@
   <meta name="description" content="Kubebee SRE Agent dashboard for Kubernetes cluster anomaly triage, AI-assisted root-cause analysis, and audited remediation approvals.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f8fb">
-  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d1117">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c0f14">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23006fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3C/svg%3E">
   <title>Kubebee SRE Agent — Autonomous Cluster Triage & Remediation</title>
   <script>try{var _t=localStorage.getItem('sre-dashboard-theme');if(_t==='light'||_t==='dark'||_t==='system'){document.documentElement.dataset.theme=_t;}}catch(_){}</script>
@@ -221,42 +221,58 @@
     :root {
       color-scheme: light;
       --surface: #ffffff;
-      --surface-muted: #f6f8fb;
+      --surface-muted: #f1f4f9;
+      --surface-hover: #eef2f7;
       --surface-selected: rgb(0 111 255 / 0.10);
       --border: #dfe6ef;
+      --border-subtle: #ebeff5;
       --ink: #162033;
-      --muted: #52677a;
+      --muted: #526275;
+      --unifi-blue: #006fff;
       --blue: #0066eb;
-      --blue-hover: #0055c7;
-      --accent-soft: rgb(0 111 255 / 0.14);
-      --green: #00a86b;
-      --red: #c43d4b;
-      --amber: #a56b00;
+      --blue-btn: #0066eb;
+      --blue-hover: #0054c2;
+      --accent-ink: #0054c2;
+      --accent-soft: rgb(0 111 255 / 0.10);
+      --accent-border: rgb(0 111 255 / 0.30);
+      --green: #047857;
+      --green-soft: rgb(4 120 87 / 0.10);
+      --green-border: rgb(4 120 87 / 0.30);
+      --red: #b42336;
+      --red-soft: rgb(180 35 54 / 0.10);
+      --red-border: rgb(180 35 54 / 0.30);
+      --amber: #9a4d00;
+      --amber-soft: rgb(217 119 6 / 0.11);
+      --amber-border: rgb(217 119 6 / 0.32);
+      --switch-off: #cbd5e1;
+      --switch-thumb: #ffffff;
+      --shadow: 0 1px 3px rgb(15 23 42 / 0.05), 0 1px 2px rgb(15 23 42 / 0.03);
+      --shadow-elevated: 0 8px 24px rgb(15 23 42 / 0.10), 0 2px 6px rgb(15 23 42 / 0.05);
       --page-bg: #f6f8fb;
       --nav-surface: #ffffff;
       --utility-strong: #162033;
       --utility-primary: #162033;
       --utility-secondary: #344054;
       --utility-muted: #475467;
-      --utility-faint: #667085;
+      --utility-faint: #526275;
       --control-surface: #ffffff;
       --control-text: #162033;
       --control-border: #d5dee9;
       --chip-surface: #eef2f7;
-      --code-surface: #f8fafd;
-      --code-text: #344054;
-      --link: #0059d6;
-      --info-text: #0059d6;
-      --warning-text: #a15c00;
+      --code-surface: #f4f7fa;
+      --code-text: #1f2937;
+      --link: #0054c2;
+      --info-text: #0054c2;
+      --warning-text: #9a4d00;
       --success-text: #047857;
       --critical-surface: #fff1f0;
       --critical-text: #b42318;
       --critical-border: #fecdca;
       --high-surface: #fff7e6;
-      --high-text: #a15c00;
+      --high-text: #9a4d00;
       --high-border: #f9dbaf;
       --medium-surface: #edf4ff;
-      --medium-text: #0059d6;
+      --medium-text: #0054c2;
       --medium-border: #b8d5ff;
       --low-surface: #f2f4f7;
       --low-text: #475467;
@@ -271,110 +287,144 @@
     }
     html[data-theme="dark"] {
       color-scheme: dark;
-      --surface: #161b22;
-      --surface-muted: #0d1117;
+      --surface: #141922;
+      --surface-muted: #1b222e;
+      --surface-hover: #212937;
       --surface-selected: rgb(59 142 255 / 0.16);
-      --border: #2b323b;
-      --ink: #f0f6fc;
-      --muted: #8b949e;
+      --border: #263040;
+      --border-subtle: #1e2634;
+      --ink: #f0f5fa;
+      --muted: #93a1b5;
+      --unifi-blue: #006fff;
       --blue: #3b8eff;
-      --blue-hover: #58a0ff;
-      --accent-soft: rgb(59 142 255 / 0.18);
-      --green: #3fb950;
-      --red: #f85149;
-      --amber: #d29922;
-      --page-bg: #0d1117;
-      --nav-surface: #11161d;
-      --utility-strong: #ffffff;
-      --utility-primary: #e5e7eb;
-      --utility-secondary: #d1d5db;
-      --utility-muted: #9ca3af;
-      --utility-faint: #8b949e;
+      --blue-btn: #0066eb;
+      --blue-hover: #0054c2;
+      --accent-ink: #6db0ff;
+      --accent-soft: rgb(59 142 255 / 0.16);
+      --accent-border: rgb(59 142 255 / 0.38);
+      --green: #34d399;
+      --green-soft: rgb(52 211 153 / 0.14);
+      --green-border: rgb(52 211 153 / 0.34);
+      --red: #f87171;
+      --red-soft: rgb(248 113 113 / 0.14);
+      --red-border: rgb(248 113 113 / 0.36);
+      --amber: #fbbf24;
+      --amber-soft: rgb(251 191 36 / 0.14);
+      --amber-border: rgb(251 191 36 / 0.34);
+      --switch-off: #334155;
+      --switch-thumb: #ffffff;
+      --shadow: 0 2px 6px rgb(0 0 0 / 0.28);
+      --shadow-elevated: 0 10px 28px rgb(0 0 0 / 0.45);
+      --page-bg: #0c0f14;
+      --nav-surface: #141922;
+      --utility-strong: #f0f5fa;
+      --utility-primary: #e5edf5;
+      --utility-secondary: #cfd9e6;
+      --utility-muted: #93a1b5;
+      --utility-faint: #93a1b5;
       --control-surface: #0d1117;
-      --control-text: #e5e7eb;
-      --control-border: #30363d;
-      --chip-surface: #1f2937;
+      --control-text: #f0f5fa;
+      --control-border: #263040;
+      --chip-surface: #1b222e;
       --code-surface: #0d1117;
-      --code-text: #d1d5db;
-      --link: #58a6ff;
-      --info-text: #60a5fa;
+      --code-text: #d8e1ec;
+      --link: #6db0ff;
+      --info-text: #6db0ff;
       --warning-text: #fbbf24;
       --success-text: #34d399;
-      --critical-surface: rgb(248 81 73 / .2);
-      --critical-text: #f85149;
-      --critical-border: rgb(248 81 73 / .4);
-      --high-surface: rgb(210 153 34 / .2);
-      --high-text: #d29922;
-      --high-border: rgb(210 153 34 / .4);
-      --medium-surface: rgb(59 142 255 / .2);
-      --medium-text: #58a6ff;
-      --medium-border: rgb(59 142 255 / .4);
-      --low-surface: rgb(139 148 158 / .2);
-      --low-text: #8b949e;
-      --low-border: rgb(139 148 158 / .4);
-      --success-surface: rgb(35 134 54 / .2);
-      --success-text: #3fb950;
-      --success-border: rgb(35 134 54 / .4);
-      --purple-surface: rgb(163 113 247 / .2);
-      --purple-text: #bc8cff;
-      --purple-border: rgb(163 113 247 / .4);
-      --brand-surface: rgb(59 142 255 / .14);
+      --critical-surface: rgb(248 113 113 / .16);
+      --critical-text: #f87171;
+      --critical-border: rgb(248 113 113 / .36);
+      --high-surface: rgb(251 191 36 / .16);
+      --high-text: #fbbf24;
+      --high-border: rgb(251 191 36 / .36);
+      --medium-surface: rgb(59 142 255 / .18);
+      --medium-text: #6db0ff;
+      --medium-border: rgb(59 142 255 / .38);
+      --low-surface: rgb(147 161 181 / .16);
+      --low-text: #93a1b5;
+      --low-border: rgb(147 161 181 / .34);
+      --success-surface: rgb(52 211 153 / .16);
+      --success-text: #34d399;
+      --success-border: rgb(52 211 153 / .36);
+      --purple-surface: rgb(163 113 247 / .18);
+      --purple-text: #c4b5fd;
+      --purple-border: rgb(163 113 247 / .38);
+      --brand-surface: rgb(59 142 255 / .16);
       --brand-border: rgb(59 142 255 / .38);
     }
     @media (prefers-color-scheme: dark) {
       html[data-theme="system"] {
         color-scheme: dark;
-        --surface: #161b22;
-        --surface-muted: #0d1117;
+        --surface: #141922;
+        --surface-muted: #1b222e;
+        --surface-hover: #212937;
         --surface-selected: rgb(59 142 255 / 0.16);
-        --border: #2b323b;
-        --ink: #f0f6fc;
-        --muted: #8b949e;
+        --border: #263040;
+        --border-subtle: #1e2634;
+        --ink: #f0f5fa;
+        --muted: #93a1b5;
+        --unifi-blue: #006fff;
         --blue: #3b8eff;
-        --blue-hover: #58a0ff;
-        --accent-soft: rgb(59 142 255 / 0.18);
-        --green: #3fb950;
-        --red: #f85149;
-        --amber: #d29922;
-        --page-bg: #0d1117;
-        --nav-surface: #11161d;
-        --utility-strong: #ffffff;
-        --utility-primary: #e5e7eb;
-        --utility-secondary: #d1d5db;
-        --utility-muted: #9ca3af;
-        --utility-faint: #8b949e;
+        --blue-btn: #0066eb;
+        --blue-hover: #0054c2;
+        --accent-ink: #6db0ff;
+        --accent-soft: rgb(59 142 255 / 0.16);
+        --accent-border: rgb(59 142 255 / 0.38);
+        --green: #34d399;
+        --green-soft: rgb(52 211 153 / 0.14);
+        --green-border: rgb(52 211 153 / 0.34);
+        --red: #f87171;
+        --red-soft: rgb(248 113 113 / 0.14);
+        --red-border: rgb(248 113 113 / 0.36);
+        --amber: #fbbf24;
+        --amber-soft: rgb(251 191 36 / 0.14);
+        --amber-border: rgb(251 191 36 / 0.34);
+        --switch-off: #334155;
+        --switch-thumb: #ffffff;
+        --shadow: 0 2px 6px rgb(0 0 0 / 0.28);
+        --shadow-elevated: 0 10px 28px rgb(0 0 0 / 0.45);
+        --page-bg: #0c0f14;
+        --nav-surface: #141922;
+        --utility-strong: #f0f5fa;
+        --utility-primary: #e5edf5;
+        --utility-secondary: #cfd9e6;
+        --utility-muted: #93a1b5;
+        --utility-faint: #93a1b5;
         --control-surface: #0d1117;
-        --control-text: #e5e7eb;
-        --control-border: #30363d;
-        --chip-surface: #1f2937;
+        --control-text: #f0f5fa;
+        --control-border: #263040;
+        --chip-surface: #1b222e;
         --code-surface: #0d1117;
-        --code-text: #d1d5db;
-        --link: #58a6ff;
-        --info-text: #60a5fa;
+        --code-text: #d8e1ec;
+        --link: #6db0ff;
+        --info-text: #6db0ff;
         --warning-text: #fbbf24;
         --success-text: #34d399;
-        --critical-surface: rgb(248 81 73 / .2);
-        --critical-text: #f85149;
-        --critical-border: rgb(248 81 73 / .4);
-        --high-surface: rgb(210 153 34 / .2);
-        --high-text: #d29922;
-        --high-border: rgb(210 153 34 / .4);
-        --medium-surface: rgb(59 142 255 / .2);
-        --medium-text: #58a6ff;
-        --medium-border: rgb(59 142 255 / .4);
-        --low-surface: rgb(139 148 158 / .2);
-        --low-text: #8b949e;
-        --low-border: rgb(139 148 158 / .4);
-        --success-surface: rgb(35 134 54 / .2);
-        --success-text: #3fb950;
-        --success-border: rgb(35 134 54 / .4);
-        --purple-surface: rgb(163 113 247 / .2);
-        --purple-text: #bc8cff;
-        --purple-border: rgb(163 113 247 / .4);
-        --brand-surface: rgb(59 142 255 / .14);
+        --critical-surface: rgb(248 113 113 / .16);
+        --critical-text: #f87171;
+        --critical-border: rgb(248 113 113 / .36);
+        --high-surface: rgb(251 191 36 / .16);
+        --high-text: #fbbf24;
+        --high-border: rgb(251 191 36 / .36);
+        --medium-surface: rgb(59 142 255 / .18);
+        --medium-text: #6db0ff;
+        --medium-border: rgb(59 142 255 / .38);
+        --low-surface: rgb(147 161 181 / .16);
+        --low-text: #93a1b5;
+        --low-border: rgb(147 161 181 / .34);
+        --success-surface: rgb(52 211 153 / .16);
+        --success-text: #34d399;
+        --success-border: rgb(52 211 153 / .36);
+        --purple-surface: rgb(163 113 247 / .18);
+        --purple-text: #c4b5fd;
+        --purple-border: rgb(163 113 247 / .38);
+        --brand-surface: rgb(59 142 255 / .16);
         --brand-border: rgb(59 142 255 / .38);
       }
     }
+    [hidden] { display: none !important; }
+    .tabular { font-variant-numeric: tabular-nums; }
     html { overflow-x: clip; color-scheme: light; scrollbar-gutter: stable; }
     body { margin: 0; overflow-x: clip; background: var(--surface-muted); color: var(--ink); font-size: 14px; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif; }
     body.dashboard-modal-open { overflow: hidden; }
@@ -394,11 +444,17 @@
     .workspace-layout { display: grid; grid-template-columns: 236px minmax(0, 1fr); min-height: calc(100vh - 60px); }
     #left-nav { background: var(--nav-surface); border-right: 1px solid var(--border); padding: 16px 12px; min-width: 0; }
     #left-nav .nav-group-label { padding: 12px 10px 6px; color: var(--utility-faint); font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
-    #left-nav [data-action] { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 7px 10px; margin-bottom: 2px; border: 0; border-left: 3px solid transparent; border-radius: 8px; background: transparent; color: var(--utility-muted); font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
-    #left-nav [data-action]:hover { background: var(--chip-surface); color: var(--ink); }
-    #left-nav [data-action].active { background: var(--surface-selected); border-left-color: var(--blue); color: var(--link); font-weight: 600; }
-    #left-nav [data-action] .nav-count { margin-left: auto; padding: 1px 7px; border-radius: 999px; background: var(--chip-surface); color: var(--utility-muted); font-size: 11px; font-weight: 600; }
-    #left-nav [data-action].active .nav-count { background: var(--brand-surface); color: var(--link); }
+    #left-nav [data-action] { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 36px; padding: 8px 11px; margin-bottom: 3px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 600; text-align: left; cursor: pointer; transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease; }
+    #left-nav [data-action] svg { flex: 0 0 auto; }
+    #left-nav [data-action] .nav-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #left-nav [data-action]:hover { background: var(--surface-hover); color: var(--ink); }
+    #left-nav [data-action].active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-ink); font-weight: 600; }
+    #left-nav [data-action] .nav-count { margin-left: auto; padding: 1px 7px; border-radius: 999px; background: var(--surface-muted); border: 1px solid var(--border); color: var(--ink); font-size: 11px; font-weight: 700; }
+    #left-nav [data-action].active .nav-count { background: var(--surface); border-color: var(--accent-border); color: var(--accent-ink); }
+    .rail-dot { width: 8px; height: 8px; border-radius: 999px; flex: 0 0 auto; margin-left: auto; background: var(--muted); }
+    .rail-dot.dot-ready { background: var(--green); }
+    .rail-dot.dot-blocked { background: var(--red); }
+    .rail-dot.dot-unknown { background: var(--amber); }
     .workspace-layout > main { width: 100%; max-width: none; min-width: 0; margin: 0; padding: 20px 24px 48px; }
     .shell-context { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; min-width: 0; }
     .shell-context h2 { margin: 0; color: var(--ink); font-size: 20px; font-weight: 700; line-height: 1.25; }
@@ -431,9 +487,9 @@
     .workspace-layout #stat-issues { color: var(--ink) !important; }
     .shell-health-line { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
     .shell-health-dot { width: 8px; height: 8px; flex: 0 0 auto; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgb(0 168 107 / 0.16); }
-    #section-approvals, #section-anomalies, #section-metrics, #section-analyzers, #section-hygiene, #section-chat, #section-playbooks, #section-settings { min-width: 0; }
-    #section-approvals h2, #section-anomalies h2, #section-metrics h2, #section-analyzers h2, #section-hygiene h2, #section-chat h2, #section-playbooks h2, #section-settings h2 { color: var(--ink); }
-    #section-anomalies { display: block; }
+    #section-approvals, #section-anomalies, #section-metrics, #section-analyzers, #section-hygiene, #section-chat, #section-playbooks, #section-maintenance, #section-settings { min-width: 0; }
+    #section-approvals h2, #section-anomalies h2, #section-metrics h2, #section-analyzers h2, #section-hygiene h2, #section-chat h2, #section-playbooks h2, #section-maintenance h2, #section-settings h2 { color: var(--ink); }
+    #section-anomalies:not(.hidden) { display: block; }
     #section-anomalies > .flex:first-child { padding: 0 0 14px; }
     #section-anomalies #issues-container { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
     #section-anomalies #issues-container > .card { border: 0; border-radius: 0; box-shadow: none; }
@@ -497,7 +553,7 @@
     html[data-theme="system"] { color-scheme: dark; }
     }
     .skip-link { position: absolute; left: -9999px; top: auto; width: 1px; height: 1px; overflow: hidden; }
-    .skip-link:focus-visible { position: fixed; left: 12px; top: 12px; width: auto; height: auto; overflow: visible; padding: 8px 14px; border-radius: 8px; background: var(--blue); color: #fff; font-weight: 600; z-index: 100; outline: 2px solid #fff; outline-offset: 2px; text-decoration: none; }
+    .skip-link:focus-visible { position: fixed; left: 12px; top: 12px; width: auto; height: auto; overflow: visible; padding: 8px 14px; border-radius: 8px; background: var(--blue-btn); color: #fff; font-weight: 600; z-index: 100; outline: 2px solid #fff; outline-offset: 2px; text-decoration: none; }
     :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
     button, select, summary, a { touch-action: manipulation; }
     #stat-issues, #stat-pending, #stat-completed, #stat-analyzers, #overview-critical, #overview-high, #overview-evidence, #overview-review, .nav-count, #tab-badge-pending, #metric-error-count, #metric-scan-errors, #metric-analyzer-errors, #metric-provider-errors, #metric-token-prompt, #metric-token-completion, #metric-token-total, table { font-variant-numeric: tabular-nums; }
@@ -530,7 +586,7 @@
     .workspace-layout pre { background: var(--code-surface); border-color: var(--control-border); color: var(--code-text); overflow-x: auto; max-width: 100%; }
     .workspace-layout .playbook-form input:not([type=checkbox]), .workspace-layout .playbook-form select, .workspace-layout .playbook-form textarea { color: var(--control-text); background: var(--control-surface); border-color: var(--control-border); }
     .workspace-layout input::placeholder, .workspace-layout textarea::placeholder { color: var(--utility-faint); opacity: 1; }
-    .workspace-layout button[class~="bg-blue-600"], body > header button[class~="bg-blue-600"], #auth-panel button[class~="bg-blue-600"], #auth-panel a[class~="bg-blue-600"] { background: var(--blue) !important; color: #fff !important; border-color: transparent; }
+    .workspace-layout button[class~="bg-blue-600"], body > header button[class~="bg-blue-600"], #auth-panel button[class~="bg-blue-600"], #auth-panel a[class~="bg-blue-600"] { background: var(--blue-btn) !important; color: #fff !important; border-color: transparent; }
     .workspace-layout button[class~="bg-blue-600"]:hover, body > header button[class~="bg-blue-600"]:hover, #auth-panel button[class~="bg-blue-600"]:hover, #auth-panel a[class~="bg-blue-600"]:hover { background: var(--blue-hover) !important; }
     .workspace-layout button[class~="bg-emerald-600"], .workspace-layout button[class~="bg-red-700"] { color: #fff !important; }
     .workspace-layout button[class~="bg-blue-600/30"] { color: var(--info-text) !important; background: var(--medium-surface) !important; border: 1px solid var(--medium-border) !important; }
@@ -543,6 +599,222 @@
     .workspace-layout .badge-success { background: var(--success-surface); color: var(--success-text); border-color: var(--success-border); }
     .workspace-layout .badge-purple { background: var(--purple-surface); color: var(--purple-text); border-color: var(--purple-border); }
     .workspace-layout a { color: var(--link); }
+
+    /* UniFi Auto-Maintenance Console */
+    .maint-page-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 18px; }
+    .maint-page-header h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; margin: 0 0 4px; color: var(--ink); }
+    .maint-page-subtitle { margin: 0; color: var(--muted); font-size: 13px; }
+    .maint-page-actions { display: flex; align-items: center; gap: 8px; }
+    .maint-status-msg { font-size: 12.5px; color: var(--muted); }
+    .maint-status-msg.error { color: var(--red); }
+
+    .maint-btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      min-block-size: 36px; padding: 7px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface-muted); color: var(--ink); cursor: pointer;
+      transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .maint-btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent-border); }
+    .maint-btn-primary { background: var(--blue-btn); border-color: transparent; color: #fff; }
+    .maint-btn-primary:hover:not(:disabled) { background: var(--blue-hover); border-color: transparent; color: #fff; }
+    .maint-btn:disabled { cursor: not-allowed; opacity: 0.52; }
+
+    .status-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .kpi-card {
+      display: flex; flex-direction: column; gap: 6px; padding: 16px 18px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      box-shadow: var(--shadow); min-width: 0; min-height: 104px;
+    }
+    .kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .kpi-label { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .kpi-value { font-size: 17px; font-weight: 700; letter-spacing: -0.015em; color: var(--ink); line-height: 1.3; overflow-wrap: anywhere; }
+    .maint-meta { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+    .maint-meta.error { color: var(--red); }
+
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 700; border: 1px solid var(--border);
+      background: var(--surface-muted); color: var(--muted); white-space: nowrap;
+    }
+    .status-pill.status-ready { background: var(--green-soft); border-color: var(--green-border); color: var(--green); }
+    .status-pill.status-blocked { background: var(--red-soft); border-color: var(--red-border); color: var(--red); }
+    .status-pill.status-degraded { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+    .status-pill.status-update { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-ink); }
+    .status-pill.status-unknown { background: var(--surface-muted); border-color: var(--border); color: var(--muted); }
+
+    .gate-badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+    .gate-badge {
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 6px;
+      font-size: 11.5px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    .gate-badge-alert { background: var(--red-soft); border: 1px solid var(--red-border); color: var(--red); }
+    .gate-badge-warn { background: var(--amber-soft); border: 1px solid var(--amber-border); color: var(--amber); }
+    .gate-badge-ok { background: var(--green-soft); border: 1px solid var(--green-border); color: var(--green); }
+
+    .alert-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      padding: 12px 16px; border-radius: 10px; margin-bottom: 16px; font-size: 13px; font-weight: 500;
+      border: 1px solid var(--border);
+    }
+    .alert-banner ul { margin: 6px 0 0 18px; padding: 0; width: 100%; }
+    .alert-banner li { margin: 2px 0; }
+    .alert-error { background: var(--red-soft); border-color: var(--red-border); color: var(--red); }
+    .alert-warn { background: var(--amber-soft); border-color: var(--amber-border); color: var(--amber); }
+    .alert-info { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-ink); }
+    .workspace-layout a.inline-link {
+      display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 7px;
+      background: var(--surface); border: 1px solid var(--accent-border); color: var(--accent-ink);
+      font-size: 12.5px; font-weight: 600; text-decoration: none;
+    }
+    .workspace-layout a.inline-link:hover { background: var(--surface-hover); }
+
+    .result-panel {
+      background: var(--surface); border: 1px solid var(--accent-border); border-radius: 12px;
+      padding: 16px 18px; margin-bottom: 18px; box-shadow: var(--shadow);
+    }
+    .result-panel.result-pr { border-color: var(--green-border); }
+    .result-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+    .result-title { font-size: 14.5px; font-weight: 700; margin: 0; color: var(--ink); }
+    .workspace-layout a.result-pr-link {
+      display: inline-flex; align-items: center; gap: 6px; padding: 7px 13px; border-radius: 8px;
+      background: var(--blue-btn); color: #fff; font-size: 13px; font-weight: 600; text-decoration: none; margin-top: 8px;
+    }
+    .workspace-layout a.result-pr-link:hover { background: var(--blue-hover); color: #fff; }
+    .diff-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
+    .diff-file-chip {
+      padding: 2px 8px; border-radius: 6px; font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--surface-muted); border: 1px solid var(--border); color: var(--ink);
+    }
+    #maint-result-panel pre {
+      margin: 10px 0 0; padding: 12px 14px; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere;
+      font-size: 12px; line-height: 1.5; background: var(--code-surface); border: 1px solid var(--border); color: var(--code-text);
+    }
+
+    .settings-stack { display: flex; flex-direction: column; gap: 18px; margin-bottom: 24px; }
+    .settings-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; }
+    .settings-card-header { display: flex; align-items: flex-start; gap: 12px; padding: 18px 20px 14px; border-bottom: 1px solid var(--border-subtle); }
+    .settings-card-icon {
+      width: 34px; height: 34px; border-radius: 9px; flex: 0 0 auto;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--blue);
+    }
+    .settings-card-header h3 { font-size: 15.5px; font-weight: 700; margin: 0 0 2px; color: var(--ink); }
+    .card-subtitle { margin: 0; font-size: 12.5px; color: var(--muted); }
+
+    .setting-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 20px;
+      padding: 14px 20px; border-bottom: 1px solid var(--border-subtle);
+    }
+    .setting-row:last-child { border-bottom: none; }
+    .setting-copy { flex: 1 1 280px; min-width: 0; }
+    .setting-title { display: block; font-size: 14px; font-weight: 600; color: var(--ink); cursor: pointer; }
+    .setting-desc { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
+    .setting-control { flex: 0 1 auto; display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+    #section-maintenance select, #section-maintenance input[type="time"] {
+      padding: 7px 11px; min-block-size: 36px; border: 1px solid var(--border); border-radius: 8px;
+      background: var(--surface); color: var(--ink); font-size: 13px;
+    }
+    #section-maintenance select:disabled, #section-maintenance input:disabled { cursor: not-allowed; opacity: 0.52; }
+    .alert-code {
+      padding: 1px 6px; border-radius: 5px; font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      background: var(--surface-muted); border: 1px solid var(--border); color: var(--ink);
+    }
+
+    /* UniFi Toggle Switch */
+    .switch { position: relative; display: inline-flex; align-items: center; justify-content: center; }
+    .switch input[type="checkbox"] {
+      position: absolute; inset: 0; z-index: 1; opacity: 0;
+      width: 100%; height: 100%; margin: 0; padding: 0; cursor: pointer;
+    }
+    .switch-track {
+      position: relative; display: inline-block; width: 44px; height: 24px;
+      border-radius: 999px; background: var(--switch-off); transition: background-color 0.16s ease;
+    }
+    .switch-track::after {
+      content: ""; position: absolute; top: 2px; left: 2px; width: 20px; height: 20px;
+      border-radius: 999px; background: var(--switch-thumb);
+      box-shadow: 0 1px 3px rgb(0 0 0 / 0.22); transition: transform 0.16s ease;
+    }
+    .switch input:checked + .switch-track { background: var(--unifi-blue); }
+    .switch input:checked + .switch-track::after { transform: translateX(20px); }
+    .switch input:focus-visible + .switch-track { outline: 2px solid var(--blue); outline-offset: 2px; }
+    .switch input:disabled + .switch-track { opacity: 0.48; cursor: not-allowed; }
+
+    /* Day-of-Week Pills */
+    .day-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .day-pill {
+      min-inline-size: 44px; min-block-size: 34px; padding: 6px 10px; border-radius: 999px;
+      font-size: 12.5px; font-weight: 600; background: var(--surface-muted);
+      border: 1px solid var(--border); color: var(--muted); text-align: center;
+      transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .day-pill:hover:not(:disabled) { border-color: var(--accent-border); color: var(--ink); background: var(--surface-hover); }
+    .day-pill[aria-pressed="true"] { background: var(--blue-btn); border-color: var(--blue-btn); color: #fff; }
+    .day-pill[aria-pressed="true"]:hover:not(:disabled) { background: var(--blue-hover); border-color: var(--blue-hover); color: #fff; }
+    .day-pill:disabled { cursor: not-allowed; opacity: 0.52; }
+
+    /* Window Time Inputs */
+    .window-inputs { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+    .inline-field { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; font-weight: 600; color: var(--muted); }
+    .inline-field input[type="time"] { min-width: 118px; }
+    .window-sep { padding-bottom: 8px; font-size: 12.5px; color: var(--muted); }
+
+    /* UniFi Segmented Control */
+    .segmented {
+      display: inline-flex; padding: 3px; border-radius: 10px;
+      background: var(--surface-muted); border: 1px solid var(--border); gap: 3px; flex-wrap: wrap;
+    }
+    .segmented-btn {
+      min-block-size: 32px; padding: 6px 13px; border-radius: 7px; border: 1px solid transparent;
+      background: transparent; color: var(--muted); font-size: 12.5px; font-weight: 600;
+      transition: background-color 0.14s ease, color 0.14s ease;
+    }
+    .segmented-btn:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); border-color: transparent; }
+    .segmented-btn[aria-pressed="true"] { background: var(--surface); border-color: var(--border); color: var(--accent-ink); box-shadow: var(--shadow); }
+    .segmented-btn:disabled { cursor: not-allowed; opacity: 0.52; }
+
+    /* Read-only Serial Concurrency Invariant Pill */
+    .invariant-pill {
+      display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px;
+      background: var(--surface-muted); border: 1px solid var(--border); color: var(--ink);
+      font-size: 12.5px; font-weight: 600;
+    }
+    .invariant-pill svg { color: var(--blue); flex: 0 0 auto; }
+
+    /* Sticky UniFi Apply / Save Bar */
+    .save-bar {
+      position: sticky; bottom: 16px; z-index: 25;
+      display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+      padding: 12px 18px; border-radius: 12px; background: var(--surface);
+      border: 1px solid var(--border); box-shadow: var(--shadow-elevated);
+    }
+    .save-bar[data-dirty="true"] { border-color: var(--accent-border); }
+    .save-bar-status { display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 600; color: var(--muted); }
+    .save-bar[data-dirty="true"] .save-bar-status { color: var(--ink); }
+    .dirty-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--green); flex: 0 0 auto; }
+    .save-bar[data-dirty="true"] .dirty-dot { background: var(--unifi-blue); }
+    .save-bar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    @media (max-width: 1080px) { .status-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 720px) {
+      .setting-row { flex-direction: column; align-items: flex-start; gap: 10px; }
+      .setting-control { width: 100%; justify-content: flex-start; }
+      .setting-control select { width: 100%; }
+    }
+    @media (max-width: 640px) {
+      .status-strip { grid-template-columns: 1fr; }
+      .save-bar { bottom: 8px; padding: 12px 14px; }
+      .save-bar-actions { width: 100%; }
+      .save-bar-actions button { flex: 1 1 auto; }
+      .day-pill, .segmented-btn, .maint-btn, .workspace-layout a.result-pr-link, .workspace-layout a.inline-link { min-block-size: 44px; }
+      #section-maintenance select, #section-maintenance input[type="time"] { font-size: 16px; min-block-size: 44px; }
+    }
+    @media (pointer: coarse) {
+      .switch, .day-pill, .segmented-btn, .maint-btn, .workspace-layout a.result-pr-link, .workspace-layout a.inline-link,
+      #section-maintenance select, #section-maintenance input[type="time"] { min-block-size: 44px; }
+    }
   </style>
 </head>
 <body class="min-h-screen flex flex-col">
@@ -565,6 +837,7 @@
     <nav id="global-nav" aria-label="Global navigation">
       <button type="button" data-action="nav-section" data-tab="anomalies" class="active">Triage Center</button>
       <button type="button" data-action="nav-section" data-tab="analyzers">Clusters</button>
+      <button type="button" data-action="nav-section" data-tab="maintenance">Auto-Maintenance</button>
       <button type="button" data-action="nav-section" data-tab="chat">AI Operations</button>
     </nav>
     <div class="header-actions">
@@ -635,6 +908,11 @@
       </div>
       <div data-nav-group="governance">
         <div class="nav-group-label">Governance</div>
+        <button type="button" data-action="nav-section" data-tab="maintenance" id="nav-maintenance">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+          <span class="nav-label">Auto-Maintenance</span>
+          <span id="nav-dot-maintenance" class="rail-dot" aria-hidden="true" hidden></span>
+        </button>
         <button type="button" data-action="nav-section" data-tab="settings"><span>Settings</span></button>
         <button type="button" data-action="nav-section" data-tab="audit"><span>Audit trail</span></button>
       </div>
@@ -724,6 +1002,10 @@
         <span>SRE AI Assistant</span>
       </button>
       <button type="button" role="tab" aria-selected="false" aria-controls="section-playbooks" data-action="playbook-tab" id="tab-playbooks" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition">Playbooks</button>
+      <button type="button" role="tab" aria-selected="false" aria-controls="section-maintenance" data-action="nav-section" data-tab="maintenance" id="tab-maintenance" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
+        <span aria-hidden="true">AM</span>
+        <span>Auto-Maintenance</span>
+      </button>
       <button type="button" role="tab" aria-selected="false" aria-controls="section-settings" data-action="nav-section" data-tab="settings" id="tab-settings" class="nav-tab py-2 text-gray-400 hover:text-gray-200 transition flex items-center gap-2">
         <span aria-hidden="true">G</span>
         <span>Settings</span>
@@ -1024,6 +1306,365 @@
       <h3 class="font-semibold">Catalog and review</h3>
       <p class="text-xs text-gray-400">Showing up to 256 versions. Activation makes a reviewed playbook eligible for matching; remediation still requires the existing proposal workflow.</p>
       <div id="playbook-catalog" class="space-y-4">Loading playbooks…</div>
+      </div>
+    </div>
+
+    <!-- TAB: AUTO-MAINTENANCE SETTINGS -->
+    <div id="section-maintenance" role="tabpanel" class="space-y-4 hidden" aria-labelledby="heading-maintenance">
+      <div class="maint-page-header">
+        <div>
+          <h2 id="heading-maintenance">Auto-Maintenance</h2>
+          <p class="maint-page-subtitle">Schedule weekly OS CVE patching, K3s cluster patch upgrades, and Prometheus safety gates via GitOps pull requests.</p>
+        </div>
+        <div class="maint-page-actions">
+          <span id="maint-status-message" class="maint-status-msg" role="status" aria-live="polite"></span>
+          <button type="button" id="maint-reload" class="maint-btn">Reload status</button>
+        </div>
+      </div>
+
+      <!-- 1. Top Status Strip -->
+      <section id="maint-status-strip" class="status-strip" aria-label="Cluster maintenance status">
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <span class="kpi-label">Cluster Maintenance Readiness</span>
+            <span id="maint-readiness-pill" class="status-pill status-unknown">Checking…</span>
+          </div>
+          <div id="maint-gate-badges" class="gate-badges" aria-live="polite">
+            <span class="maint-meta">Waiting for cluster telemetry…</span>
+          </div>
+        </div>
+
+        <div class="kpi-card">
+          <span class="kpi-label">Next Scheduled Window</span>
+          <strong id="maint-next-window" class="kpi-value tabular">—</strong>
+          <span id="maint-next-tz" class="maint-meta tabular">Timezone pending</span>
+        </div>
+
+        <div class="kpi-card">
+          <span class="kpi-label">Nodes Pending Reboot</span>
+          <strong id="maint-reboot-count" class="kpi-value tabular">— / —</strong>
+          <span id="maint-reboot-nodes" class="maint-meta">No pending reboots reported</span>
+        </div>
+
+        <div class="kpi-card">
+          <div class="kpi-head">
+            <span class="kpi-label">K3s Patch Version</span>
+            <span id="maint-k3s-status" class="status-pill status-unknown">—</span>
+          </div>
+          <strong id="maint-k3s-versions" class="kpi-value tabular">—</strong>
+          <span id="maint-k3s-meta" class="maint-meta tabular">Current vs latest patch</span>
+        </div>
+      </section>
+
+      <div id="maint-error-banner" class="alert-banner alert-error" role="alert" hidden></div>
+      <div id="maint-warning-banner" class="alert-banner alert-warn" role="status" aria-live="polite" hidden></div>
+      <div id="maint-open-pr-banner" class="alert-banner alert-info" role="status" aria-live="polite" hidden></div>
+      <section id="maint-result-panel" class="result-panel" aria-live="polite" hidden></section>
+
+      <form id="maint-form" class="settings-stack" novalidate>
+        <!-- 2. OS & CVE Auto-Updates Card -->
+        <section id="maint-card-os" class="settings-card" aria-labelledby="maint-os-title">
+          <div class="settings-card-header">
+            <div class="settings-card-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path></svg>
+            </div>
+            <div>
+              <h3 id="maint-os-title">OS &amp; CVE Auto-Updates</h3>
+              <p class="card-subtitle">Automated unattended security updates and coordinated node reboots via Kured.</p>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-os-auto-install">Auto-install security updates</label>
+              <p class="setting-desc" id="maint-os-auto-install-desc">Automatically apply OS security and CVE package patches on cluster nodes.</p>
+            </div>
+            <div class="setting-control">
+              <span class="switch">
+                <input type="checkbox" id="maint-os-auto-install" role="switch" aria-describedby="maint-os-auto-install-desc">
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-os-auto-reboot">Auto-reboot when kernel/CVE requires it</label>
+              <p class="setting-desc" id="maint-os-auto-reboot-desc">Cordon, drain, and reboot one node at a time during the configured window when a reboot sentinel is present.</p>
+            </div>
+            <div class="setting-control">
+              <span class="switch">
+                <input type="checkbox" id="maint-os-auto-reboot" role="switch" aria-describedby="maint-os-auto-reboot-desc">
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title" id="maint-os-days-label">Maintenance days</span>
+              <p class="setting-desc">Allowed days of the week for unattended security reboots.</p>
+            </div>
+            <div class="setting-control">
+              <div id="maint-os-days" class="day-pills" role="group" aria-labelledby="maint-os-days-label">
+                <button type="button" class="day-pill" data-day="su" aria-pressed="false" aria-label="Sunday">Sun</button>
+                <button type="button" class="day-pill" data-day="mo" aria-pressed="false" aria-label="Monday">Mon</button>
+                <button type="button" class="day-pill" data-day="tu" aria-pressed="false" aria-label="Tuesday">Tue</button>
+                <button type="button" class="day-pill" data-day="we" aria-pressed="false" aria-label="Wednesday">Wed</button>
+                <button type="button" class="day-pill" data-day="th" aria-pressed="false" aria-label="Thursday">Thu</button>
+                <button type="button" class="day-pill" data-day="fr" aria-pressed="false" aria-label="Friday">Fri</button>
+                <button type="button" class="day-pill" data-day="sa" aria-pressed="false" aria-label="Saturday">Sat</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title" id="maint-os-window-label">Time window</span>
+              <p class="setting-desc">Local start and end hours during which node reboots may begin (minimum 30 minutes).</p>
+            </div>
+            <div class="setting-control window-inputs" role="group" aria-labelledby="maint-os-window-label">
+              <label class="inline-field">
+                <span>Start</span>
+                <input type="time" id="maint-os-start" class="tabular" value="02:00">
+              </label>
+              <span class="window-sep" aria-hidden="true">to</span>
+              <label class="inline-field">
+                <span>End</span>
+                <input type="time" id="maint-os-end" class="tabular" value="05:00">
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-os-tz">Timezone</label>
+              <p class="setting-desc">IANA timezone used to evaluate maintenance schedules.</p>
+            </div>
+            <div class="setting-control">
+              <select id="maint-os-tz">
+                <option value="America/Los_Angeles">America/Los_Angeles (Pacific)</option>
+                <option value="America/Denver">America/Denver (Mountain)</option>
+                <option value="America/Chicago">America/Chicago (Central)</option>
+                <option value="America/New_York">America/New_York (Eastern)</option>
+                <option value="UTC">UTC</option>
+                <option value="Europe/London">Europe/London</option>
+                <option value="Europe/Berlin">Europe/Berlin</option>
+                <option value="Asia/Tokyo">Asia/Tokyo</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-os-cooldown">Cooldown (lockReleaseDelay)</label>
+              <p class="setting-desc">Minimum soak period after a node returns Ready before releasing the reboot lock (0s to 4h).</p>
+            </div>
+            <div class="setting-control">
+              <select id="maint-os-cooldown" class="tabular">
+                <option value="0s">No cooldown (0s)</option>
+                <option value="15m">15 minutes (15m)</option>
+                <option value="30m">30 minutes (30m)</option>
+                <option value="45m">45 minutes (45m)</option>
+                <option value="1h">1 hour (1h)</option>
+                <option value="2h">2 hours (2h)</option>
+                <option value="4h">4 hours (4h)</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. K3s Cluster Auto-Upgrade Card -->
+        <section id="maint-card-k3s" class="settings-card" aria-labelledby="maint-k3s-title">
+          <div class="settings-card-header">
+            <div class="settings-card-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
+            </div>
+            <div>
+              <h3 id="maint-k3s-title">K3s Cluster Auto-Upgrade</h3>
+              <p class="card-subtitle">Weekly K3s control-plane and worker upgrades with strict serial drain ordering.</p>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-k3s-enabled">Weekly K3s patch upgrades</label>
+              <p class="setting-desc" id="maint-k3s-enabled-desc">Automatically track and roll out K3s patch releases during the scheduled upgrade window.</p>
+            </div>
+            <div class="setting-control">
+              <span class="switch">
+                <input type="checkbox" id="maint-k3s-enabled" role="switch" aria-describedby="maint-k3s-enabled-desc">
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title" id="maint-k3s-channel-label">Upgrade channel</span>
+              <p class="setting-desc">Restrict automation to same-minor patch releases or require manual approval for minor jumps.</p>
+            </div>
+            <div class="setting-control">
+              <div id="maint-k3s-channel" class="segmented" role="group" aria-labelledby="maint-k3s-channel-label">
+                <button type="button" class="segmented-btn" data-value="patch" aria-pressed="true">Patch only (1.35.x)</button>
+                <button type="button" class="segmented-btn" data-value="minor" aria-pressed="false">Minor (Manual approval)</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title" id="maint-k3s-days-label">Upgrade day</span>
+              <p class="setting-desc">Weekly day for K3s control-plane and agent plan upgrades.</p>
+            </div>
+            <div class="setting-control">
+              <div id="maint-k3s-days" class="day-pills" role="group" aria-labelledby="maint-k3s-days-label">
+                <button type="button" class="day-pill" data-day="su" aria-pressed="false" aria-label="Sunday">Sun</button>
+                <button type="button" class="day-pill" data-day="mo" aria-pressed="false" aria-label="Monday">Mon</button>
+                <button type="button" class="day-pill" data-day="tu" aria-pressed="false" aria-label="Tuesday">Tue</button>
+                <button type="button" class="day-pill" data-day="we" aria-pressed="false" aria-label="Wednesday">Wed</button>
+                <button type="button" class="day-pill" data-day="th" aria-pressed="false" aria-label="Thursday">Thu</button>
+                <button type="button" class="day-pill" data-day="fr" aria-pressed="false" aria-label="Friday">Fri</button>
+                <button type="button" class="day-pill" data-day="sa" aria-pressed="false" aria-label="Saturday">Sat</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title" id="maint-k3s-window-label">Upgrade window</span>
+              <p class="setting-desc">Time window for K3s control-plane and agent plan execution (minimum 30 minutes).</p>
+            </div>
+            <div class="setting-control window-inputs" role="group" aria-labelledby="maint-k3s-window-label">
+              <label class="inline-field">
+                <span>Start</span>
+                <input type="time" id="maint-k3s-start" class="tabular" value="03:00">
+              </label>
+              <span class="window-sep" aria-hidden="true">to</span>
+              <label class="inline-field">
+                <span>End</span>
+                <input type="time" id="maint-k3s-end" class="tabular" value="05:00">
+              </label>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title">Upgrade concurrency</span>
+              <p class="setting-desc">Serial rollout protects etcd quorum, Longhorn replicas, and CNPG failover availability.</p>
+            </div>
+            <div class="setting-control">
+              <span id="maint-k3s-concurrency" class="invariant-pill tabular">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+                <span id="maint-k3s-concurrency-text">1 node at a time</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title" id="maint-k3s-approval-label">Approval mode</span>
+              <p class="setting-desc">Choose whether K3s version bumps require a manual PR review or auto-merge verified CVE patches.</p>
+            </div>
+            <div class="setting-control">
+              <div id="maint-k3s-approval" class="segmented" role="group" aria-labelledby="maint-k3s-approval-label">
+                <button type="button" class="segmented-btn" data-value="pr" aria-pressed="true">Open PR</button>
+                <button type="button" class="segmented-btn" data-value="auto_merge_patch_cve" aria-pressed="false">Auto-merge patch CVEs</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. Safety Gates Card -->
+        <section id="maint-card-gates" class="settings-card" aria-labelledby="maint-gates-title">
+          <div class="settings-card-header">
+            <div class="settings-card-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
+            </div>
+            <div>
+              <h3 id="maint-gates-title">Safety Gates</h3>
+              <p class="card-subtitle">Active alerts in these categories immediately block node drains, reboots, and upgrades.</p>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-gate-vault">Require Vault unsealed</label>
+              <p class="setting-desc" id="maint-gate-vault-desc">Blocks maintenance whenever <code class="alert-code">VaultNotReady</code> is firing.</p>
+            </div>
+            <div class="setting-control">
+              <span class="switch">
+                <input type="checkbox" id="maint-gate-vault" role="switch" aria-describedby="maint-gate-vault-desc">
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-gate-longhorn">Require all Longhorn instance-managers Ready</label>
+              <p class="setting-desc" id="maint-gate-longhorn-desc">Blocks maintenance whenever <code class="alert-code">LonghornInstanceManagerNotReady</code> is firing.</p>
+            </div>
+            <div class="setting-control">
+              <span class="switch">
+                <input type="checkbox" id="maint-gate-longhorn" role="switch" aria-describedby="maint-gate-longhorn-desc">
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-gate-cnpg">Require all CNPG databases Healthy</label>
+              <p class="setting-desc" id="maint-gate-cnpg-desc">Blocks maintenance whenever <code class="alert-code">CNPGInstanceNotReady</code> is firing.</p>
+            </div>
+            <div class="setting-control">
+              <span class="switch">
+                <input type="checkbox" id="maint-gate-cnpg" role="switch" aria-describedby="maint-gate-cnpg-desc">
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-gate-nodes">Require all Nodes Ready</label>
+              <p class="setting-desc" id="maint-gate-nodes-desc">Blocks maintenance whenever <code class="alert-code">KubeNodeNotReady</code> is firing.</p>
+            </div>
+            <div class="setting-control">
+              <span class="switch">
+                <input type="checkbox" id="maint-gate-nodes" role="switch" aria-describedby="maint-gate-nodes-desc">
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-copy">
+              <label class="setting-title" for="maint-gate-critical">Abort on active critical alerts</label>
+              <p class="setting-desc" id="maint-gate-critical-desc">Halt scheduled reboots and upgrades if any <code class="alert-code">severity="critical"</code> alert is active.</p>
+            </div>
+            <div class="setting-control">
+              <span class="switch">
+                <input type="checkbox" id="maint-gate-critical" role="switch" aria-describedby="maint-gate-critical-desc">
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </div>
+          </div>
+        </section>
+      </form>
+
+      <!-- 5. Sticky UniFi-style Apply/Save Bar -->
+      <div id="maint-save-bar" class="save-bar" role="region" aria-label="Maintenance changes bar" data-dirty="false">
+        <div class="save-bar-status">
+          <span class="dirty-dot" aria-hidden="true"></span>
+          <span id="maint-dirty-text" class="tabular">All changes saved</span>
+        </div>
+        <div class="save-bar-actions">
+          <button type="button" id="maint-discard" class="maint-btn" disabled>Discard</button>
+          <button type="button" id="maint-preview" class="maint-btn" disabled>Preview Diff</button>
+          <button type="button" id="maint-apply" class="maint-btn maint-btn-primary" disabled>Create GitOps PR</button>
+        </div>
       </div>
     </div>
 
