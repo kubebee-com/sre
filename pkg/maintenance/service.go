@@ -1,8 +1,12 @@
 package maintenance
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -10,7 +14,70 @@ import (
 	"time"
 
 	"github.com/kubebee-com/sre/pkg/agentharness"
+	"github.com/kubebee-com/sre/pkg/incident"
 )
+
+const maxUpdateSettingsBodyBytes = 65536
+
+var (
+	// ErrInvalidRequest indicates a malformed or disallowed JSON request payload.
+	ErrInvalidRequest = errors.New("invalid maintenance request payload")
+	// ErrRequestTooLarge indicates the JSON request payload exceeds the size limit.
+	ErrRequestTooLarge = errors.New("maintenance request payload too large")
+)
+
+// DecodeUpdateSettingsRequest decodes a POST /api/v1/maintenance/settings body
+// strictly, accepting either an enveloped UpdateSettingsRequest or a direct
+// Settings object while rejecting duplicate keys, trailing data, and unknown fields.
+func DecodeUpdateSettingsRequest(body io.Reader) (UpdateSettingsRequest, error) {
+	if body == nil {
+		return UpdateSettingsRequest{}, ErrInvalidRequest
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxUpdateSettingsBodyBytes+1))
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return UpdateSettingsRequest{}, ErrRequestTooLarge
+		}
+		return UpdateSettingsRequest{}, ErrInvalidRequest
+	}
+	if len(raw) > maxUpdateSettingsBodyBytes {
+		return UpdateSettingsRequest{}, ErrRequestTooLarge
+	}
+	canonical, err := incident.CanonicalObject(raw)
+	if err != nil {
+		return UpdateSettingsRequest{}, ErrInvalidRequest
+	}
+
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(canonical, &top); err != nil {
+		return UpdateSettingsRequest{}, ErrInvalidRequest
+	}
+
+	if _, hasEnvelope := top["settings"]; hasEnvelope {
+		var wrapped UpdateSettingsRequest
+		d := json.NewDecoder(bytes.NewReader(canonical))
+		d.DisallowUnknownFields()
+		if err := d.Decode(&wrapped); err != nil {
+			return UpdateSettingsRequest{}, ErrInvalidRequest
+		}
+		if err := d.Decode(new(any)); err != io.EOF {
+			return UpdateSettingsRequest{}, ErrInvalidRequest
+		}
+		return wrapped, nil
+	}
+
+	var direct Settings
+	d := json.NewDecoder(bytes.NewReader(canonical))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&direct); err != nil {
+		return UpdateSettingsRequest{}, ErrInvalidRequest
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return UpdateSettingsRequest{}, ErrInvalidRequest
+	}
+	return UpdateSettingsRequest{Settings: direct}, nil
+}
 
 // SettingsSourceInfo describes where settings were loaded from and any active PR.
 type SettingsSourceInfo struct {

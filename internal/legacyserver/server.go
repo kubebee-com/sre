@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kubebee-com/sre/pkg/agentharness"
+	"github.com/kubebee-com/sre/pkg/maintenance"
 	"github.com/kubebee-com/sre/pkg/metrics"
 	"github.com/kubebee-com/sre/pkg/notifier"
 	"github.com/kubebee-com/sre/pkg/playbook"
@@ -48,6 +49,7 @@ func legacyDashboardCSP() string {
 
 type ServerOptions struct {
 	Playbooks                 *playbook.Service
+	Maintenance               *maintenance.Service
 	AgentSolver               agentharness.Runner
 	APIToken                  string
 	RequireAPIToken           bool
@@ -184,6 +186,7 @@ type metricsScanner interface {
 
 type Server struct {
 	playbooks                 *playbook.Service
+	maintenance               *maintenance.Service
 	agentSolver               agentharness.Runner
 	port                      int
 	scanner                   Scanner
@@ -428,6 +431,7 @@ func NewServer(
 
 	return &Server{
 		playbooks:                 opts.Playbooks,
+		maintenance:               opts.Maintenance,
 		agentSolver:               opts.AgentSolver,
 		port:                      port,
 		scanner:                   scanner,
@@ -852,6 +856,8 @@ func (s *Server) newHandler() (http.Handler, error) {
 	mux.HandleFunc("/api/v1/playbooks/settings", s.handlePlaybookSettings)
 	mux.HandleFunc("/api/v1/playbooks/import", s.handlePlaybookImport)
 	mux.HandleFunc("/api/v1/playbooks/", s.handlePlaybookTransition)
+	mux.HandleFunc("/api/v1/maintenance/status", s.handleMaintenanceStatus)
+	mux.HandleFunc("/api/v1/maintenance/settings", s.handleMaintenanceSettings)
 	mux.HandleFunc("/api/v1/issues", s.handleListIssues)
 	mux.HandleFunc("/api/v1/issues/categories", s.handleListIssueCategories)
 	mux.HandleFunc("/api/v1/analyzers", s.handleListAnalyzers)

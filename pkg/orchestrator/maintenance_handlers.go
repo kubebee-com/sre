@@ -1,17 +1,13 @@
 package orchestrator
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/kubebee-com/sre/pkg/authorization"
 	"github.com/kubebee-com/sre/pkg/identity"
-	"github.com/kubebee-com/sre/pkg/incident"
 	"github.com/kubebee-com/sre/pkg/maintenance"
 	"github.com/kubebee-com/sre/pkg/storage/postgres"
 )
@@ -128,43 +124,11 @@ func (s *Server) updateMaintenanceSettings(w http.ResponseWriter, r *http.Reques
 }
 
 func decodeMaintenanceUpdateRequest(r *http.Request) (maintenance.UpdateSettingsRequest, error) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 65537))
-	if err != nil || len(raw) > 65536 {
-		return maintenance.UpdateSettingsRequest{}, postgres.ErrInvalid
-	}
-	canonical, err := incident.CanonicalObject(raw)
+	req, err := maintenance.DecodeUpdateSettingsRequest(r.Body)
 	if err != nil {
 		return maintenance.UpdateSettingsRequest{}, postgres.ErrInvalid
 	}
-
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(canonical, &top); err != nil {
-		return maintenance.UpdateSettingsRequest{}, postgres.ErrInvalid
-	}
-
-	if _, hasEnvelope := top["settings"]; hasEnvelope {
-		var wrapped maintenance.UpdateSettingsRequest
-		d := json.NewDecoder(bytes.NewReader(canonical))
-		d.DisallowUnknownFields()
-		if err := d.Decode(&wrapped); err != nil {
-			return maintenance.UpdateSettingsRequest{}, postgres.ErrInvalid
-		}
-		if err := d.Decode(new(any)); err != io.EOF {
-			return maintenance.UpdateSettingsRequest{}, postgres.ErrInvalid
-		}
-		return wrapped, nil
-	}
-
-	var direct maintenance.Settings
-	d := json.NewDecoder(bytes.NewReader(canonical))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&direct); err != nil {
-		return maintenance.UpdateSettingsRequest{}, postgres.ErrInvalid
-	}
-	if err := d.Decode(new(any)); err != io.EOF {
-		return maintenance.UpdateSettingsRequest{}, postgres.ErrInvalid
-	}
-	return maintenance.UpdateSettingsRequest{Settings: direct}, nil
+	return req, nil
 }
 
 func respondMaintenanceError(w http.ResponseWriter, err error) {
