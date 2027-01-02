@@ -7,7 +7,7 @@
   <meta name="description" content="Sign in to Kubebee SRE Agent for autonomous Kubernetes cluster triage and remediation.">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f6f8fb">
-  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d1117">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c0f14">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23006fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3C/svg%3E">
   <title>Kubebee SRE Agent — Sign in</title>
   <script>try{var _t=localStorage.getItem('sre-dashboard-theme');if(_t==='light'||_t==='dark'||_t==='system'){document.documentElement.dataset.theme=_t;}}catch(_){}</script>
@@ -16,50 +16,58 @@
       color-scheme: light;
       --bg: #f6f8fb;
       --card: #ffffff;
-      --border: #dce3ec;
+      --surface-muted: #f1f4f9;
+      --border: #dfe6ef;
       --ink: #162033;
-      --muted: #52677a;
+      --muted: #526275;
       --input-bg: #ffffff;
       --input-ink: #162033;
-      --accent: #006fff;
-      --accent-hover: #0059d6;
-      --accent-soft: rgb(0 111 255 / 0.12);
-      --accent-border: rgb(0 111 255 / 0.28);
-      --danger: #c43d4b;
-      --shadow: 0 12px 32px rgb(15 23 42 / 0.08);
+      --unifi-blue: #006fff;
+      --accent: #0066eb;
+      --accent-hover: #0054c2;
+      --accent-soft: rgb(0 111 255 / 0.10);
+      --accent-border: rgb(0 111 255 / 0.30);
+      --danger: #b42336;
+      --shadow: 0 12px 32px rgb(15 23 42 / 0.08), 0 2px 6px rgb(15 23 42 / 0.04);
     }
     html[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #0d1117;
-      --card: #161b22;
-      --border: #30363d;
-      --ink: #f0f6fc;
-      --muted: #8b949e;
-      --input-bg: #0d1117;
-      --input-ink: #f0f6fc;
+      --bg: #0c0f14;
+      --card: #141922;
+      --surface-muted: #1b222e;
+      --border: #263040;
+      --ink: #f0f5fa;
+      --muted: #93a1b5;
+      --input-bg: #0c0f14;
+      --input-ink: #f0f5fa;
+      --unifi-blue: #006fff;
       --accent: #3b8eff;
-      --accent-hover: #58a0ff;
+      --accent-btn: #0066eb;
+      --accent-hover: #0054c2;
       --accent-soft: rgb(59 142 255 / 0.16);
-      --accent-border: rgb(59 142 255 / 0.35);
-      --danger: #f85149;
-      --shadow: 0 18px 42px rgb(0 0 0 / 0.45);
+      --accent-border: rgb(59 142 255 / 0.38);
+      --danger: #f87171;
+      --shadow: 0 18px 42px rgb(0 0 0 / 0.48);
     }
     @media (prefers-color-scheme: dark) {
       html[data-theme="system"] {
         color-scheme: dark;
-        --bg: #0d1117;
-        --card: #161b22;
-        --border: #30363d;
-        --ink: #f0f6fc;
-        --muted: #8b949e;
-        --input-bg: #0d1117;
-        --input-ink: #f0f6fc;
+        --bg: #0c0f14;
+        --card: #141922;
+        --surface-muted: #1b222e;
+        --border: #263040;
+        --ink: #f0f5fa;
+        --muted: #93a1b5;
+        --input-bg: #0c0f14;
+        --input-ink: #f0f5fa;
+        --unifi-blue: #006fff;
         --accent: #3b8eff;
-        --accent-hover: #58a0ff;
+        --accent-btn: #0066eb;
+        --accent-hover: #0054c2;
         --accent-soft: rgb(59 142 255 / 0.16);
-        --accent-border: rgb(59 142 255 / 0.35);
-        --danger: #f85149;
-        --shadow: 0 18px 42px rgb(0 0 0 / 0.45);
+        --accent-border: rgb(59 142 255 / 0.38);
+        --danger: #f87171;
+        --shadow: 0 18px 42px rgb(0 0 0 / 0.48);
       }
     }
     *, *::before, *::after { box-sizing: border-box; }
@@ -74,13 +82,15 @@
         radial-gradient(640px 320px at 50% -10%, var(--accent-soft), transparent 70%),
         var(--bg);
       color: var(--ink);
-      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
     }
     main {
       width: min(27rem, 100%);
       padding: 1.75rem;
       border: 1px solid var(--border);
-      border-top: 3px solid var(--accent);
+      border-top: 3px solid var(--unifi-blue);
       border-radius: 12px;
       background: var(--card);
       box-shadow: var(--shadow);
@@ -103,7 +113,7 @@
       justify-content: center;
       color: var(--accent);
     }
-    h1 { margin: 0; color: var(--ink); font-size: 1.125rem; font-weight: 700; line-height: 1.25; }
+    h1 { margin: 0; color: var(--ink); font-size: 1.125rem; font-weight: 700; line-height: 1.25; letter-spacing: -0.015em; }
     .subtitle { margin-top: 0.15rem; font-size: 0.75rem; color: var(--muted); }
     p { margin: 0 0 1.25rem; color: var(--muted); font-size: 0.875rem; line-height: 1.5; overflow-wrap: anywhere; }
     label { display: block; margin-bottom: 0.45rem; color: var(--ink); font-size: 0.75rem; font-weight: 600; }
@@ -142,7 +152,7 @@
       padding: 0.625rem 0.875rem;
       border: 1px solid transparent;
       border-radius: 8px;
-      background: var(--accent);
+      background: var(--accent-btn, #0066eb);
       color: #fff;
       cursor: pointer;
       font: inherit;
@@ -156,7 +166,7 @@
     button:focus-visible, .sso-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button:disabled { cursor: wait; opacity: 0.7; }
     button.secondary {
-      background: transparent;
+      background: var(--surface-muted);
       color: var(--ink);
       border-color: var(--border);
     }

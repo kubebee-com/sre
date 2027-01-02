@@ -58,6 +58,8 @@ function initializeDashboard() {
       if (targetID) {
         switchTab('approvals');
         openProposalDetail(targetID, { syncURL: false });
+      } else if (window.location && window.location.hash === '#maintenance') {
+        switchTab('maintenance');
       }
     });
   }
@@ -69,10 +71,13 @@ function initializeDashboard() {
     });
   }
 
+  initMaintenanceUI();
   const deepLinkID = parseDeepLinkProposalID();
   if (deepLinkID) {
     switchTab('approvals');
     openProposalDetail(deepLinkID, { syncURL: false });
+  } else if (typeof window !== 'undefined' && window.location && window.location.hash === '#maintenance') {
+    switchTab('maintenance');
   } else {
     switchTab('anomalies');
   }
@@ -83,7 +88,10 @@ function initializeDashboard() {
   loadCleanablePods();
   loadConfig();
   loadDashboardMetrics();
-  setInterval(refreshActiveTab, 15000);
+  if (currentTab !== 'maintenance') {
+    loadMaintenanceStatusOnly();
+  }
+  setInterval(() => refreshActiveTab({ background: true }), 15000);
 }
 
 function handleDashboardClick(event) {
@@ -420,6 +428,7 @@ async function login() {
 }
 
 async function logout() {
+  resetMaintenanceState('Signed out.');
   clearStoredAPIToken();
   try {
     sessionStorage.setItem('sre-oidc-auto-attempted', 'manual-logout');
@@ -456,7 +465,7 @@ function switchTab(tab) {
   const aliases = { history: 'anomalies', audit: 'approvals' };
   tab = aliases[tab] || tab;
   currentTab = tab;
-  ['approvals', 'anomalies', 'metrics', 'analyzers', 'hygiene', 'chat', 'playbooks', 'settings'].forEach(t => {
+  ['approvals', 'anomalies', 'metrics', 'analyzers', 'hygiene', 'chat', 'playbooks', 'maintenance', 'settings'].forEach(t => {
     const el = document.getElementById(`section-${t}`);
     const tabBtn = document.getElementById(`tab-${t}`);
     if (t === tab) {
@@ -488,7 +497,7 @@ function switchTab(tab) {
   refreshActiveTab();
 }
 
-function refreshActiveTab() {
+function refreshActiveTab(options = {}) {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
   loadStatus();
   if (currentTab === 'approvals') loadProposals();
@@ -496,6 +505,9 @@ function refreshActiveTab() {
   if (currentTab === 'metrics') loadDashboardMetrics();
   if (currentTab === 'analyzers') loadAnalyzers();
   if (currentTab === 'hygiene') loadCleanablePods();
+  if (currentTab === 'maintenance' && (!options.background || !maintLoaded)) {
+    loadMaintenance({ preserveDirty: true });
+  }
   if (currentTab === 'settings') loadConfig();
   if (currentTab === 'playbooks') loadPlaybooks();
 }
@@ -1808,4 +1820,974 @@ async function handlePlaybookSubmit(event) {
     await loadPlaybooks();
   } catch (err) { playbookMessage(err.message); }
   finally { submit.disabled = false; }
+}
+
+// Auto-Maintenance Settings & Status Controller (strict DOM-node rendering; zero innerHTML).
+const MAINT_DAYS = ['su', 'mo', 'tu', 'we', 'th', 'fr', 'sa'];
+const MAINT_DAY_LABELS = { su: 'Sun', mo: 'Mon', tu: 'Tue', we: 'Wed', th: 'Thu', fr: 'Fri', sa: 'Sat' };
+const MAINT_DAY_ALIASES = {
+  su: 'su', sun: 'su', sunday: 'su',
+  mo: 'mo', mon: 'mo', monday: 'mo',
+  tu: 'tu', tue: 'tu', tuesday: 'tu',
+  we: 'we', wed: 'we', wednesday: 'we',
+  th: 'th', thu: 'th', thursday: 'th',
+  fr: 'fr', fri: 'fr', friday: 'fr',
+  sa: 'sa', sat: 'sa', saturday: 'sa'
+};
+const MAINT_GATES = [
+  ['require_vault_unsealed', 'maint-gate-vault'],
+  ['require_longhorn_ready', 'maint-gate-longhorn'],
+  ['require_cnpg_healthy', 'maint-gate-cnpg'],
+  ['require_nodes_ready', 'maint-gate-nodes'],
+  ['abort_on_critical_alerts', 'maint-gate-critical']
+];
+
+let maintGeneration = 0;
+let maintLoaded = false;
+let maintSubmitting = false;
+let maintBound = false;
+let maintSaved = null;
+let maintDraft = null;
+let maintOpenPR = null;
+
+function maintEl(id) {
+  return typeof document !== 'undefined' && typeof document.getElementById === 'function' ? document.getElementById(id) : null;
+}
+
+function maintNode(tag, text, className = '') {
+  const el = document.createElement(tag);
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  if (className) el.className = className;
+  return el;
+}
+
+function maintStatusMessage(message, failed = false) {
+  const el = maintEl('maint-status-message');
+  if (!el) return;
+  el.textContent = String(message || '');
+  el.className = failed ? 'maint-status-msg error' : 'maint-status-msg';
+}
+
+function isSafeMaintHttpURL(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch (err) {
+    return false;
+  }
+}
+
+function parseMaintClockMinutes(value) {
+  if (typeof value !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return null;
+  return Number(value.slice(0, 2)) * 60 + Number(value.slice(3, 5));
+}
+
+function maintWindowDurationMinutes(start, end) {
+  const s = parseMaintClockMinutes(start);
+  const e = parseMaintClockMinutes(end);
+  if (s === null || e === null) return null;
+  return s === e ? 0 : (e > s ? e - s : (1440 - s) + e);
+}
+
+function parseMaintGoDurationMs(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const s = raw.trim();
+  if (s === '0') return 0;
+  const re = /(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)/g;
+  const unitMs = { ns: 1e-6, us: 1e-3, 'µs': 1e-3, ms: 1, s: 1e3, m: 6e4, h: 36e5 };
+  let total = 0;
+  let pos = 0;
+  let match;
+  while ((match = re.exec(s)) !== null) {
+    if (match.index !== pos) return null;
+    total += Number(match[1]) * unitMs[match[2]];
+    pos = re.lastIndex;
+  }
+  return pos === s.length && Number.isFinite(total) ? total : null;
+}
+
+function normalizeMaintDay(item) {
+  const lower = String(item || '').trim().toLowerCase();
+  return MAINT_DAY_ALIASES[lower] || MAINT_DAY_ALIASES[lower.slice(0, 3)] || MAINT_DAY_ALIASES[lower.slice(0, 2)] || '';
+}
+
+function normalizeMaintDays(list) {
+  if (!Array.isArray(list)) list = typeof list === 'string' && list.trim() ? list.split(',') : [];
+  const seen = new Set();
+  for (const item of list) {
+    const code = normalizeMaintDay(item);
+    if (code) seen.add(code);
+  }
+  return MAINT_DAYS.filter(d => seen.has(d));
+}
+
+function splitMaintTimeWindow(raw, fbStart, fbEnd) {
+  if (typeof raw === 'string') {
+    const parts = raw.split('-').map(s => s.trim());
+    if (parts.length === 2 && parseMaintClockMinutes(parts[0]) !== null && parseMaintClockMinutes(parts[1]) !== null) {
+      return [parts[0], parts[1]];
+    }
+  }
+  return [fbStart, fbEnd];
+}
+
+function defaultMaintenanceSettings() {
+  return {
+    os_updates: {
+      unattended_upgrades_enabled: true,
+      auto_reboot_enabled: true,
+      reboot_days: ['su'],
+      start_time: '02:00',
+      end_time: '05:00',
+      time_zone: 'America/Los_Angeles',
+      lock_release_delay: '30m'
+    },
+    k3s_upgrade: {
+      enabled: true,
+      channel: 'patch',
+      day: 'su',
+      start_time: '03:00',
+      end_time: '05:00',
+      concurrency: 1,
+      approval_mode: 'pr'
+    },
+    safety_gates: {
+      require_vault_unsealed: true,
+      require_longhorn_ready: true,
+      require_cnpg_healthy: true,
+      require_nodes_ready: true,
+      abort_on_critical_alerts: true
+    }
+  };
+}
+
+function cloneMaintenanceSettings(s) {
+  return {
+    os_updates: { ...s.os_updates, reboot_days: [...s.os_updates.reboot_days] },
+    k3s_upgrade: { ...s.k3s_upgrade },
+    safety_gates: { ...s.safety_gates }
+  };
+}
+
+function normalizeMaintenanceSettings(raw) {
+  const base = defaultMaintenanceSettings();
+  const body = raw && typeof raw === 'object' && raw.settings && typeof raw.settings === 'object' ? raw.settings : raw;
+  if (!body || typeof body !== 'object') return base;
+  const os = body.os_updates || body.os || body.kured || {};
+  const k3s = body.k3s_upgrade || body.k3s || {};
+  const gates = body.safety_gates || body.gates || {};
+  const boolVal = (v, fb) => (typeof v === 'boolean' ? v : fb);
+  const rawDay = k3s.day || (Array.isArray(k3s.days) ? k3s.days[0] : '');
+  const [kStart, kEnd] = splitMaintTimeWindow(
+    k3s.window,
+    String(k3s.window_start ?? k3s.start_time ?? base.k3s_upgrade.start_time),
+    String(k3s.window_end ?? k3s.end_time ?? base.k3s_upgrade.end_time)
+  );
+  const conc = Number.isInteger(k3s.concurrency) && k3s.concurrency >= 1 && k3s.concurrency <= 5 ? k3s.concurrency : 1;
+  return {
+    os_updates: {
+      unattended_upgrades_enabled: boolVal(os.unattended_upgrades_enabled ?? os.auto_install_security_updates ?? os.unattended_upgrades, base.os_updates.unattended_upgrades_enabled),
+      auto_reboot_enabled: boolVal(os.auto_reboot_enabled ?? os.auto_reboot_on_cve ?? os.auto_reboot, base.os_updates.auto_reboot_enabled),
+      reboot_days: normalizeMaintDays(os.reboot_days ?? os.days ?? base.os_updates.reboot_days),
+      start_time: String(os.start_time ?? os.window_start ?? base.os_updates.start_time),
+      end_time: String(os.end_time ?? os.window_end ?? base.os_updates.end_time),
+      time_zone: String(os.time_zone ?? os.timezone ?? base.os_updates.time_zone),
+      lock_release_delay: String(os.lock_release_delay ?? os.lockReleaseDelay ?? os.cooldown ?? base.os_updates.lock_release_delay)
+    },
+    k3s_upgrade: {
+      enabled: boolVal(k3s.enabled ?? k3s.weekly_patch_upgrades, base.k3s_upgrade.enabled),
+      channel: String(k3s.channel || 'patch').toLowerCase() === 'minor' ? 'minor' : 'patch',
+      day: normalizeMaintDay(rawDay) || base.k3s_upgrade.day,
+      start_time: kStart,
+      end_time: kEnd,
+      concurrency: conc,
+      approval_mode: String(k3s.approval_mode || k3s.approval || 'pr').toLowerCase() === 'auto_merge_patch_cve' ? 'auto_merge_patch_cve' : 'pr'
+    },
+    safety_gates: {
+      require_vault_unsealed: boolVal(gates.require_vault_unsealed, base.safety_gates.require_vault_unsealed),
+      require_longhorn_ready: boolVal(gates.require_longhorn_ready, base.safety_gates.require_longhorn_ready),
+      require_cnpg_healthy: boolVal(gates.require_cnpg_healthy, base.safety_gates.require_cnpg_healthy),
+      require_nodes_ready: boolVal(gates.require_nodes_ready, base.safety_gates.require_nodes_ready),
+      abort_on_critical_alerts: boolVal(gates.abort_on_critical_alerts ?? gates.abort_on_critical, base.safety_gates.abort_on_critical_alerts)
+    }
+  };
+}
+
+function buildMaintenancePayload(draft, dryRun = false) {
+  return {
+    settings: {
+      os_updates: {
+        unattended_upgrades_enabled: Boolean(draft.os_updates.unattended_upgrades_enabled),
+        auto_reboot_enabled: Boolean(draft.os_updates.auto_reboot_enabled),
+        reboot_days: normalizeMaintDays(draft.os_updates.reboot_days),
+        start_time: draft.os_updates.start_time,
+        end_time: draft.os_updates.end_time,
+        time_zone: draft.os_updates.time_zone,
+        lock_release_delay: draft.os_updates.lock_release_delay
+      },
+      k3s_upgrade: {
+        enabled: Boolean(draft.k3s_upgrade.enabled),
+        channel: draft.k3s_upgrade.channel === 'minor' ? 'minor' : 'patch',
+        day: normalizeMaintDay(draft.k3s_upgrade.day) || 'su',
+        window: `${draft.k3s_upgrade.start_time}-${draft.k3s_upgrade.end_time}`,
+        concurrency: Number.isInteger(draft.k3s_upgrade.concurrency) && draft.k3s_upgrade.concurrency >= 1 ? draft.k3s_upgrade.concurrency : 1,
+        approval_mode: draft.k3s_upgrade.approval_mode === 'auto_merge_patch_cve' ? 'auto_merge_patch_cve' : 'pr'
+      },
+      safety_gates: {
+        require_vault_unsealed: Boolean(draft.safety_gates.require_vault_unsealed),
+        require_longhorn_ready: Boolean(draft.safety_gates.require_longhorn_ready),
+        require_cnpg_healthy: Boolean(draft.safety_gates.require_cnpg_healthy),
+        require_nodes_ready: Boolean(draft.safety_gates.require_nodes_ready),
+        abort_on_critical_alerts: Boolean(draft.safety_gates.abort_on_critical_alerts)
+      }
+    },
+    dry_run: Boolean(dryRun)
+  };
+}
+
+function formatMaintWindowSchedule(win, kind) {
+  if (!win || !win.enabled) return null;
+  const prefix = win.active_now ? 'Active now · ' : (win.day && MAINT_DAY_LABELS[win.day] ? MAINT_DAY_LABELS[win.day] + ' ' : '');
+  if (win.local_start) {
+    const endTime = win.local_end && win.local_end.length >= 16 ? win.local_end.slice(11, 16) : '';
+    const startLabel = win.local_start.length >= 16 ? `${win.local_start.slice(0, 16)}${endTime ? '–' + endTime : ''}` : win.local_start;
+    return {
+      label: `${prefix}${startLabel}`.trim(),
+      kind,
+      active: Boolean(win.active_now),
+      ts: win.start_at ? Date.parse(win.start_at) : Infinity
+    };
+  }
+  if (win.start_at) {
+    const d = new Date(win.start_at);
+    return {
+      label: `${prefix}${Number.isNaN(d.getTime()) ? win.start_at : d.toLocaleString()}`.trim(),
+      kind,
+      active: Boolean(win.active_now),
+      ts: d.getTime()
+    };
+  }
+  return null;
+}
+
+function normalizeMaintenanceStatus(raw) {
+  const empty = {
+    readiness: 'unknown',
+    summary: '',
+    gateBadges: [],
+    nextWindowLabel: '—',
+    nextWindowTz: '',
+    nodesPendingReboot: null,
+    totalNodes: null,
+    pendingRebootNodes: [],
+    rebootDetail: '',
+    k3sCurrentVersion: '',
+    k3sLatestVersion: '',
+    k3sPatchAvailable: false,
+    k3sSkew: false
+  };
+  if (!raw || typeof raw !== 'object') return empty;
+
+  let readiness = 'unknown';
+  let summary = '';
+  const rObj = raw.readiness && typeof raw.readiness === 'object' ? raw.readiness : null;
+  if (rObj) {
+    const st = String(rObj.status || '').toLowerCase();
+    readiness = st === 'ready' || st === 'ok' ? 'ready' : st === 'blocked' ? 'blocked' : st === 'degraded' ? 'degraded' : (typeof rObj.ready_for_maintenance === 'boolean' ? (rObj.ready_for_maintenance ? 'ready' : 'blocked') : 'unknown');
+    summary = String(rObj.summary || '');
+  } else if (typeof raw.readiness === 'string') {
+    const st = raw.readiness.toLowerCase();
+    readiness = st === 'ready' || st === 'ok' ? 'ready' : st === 'blocked' || st === 'paused' ? 'blocked' : st === 'degraded' ? 'degraded' : 'unknown';
+  } else if (typeof raw.ready === 'boolean') {
+    readiness = raw.ready ? 'ready' : 'blocked';
+  }
+
+  const gateBadges = [];
+  const seenCodes = new Set();
+  const rawAlerts = Array.isArray(raw.blocking_alerts) ? raw.blocking_alerts : (Array.isArray(raw.active_alerts) ? raw.active_alerts : []);
+  for (const item of rawAlerts) {
+    const code = typeof item === 'string' ? item : String(item?.name || item?.alert || item?.code || 'Alert');
+    const detail = typeof item === 'object' && item ? String(item.summary || item.message || '') : '';
+    if (code && !seenCodes.has(code)) {
+      seenCodes.add(code);
+      gateBadges.push({ code, detail, tone: 'alert' });
+    }
+  }
+  if (Array.isArray(raw.safety_gates)) {
+    for (const g of raw.safety_gates) {
+      if (!g || !g.enabled || (g.status !== 'fail' && g.status !== 'unknown')) continue;
+      const code = String(g.label || g.id || 'Gate');
+      if (!seenCodes.has(code)) {
+        seenCodes.add(code);
+        gateBadges.push({ code, detail: String(g.detail || ''), tone: g.status === 'fail' ? 'alert' : 'warn' });
+      }
+    }
+  }
+  if (!gateBadges.length && rObj && Array.isArray(rObj.blocking_reasons)) {
+    for (const reason of rObj.blocking_reasons) {
+      if (reason) gateBadges.push({ code: String(reason), detail: '', tone: readiness === 'degraded' ? 'warn' : 'alert' });
+    }
+  }
+  if (rawAlerts.length > 0 && readiness === 'unknown') readiness = 'blocked';
+
+  const nw = raw.next_window || raw.next_scheduled_window;
+  let nextWindowLabel = '—';
+  let nextWindowTz = String(raw.timezone || '');
+  if (typeof nw === 'string' && nw.trim()) {
+    nextWindowLabel = nw.trim();
+  } else if (nw && typeof nw === 'object') {
+    nextWindowTz = String(nw.time_zone || nw.timezone || nextWindowTz);
+    if (nw.os_reboot || nw.k3s_upgrade) {
+      const cands = [formatMaintWindowSchedule(nw.os_reboot, 'OS reboot'), formatMaintWindowSchedule(nw.k3s_upgrade, 'K3s upgrade')].filter(Boolean);
+      cands.sort((a, b) => (b.active - a.active) || (a.ts - b.ts));
+      if (cands.length) {
+        nextWindowLabel = cands[0].label;
+        nextWindowTz = `${cands[0].kind}${nextWindowTz ? ' · ' + nextWindowTz : ''}`;
+      } else {
+        nextWindowLabel = 'Not scheduled';
+      }
+    } else if (nw.label) {
+      nextWindowLabel = String(nw.label);
+    }
+  }
+
+  const nodeList = Array.isArray(raw.nodes) ? raw.nodes : null;
+  const totalNodes = nodeList ? nodeList.length : (typeof raw.total_nodes === 'number' ? raw.total_nodes : null);
+  const pendingFromNodes = nodeList ? nodeList.filter(n => n && n.reboot_required).map(n => String(n.name)) : [];
+  const nodesPendingReboot = typeof raw.kured?.nodes_pending_reboot === 'number'
+    ? raw.kured.nodes_pending_reboot
+    : (typeof raw.nodes_pending_reboot === 'number' ? raw.nodes_pending_reboot : (nodeList ? pendingFromNodes.length : null));
+  const pendingRebootNodes = pendingFromNodes.length ? pendingFromNodes : (Array.isArray(raw.pending_reboot_nodes) ? raw.pending_reboot_nodes.map(String) : []);
+  const extraNotes = [];
+  if (raw.kured?.nodes_rebooting > 0) extraNotes.push(`${raw.kured.nodes_rebooting} rebooting`);
+  if (raw.kured?.nodes_stuck_draining > 0) extraNotes.push(`${raw.kured.nodes_stuck_draining} stuck draining`);
+
+  const k3s = raw.k3s && typeof raw.k3s === 'object' ? raw.k3s : {};
+  const currentVer = String(k3s.min_version || (Array.isArray(k3s.current_versions) && k3s.current_versions[0]) || k3s.configured_version || k3s.current_version || raw.k3s_current_version || '');
+  const latestVer = String(k3s.latest_version || raw.k3s_latest_version || raw.k3s_latest_patch_version || '');
+  const patchAvail = typeof k3s.update_available === 'boolean'
+    ? k3s.update_available
+    : (typeof raw.k3s_patch_available === 'boolean' ? raw.k3s_patch_available : Boolean(currentVer && latestVer && currentVer !== latestVer));
+
+  return {
+    readiness,
+    summary,
+    gateBadges,
+    nextWindowLabel,
+    nextWindowTz,
+    nodesPendingReboot,
+    totalNodes,
+    pendingRebootNodes,
+    rebootDetail: extraNotes.join(' · '),
+    k3sCurrentVersion: currentVer,
+    k3sLatestVersion: latestVer,
+    k3sPatchAvailable: patchAvail,
+    k3sSkew: Boolean(k3s.version_skew)
+  };
+}
+
+function countMaintenanceChanges(saved, draft) {
+  if (!saved || !draft) return 0;
+  let count = 0;
+  const eqArr = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  for (const k of ['unattended_upgrades_enabled', 'auto_reboot_enabled', 'start_time', 'end_time', 'time_zone', 'lock_release_delay']) {
+    if (saved.os_updates[k] !== draft.os_updates[k]) count++;
+  }
+  if (!eqArr(saved.os_updates.reboot_days, draft.os_updates.reboot_days)) count++;
+  for (const k of ['enabled', 'channel', 'day', 'start_time', 'end_time', 'concurrency', 'approval_mode']) {
+    if (saved.k3s_upgrade[k] !== draft.k3s_upgrade[k]) count++;
+  }
+  for (const [k] of MAINT_GATES) {
+    if (saved.safety_gates[k] !== draft.safety_gates[k]) count++;
+  }
+  return count;
+}
+
+function validateMaintenanceSettings(draft) {
+  const errors = [];
+  const warnings = [];
+  if (!draft) return { errors: ['Maintenance settings are not loaded yet.'], warnings };
+  if (draft.os_updates.auto_reboot_enabled && !draft.os_updates.reboot_days.length) {
+    errors.push('Select at least one maintenance day when OS auto-reboot is enabled.');
+  }
+  const osDur = maintWindowDurationMinutes(draft.os_updates.start_time, draft.os_updates.end_time);
+  if (osDur === null) errors.push('Enter a valid OS reboot time window (24-hour HH:MM).');
+  else if (osDur === 0) errors.push('OS reboot window start and end times cannot be identical.');
+  else if (osDur < 30) errors.push('OS reboot window must be at least 30 minutes.');
+  const tz = String(draft.os_updates.time_zone || '').trim();
+  if (!tz || tz.toLowerCase() === 'local') errors.push('Select a valid IANA timezone.');
+  const delayMs = parseMaintGoDurationMs(draft.os_updates.lock_release_delay);
+  if (delayMs === null || delayMs < 0 || delayMs > 4 * 3600 * 1000 || delayMs % 1000 !== 0) {
+    errors.push('Cooldown (lockReleaseDelay) must be a whole-second Go duration between 0s and 4h (e.g. 0s, 30m, 1h).');
+  }
+  if (!MAINT_DAYS.includes(draft.k3s_upgrade.day)) {
+    errors.push('Select a valid weekly day for K3s cluster upgrades.');
+  }
+  const k3sDur = maintWindowDurationMinutes(draft.k3s_upgrade.start_time, draft.k3s_upgrade.end_time);
+  if (k3sDur === null) errors.push('Enter a valid K3s upgrade time window (24-hour HH:MM).');
+  else if (k3sDur === 0) errors.push('K3s upgrade window start and end times cannot be identical.');
+  else if (k3sDur < 30) errors.push('K3s upgrade window must be at least 30 minutes.');
+  if (!Object.values(draft.safety_gates).some(Boolean)) {
+    warnings.push('All safety gates are currently disabled. Automated drains will not pause for Vault, Longhorn, CNPG, node readiness, or critical alerts.');
+  }
+  return { errors, warnings };
+}
+
+function maintAttr(el, name) {
+  if (!el) return '';
+  if (typeof el.getAttribute === 'function') return el.getAttribute(name) || '';
+  const v = el.attributes ? el.attributes[name] : '';
+  return typeof v === 'string' ? v : (v && typeof v.value === 'string' ? v.value : '');
+}
+
+function maintButtonChildren(container) {
+  if (!container) return [];
+  if (typeof container.querySelectorAll === 'function') return Array.from(container.querySelectorAll('button'));
+  return (container.children || []).filter(c => c.tag === 'button' || c.tagName === 'BUTTON');
+}
+
+function ensureMaintSelectOption(select, value) {
+  if (!select || !value) return;
+  const opts = select.options ? Array.from(select.options) : (select.children || []);
+  if (!opts.some(o => o.value === value)) {
+    const opt = maintNode('option', value);
+    opt.value = value;
+    select.append(opt);
+  }
+  select.value = value;
+}
+
+function updateMaintPatchSeriesLabel(version) {
+  const match = String(version || '').match(/v?(\d+\.\d+)\./);
+  if (!match) return;
+  for (const btn of maintButtonChildren(maintEl('maint-k3s-channel'))) {
+    if (maintAttr(btn, 'data-value') === 'patch') {
+      btn.textContent = `Patch only (${match[1]}.x)`;
+    }
+  }
+}
+
+function renderMaintOpenPRBanner(pr) {
+  const banner = maintEl('maint-open-pr-banner');
+  if (!banner) return;
+  if (!pr || typeof pr !== 'object' || (!pr.number && !pr.url)) {
+    banner.hidden = true;
+    banner.replaceChildren();
+    return;
+  }
+  banner.hidden = false;
+  banner.replaceChildren();
+  const label = pr.number ? `Active maintenance GitOps PR #${pr.number} is open` : 'An active maintenance GitOps PR is open';
+  banner.append(maintNode('span', label + (pr.branch ? ` (${pr.branch})` : ''), 'tabular'));
+  if (isSafeMaintHttpURL(pr.url)) {
+    const link = maintNode('a', 'View open PR', 'inline-link');
+    link.href = pr.url;
+    link.setAttribute('target', '_blank');
+    link.setAttribute('rel', 'noopener noreferrer');
+    banner.append(link);
+  }
+}
+
+function renderMaintenanceStatus(st, errorMsg = '') {
+  const pill = maintEl('maint-readiness-pill');
+  const badges = maintEl('maint-gate-badges');
+  const dot = maintEl('nav-dot-maintenance');
+  const nextWin = maintEl('maint-next-window');
+  const nextTz = maintEl('maint-next-tz');
+  const rebootCount = maintEl('maint-reboot-count');
+  const rebootNodes = maintEl('maint-reboot-nodes');
+  const k3sVersions = maintEl('maint-k3s-versions');
+  const k3sStatus = maintEl('maint-k3s-status');
+  const k3sMeta = maintEl('maint-k3s-meta');
+
+  if (errorMsg) {
+    if (pill) { pill.textContent = 'Unavailable'; pill.className = 'status-pill status-unknown'; }
+    if (dot) { dot.className = 'rail-dot dot-unknown'; dot.hidden = false; }
+    if (badges) badges.replaceChildren(maintNode('span', errorMsg, 'maint-meta error'));
+    if (nextWin) nextWin.textContent = '—';
+    if (nextTz) nextTz.textContent = 'Status unavailable';
+    if (rebootCount) rebootCount.textContent = '— / —';
+    if (rebootNodes) rebootNodes.textContent = 'Unable to query cluster nodes';
+    if (k3sVersions) k3sVersions.textContent = '—';
+    if (k3sStatus) { k3sStatus.textContent = 'Unavailable'; k3sStatus.className = 'status-pill status-unknown'; }
+    return;
+  }
+
+  const pillMap = {
+    ready: ['Ready', 'status-ready', 'dot-ready'],
+    blocked: ['Blocked', 'status-blocked', 'dot-blocked'],
+    degraded: ['Degraded', 'status-degraded', 'dot-unknown']
+  };
+  const [pillText, pillCls, dotCls] = pillMap[st.readiness] || ['Unknown', 'status-unknown', 'dot-unknown'];
+  if (pill) { pill.textContent = pillText; pill.className = 'status-pill ' + pillCls; }
+  if (dot) { dot.className = 'rail-dot ' + dotCls; dot.hidden = false; }
+  if (badges) {
+    badges.replaceChildren();
+    if (st.gateBadges.length > 0) {
+      for (const b of st.gateBadges) {
+        const chip = maintNode('span', b.code, b.tone === 'warn' ? 'gate-badge gate-badge-warn' : 'gate-badge gate-badge-alert');
+        if (b.detail) chip.setAttribute('title', b.detail);
+        badges.append(chip);
+      }
+    } else if (st.readiness === 'ready') {
+      badges.append(maintNode('span', 'All safety gates clear', 'gate-badge gate-badge-ok'));
+    } else {
+      badges.append(maintNode('span', st.summary || 'Readiness telemetry pending', 'maint-meta'));
+    }
+  }
+  if (nextWin) nextWin.textContent = st.nextWindowLabel || '—';
+  if (nextTz) nextTz.textContent = st.nextWindowTz || 'Scheduled cluster window';
+  if (rebootCount) {
+    rebootCount.textContent = st.nodesPendingReboot !== null && st.totalNodes !== null ? `${st.nodesPendingReboot} / ${st.totalNodes}` : '— / —';
+  }
+  if (rebootNodes) {
+    const parts = [];
+    if (st.pendingRebootNodes.length > 0) parts.push('Pending: ' + st.pendingRebootNodes.join(', '));
+    else if (st.nodesPendingReboot === 0) parts.push('All nodes up to date');
+    if (st.rebootDetail) parts.push(st.rebootDetail);
+    rebootNodes.textContent = parts.join(' · ') || 'No pending reboot details';
+  }
+  if (k3sVersions) {
+    k3sVersions.textContent = st.k3sCurrentVersion && st.k3sLatestVersion && st.k3sCurrentVersion !== st.k3sLatestVersion
+      ? `${st.k3sCurrentVersion} → ${st.k3sLatestVersion}`
+      : (st.k3sCurrentVersion || st.k3sLatestVersion || '—');
+  }
+  if (k3sStatus) {
+    if (st.k3sPatchAvailable) {
+      k3sStatus.textContent = 'Patch available';
+      k3sStatus.className = 'status-pill status-update';
+    } else if (st.k3sCurrentVersion) {
+      k3sStatus.textContent = st.k3sSkew ? 'Version skew' : 'Up to date';
+      k3sStatus.className = st.k3sSkew ? 'status-pill status-degraded' : 'status-pill status-ready';
+    } else {
+      k3sStatus.textContent = '—';
+      k3sStatus.className = 'status-pill status-unknown';
+    }
+  }
+  if (k3sMeta) {
+    k3sMeta.textContent = st.k3sCurrentVersion && st.k3sLatestVersion
+      ? `Current ${st.k3sCurrentVersion} · Latest ${st.k3sLatestVersion}`
+      : 'Current vs latest patch';
+  }
+  updateMaintPatchSeriesLabel(st.k3sCurrentVersion);
+}
+
+function renderMaintenanceErrors(errors) {
+  const banner = maintEl('maint-error-banner');
+  if (!banner) return;
+  if (!errors || !errors.length) {
+    banner.hidden = true;
+    banner.replaceChildren();
+    return;
+  }
+  banner.hidden = false;
+  banner.replaceChildren();
+  if (errors.length === 1) {
+    banner.append(maintNode('span', errors[0]));
+    return;
+  }
+  banner.append(maintNode('strong', 'Please resolve the following validation issues:'));
+  const ul = maintNode('ul');
+  for (const msg of errors) ul.append(maintNode('li', msg));
+  banner.append(ul);
+}
+
+function renderMaintenanceWarnings(warnings) {
+  const banner = maintEl('maint-warning-banner');
+  if (!banner) return;
+  if (!warnings || !warnings.length) {
+    banner.hidden = true;
+    banner.replaceChildren();
+    return;
+  }
+  banner.hidden = false;
+  banner.replaceChildren(maintNode('span', warnings.join(' ')));
+}
+
+function renderMaintenanceResult(kind, data) {
+  const panel = maintEl('maint-result-panel');
+  if (!panel) return;
+  if (!kind || !data) {
+    panel.hidden = true;
+    panel.replaceChildren();
+    return;
+  }
+  panel.hidden = false;
+  panel.className = kind === 'pr' ? 'result-panel result-pr' : 'result-panel';
+  panel.replaceChildren();
+
+  const head = maintNode('div', undefined, 'result-header');
+  const dismiss = maintNode('button', 'Dismiss', 'maint-btn');
+  dismiss.type = 'button';
+  dismiss.addEventListener('click', () => renderMaintenanceResult(null, null));
+
+  if (kind === 'pr') {
+    if (data.changed === false) {
+      head.append(maintNode('h3', 'No manifest changes needed', 'result-title'), dismiss);
+      panel.append(head, maintNode('p', String(data.summary || 'Current cluster configuration already matches these settings.'), 'maint-meta'));
+      return;
+    }
+    const pr = data.pr && typeof data.pr === 'object' ? data.pr : data;
+    const prNum = pr.number || data.pr_number;
+    const verb = pr.updated ? 'updated' : 'created';
+    head.append(maintNode('h3', prNum ? `GitOps Pull Request #${prNum} ${verb}` : `GitOps Pull Request ${verb}`, 'result-title'), dismiss);
+    panel.append(head);
+    const metaParts = [];
+    if (data.summary) metaParts.push(String(data.summary));
+    if (pr.branch || data.branch) metaParts.push(`Branch: ${pr.branch || data.branch}`);
+    if (pr.base_branch || data.base_branch) metaParts.push(`Base: ${pr.base_branch || data.base_branch}`);
+    if (pr.draft) metaParts.push('Draft PR');
+    if (metaParts.length) panel.append(maintNode('p', metaParts.join(' · '), 'maint-meta tabular'));
+    const rawURL = pr.url || data.pr_url || data.pull_request_url || '';
+    if (isSafeMaintHttpURL(rawURL)) {
+      const link = maintNode('a', 'Open GitOps Pull Request', 'result-pr-link');
+      link.href = rawURL;
+      link.setAttribute('target', '_blank');
+      link.setAttribute('rel', 'noopener noreferrer');
+      panel.append(link);
+    } else if (rawURL) {
+      panel.append(maintNode('p', 'Pull request URL returned with unsupported scheme and was not linked.', 'maint-meta error'));
+    }
+    return;
+  }
+
+  head.append(maintNode('h3', 'Dry-run GitOps diff preview', 'result-title'), dismiss);
+  panel.append(head);
+  const metaParts = [];
+  if (data.summary) metaParts.push(String(data.summary));
+  if (data.base_branch && data.branch) metaParts.push(`${data.base_branch} ← ${data.branch}`);
+  if (metaParts.length) panel.append(maintNode('p', metaParts.join(' · '), 'maint-meta tabular'));
+  const files = data.file_path ? [data.file_path] : (Array.isArray(data.files) ? data.files : (Array.isArray(data.changed_files) ? data.changed_files : []));
+  if (files.length) {
+    const list = maintNode('div', undefined, 'diff-files');
+    for (const f of files) list.append(maintNode('span', typeof f === 'string' ? f : String(f.path || f.name || ''), 'diff-file-chip'));
+    panel.append(list);
+  }
+  const diffText = typeof data.diff === 'string' ? data.diff : (typeof data.patch === 'string' ? data.patch : JSON.stringify(data, null, 2));
+  panel.append(maintNode('pre', diffText || 'No manifest changes in this preview.'));
+}
+
+function syncMaintenanceSaveBar() {
+  const bar = maintEl('maint-save-bar');
+  const text = maintEl('maint-dirty-text');
+  const discardBtn = maintEl('maint-discard');
+  const previewBtn = maintEl('maint-preview');
+  const applyBtn = maintEl('maint-apply');
+  const changes = maintLoaded ? countMaintenanceChanges(maintSaved, maintDraft) : 0;
+  const dirty = changes > 0;
+  if (bar) bar.setAttribute('data-dirty', String(dirty));
+  if (text) {
+    text.textContent = !maintLoaded
+      ? 'Settings not loaded'
+      : maintSubmitting
+        ? 'Submitting maintenance update…'
+        : dirty
+          ? `Unsaved changes (${changes} ${changes === 1 ? 'setting' : 'settings'} modified)`
+          : 'All changes saved';
+  }
+  for (const btn of [discardBtn, previewBtn, applyBtn]) {
+    if (btn) btn.disabled = !maintLoaded || !dirty || maintSubmitting;
+  }
+}
+
+function syncMaintDayPills(id, selected, disabled) {
+  for (const btn of maintButtonChildren(maintEl(id))) {
+    btn.setAttribute('aria-pressed', String(selected.includes(maintAttr(btn, 'data-day'))));
+    btn.disabled = disabled;
+  }
+}
+
+function syncMaintSegmented(id, activeVal, disabled) {
+  for (const btn of maintButtonChildren(maintEl(id))) {
+    btn.setAttribute('aria-pressed', String(activeVal === maintAttr(btn, 'data-value')));
+    btn.disabled = disabled;
+  }
+}
+
+function renderMaintenanceForm() {
+  const draft = maintDraft || defaultMaintenanceSettings();
+  const disabled = !maintLoaded || maintSubmitting;
+  const setCheck = (id, val) => { const el = maintEl(id); if (el) { el.checked = Boolean(val); el.disabled = disabled; } };
+  const setInput = (id, val) => { const el = maintEl(id); if (el) { el.value = val; el.disabled = disabled; } };
+
+  setCheck('maint-os-auto-install', draft.os_updates.unattended_upgrades_enabled);
+  setCheck('maint-os-auto-reboot', draft.os_updates.auto_reboot_enabled);
+  setInput('maint-os-start', draft.os_updates.start_time);
+  setInput('maint-os-end', draft.os_updates.end_time);
+  const tz = maintEl('maint-os-tz');
+  if (tz) { ensureMaintSelectOption(tz, draft.os_updates.time_zone); tz.disabled = disabled; }
+  const cooldown = maintEl('maint-os-cooldown');
+  if (cooldown) { ensureMaintSelectOption(cooldown, draft.os_updates.lock_release_delay); cooldown.disabled = disabled; }
+  syncMaintDayPills('maint-os-days', draft.os_updates.reboot_days, disabled);
+
+  setCheck('maint-k3s-enabled', draft.k3s_upgrade.enabled);
+  setInput('maint-k3s-start', draft.k3s_upgrade.start_time);
+  setInput('maint-k3s-end', draft.k3s_upgrade.end_time);
+  syncMaintSegmented('maint-k3s-channel', draft.k3s_upgrade.channel, disabled);
+  syncMaintDayPills('maint-k3s-days', [draft.k3s_upgrade.day], disabled);
+  syncMaintSegmented('maint-k3s-approval', draft.k3s_upgrade.approval_mode, disabled);
+  const concEl = maintEl('maint-k3s-concurrency-text');
+  if (concEl) {
+    const n = draft.k3s_upgrade.concurrency || 1;
+    concEl.textContent = n === 1 ? '1 node at a time' : `${n} nodes at a time`;
+  }
+
+  for (const [prop, id] of MAINT_GATES) setCheck(id, draft.safety_gates[prop]);
+  renderMaintenanceWarnings(maintLoaded ? validateMaintenanceSettings(draft).warnings : []);
+  syncMaintenanceSaveBar();
+}
+
+function mutateMaintenance(updater) {
+  if (!maintLoaded || maintSubmitting || !maintDraft) return;
+  updater(maintDraft);
+  renderMaintenanceErrors([]);
+  renderMaintenanceResult(null, null);
+  renderMaintenanceForm();
+}
+
+function extractMaintenanceApiErrors(error) {
+  const data = error && error.data;
+  const list = [];
+  if (data && typeof data === 'object') {
+    if (Array.isArray(data.validation_errors) && data.validation_errors.length) {
+      for (const item of data.validation_errors) {
+        const msg = item && item.field ? `${item.field}: ${item.message}` : String(item?.message || item || '');
+        if (msg && !list.includes(msg)) list.push(msg);
+      }
+      if (list.length) return list;
+    }
+    if (Array.isArray(data.errors)) {
+      for (const item of data.errors) {
+        const msg = typeof item === 'string' ? item : (item && item.message ? String(item.message) : '');
+        if (msg && !list.includes(msg)) list.push(msg);
+      }
+    }
+    if (Array.isArray(data.details)) {
+      for (const item of data.details) {
+        const msg = String(item || '');
+        if (msg && !list.includes(msg)) list.push(msg);
+      }
+    }
+    if (data.fields && typeof data.fields === 'object') {
+      for (const [k, v] of Object.entries(data.fields)) {
+        const msg = `${k}: ${v}`;
+        if (!list.includes(msg)) list.push(msg);
+      }
+    }
+  }
+  if (error && error.message && !list.includes(error.message)) list.unshift(error.message);
+  return list.length ? list : ['Unable to apply maintenance settings.'];
+}
+
+async function maintenanceApiRequest(url, options = {}) {
+  const reqHeaders = { Accept: 'application/json', ...(options.headers || {}) };
+  if (options.body && !reqHeaders['Content-Type']) {
+    reqHeaders['Content-Type'] = 'application/json';
+  }
+  const res = await apiFetch(url, { ...options, headers: reqHeaders });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (err) {
+    data = null;
+  }
+  if (!res.ok) {
+    const errMsg = (data && typeof data.error === 'string' && data.error) || `Maintenance request failed (${res.status})`;
+    const err = new Error(errMsg);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+async function submitMaintenance(dryRun) {
+  if (!maintLoaded || maintSubmitting || !maintDraft) return;
+  if (countMaintenanceChanges(maintSaved, maintDraft) === 0) {
+    maintStatusMessage('No maintenance changes to submit.');
+    return;
+  }
+  const { errors } = validateMaintenanceSettings(maintDraft);
+  if (errors.length) {
+    renderMaintenanceErrors(errors);
+    maintStatusMessage('Fix maintenance validation errors before continuing.', true);
+    return;
+  }
+  renderMaintenanceErrors([]);
+  maintSubmitting = true;
+  const previewBtn = maintEl('maint-preview');
+  const applyBtn = maintEl('maint-apply');
+  if (previewBtn && dryRun) previewBtn.textContent = 'Previewing…';
+  if (applyBtn && !dryRun) applyBtn.textContent = 'Creating PR…';
+  renderMaintenanceForm();
+  maintStatusMessage(dryRun ? 'Generating dry-run GitOps diff preview…' : 'Creating GitOps pull request for maintenance settings…');
+
+  try {
+    const endpoint = dryRun ? '/api/v1/maintenance/settings?dry_run=true' : '/api/v1/maintenance/settings';
+    const result = await maintenanceApiRequest(endpoint, {
+      method: 'POST',
+      body: JSON.stringify(buildMaintenancePayload(maintDraft, dryRun))
+    });
+    if (dryRun) {
+      renderMaintenanceResult('diff', result);
+      maintStatusMessage('Dry-run diff preview ready. Review changes before creating a GitOps PR.');
+    } else {
+      const savedNext = result && result.settings ? normalizeMaintenanceSettings(result.settings) : cloneMaintenanceSettings(maintDraft);
+      maintSaved = cloneMaintenanceSettings(savedNext);
+      maintDraft = cloneMaintenanceSettings(savedNext);
+      if (result && result.pr) {
+        maintOpenPR = result.pr;
+        renderMaintOpenPRBanner(maintOpenPR);
+      }
+      renderMaintenanceResult('pr', result);
+      maintStatusMessage(result && result.changed === false ? 'No maintenance manifest changes were required.' : 'GitOps pull request ready for auto-maintenance settings.');
+    }
+  } catch (error) {
+    renderMaintenanceErrors(extractMaintenanceApiErrors(error));
+    maintStatusMessage(error.message || 'Maintenance update failed.', true);
+  } finally {
+    maintSubmitting = false;
+    if (previewBtn) previewBtn.textContent = 'Preview Diff';
+    if (applyBtn) applyBtn.textContent = 'Create GitOps PR';
+    renderMaintenanceForm();
+  }
+}
+
+function resetMaintenanceState(message = 'Sign in to view cluster maintenance status and settings.') {
+  maintGeneration++;
+  maintLoaded = false;
+  maintSubmitting = false;
+  maintSaved = null;
+  maintDraft = defaultMaintenanceSettings();
+  maintOpenPR = null;
+  renderMaintenanceStatus(null, message);
+  renderMaintenanceErrors([]);
+  renderMaintenanceWarnings([]);
+  renderMaintOpenPRBanner(null);
+  renderMaintenanceResult(null, null);
+  renderMaintenanceForm();
+}
+
+async function loadMaintenanceStatusOnly() {
+  try {
+    const data = await maintenanceApiRequest('/api/v1/maintenance/status');
+    renderMaintenanceStatus(normalizeMaintenanceStatus(data));
+  } catch (err) {
+    // Keep other tabs unaffected if maintenance status is temporarily unavailable.
+  }
+}
+
+async function loadMaintenance(options = {}) {
+  initMaintenanceUI();
+  if (maintSubmitting) return;
+  const request = ++maintGeneration;
+  const preserveDirty = Boolean(options.preserveDirty) && maintLoaded && countMaintenanceChanges(maintSaved, maintDraft) > 0;
+  const [statusRes, settingsRes] = await Promise.all([
+    maintenanceApiRequest('/api/v1/maintenance/status').then(data => ({ ok: true, data }), error => ({ ok: false, error })),
+    preserveDirty
+      ? Promise.resolve({ skipped: true })
+      : maintenanceApiRequest('/api/v1/maintenance/settings').then(data => ({ ok: true, data }), error => ({ ok: false, error }))
+  ]);
+  if (request !== maintGeneration) return;
+  if (statusRes.ok) {
+    renderMaintenanceStatus(normalizeMaintenanceStatus(statusRes.data));
+  } else {
+    renderMaintenanceStatus(null, statusRes.error?.message || 'Maintenance status unavailable');
+  }
+  if (!settingsRes.skipped) {
+    if (settingsRes.ok) {
+      const normalized = normalizeMaintenanceSettings(settingsRes.data);
+      maintSaved = cloneMaintenanceSettings(normalized);
+      maintDraft = cloneMaintenanceSettings(normalized);
+      maintLoaded = true;
+      maintOpenPR = settingsRes.data?.source?.open_pr || null;
+      renderMaintOpenPRBanner(maintOpenPR);
+      if (settingsRes.data?.source?.configured_k3s_version) {
+        updateMaintPatchSeriesLabel(settingsRes.data.source.configured_k3s_version);
+      }
+      renderMaintenanceErrors([]);
+    } else {
+      maintLoaded = false;
+      maintSaved = null;
+      maintDraft = defaultMaintenanceSettings();
+      maintOpenPR = null;
+      renderMaintOpenPRBanner(null);
+      renderMaintenanceErrors([settingsRes.error?.message || 'Unable to load maintenance settings.']);
+    }
+  }
+  renderMaintenanceForm();
+}
+
+function initMaintenanceUI() {
+  if (maintBound) return;
+  const form = maintEl('maint-form');
+  if (!form) return;
+  maintBound = true;
+  form.addEventListener('submit', event => {
+    if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    submitMaintenance(false);
+  });
+  const bindToggle = (id, fn) => {
+    const el = maintEl(id);
+    if (el) el.addEventListener('change', () => mutateMaintenance(d => fn(d, Boolean(el.checked))));
+  };
+  const bindValue = (id, fn) => {
+    const el = maintEl(id);
+    if (el) el.addEventListener('change', () => mutateMaintenance(d => fn(d, el.value)));
+  };
+  for (const btn of maintButtonChildren(maintEl('maint-os-days'))) {
+    const day = maintAttr(btn, 'data-day');
+    if (day) {
+      btn.addEventListener('click', () => mutateMaintenance(d => {
+        const s = new Set(d.os_updates.reboot_days);
+        if (s.has(day)) s.delete(day); else s.add(day);
+        d.os_updates.reboot_days = normalizeMaintDays(Array.from(s));
+      }));
+    }
+  }
+  for (const btn of maintButtonChildren(maintEl('maint-k3s-days'))) {
+    const day = maintAttr(btn, 'data-day');
+    if (day) {
+      btn.addEventListener('click', () => mutateMaintenance(d => { d.k3s_upgrade.day = day; }));
+    }
+  }
+  const bindSegmented = (id, fn) => {
+    for (const btn of maintButtonChildren(maintEl(id))) {
+      const v = maintAttr(btn, 'data-value');
+      if (v) btn.addEventListener('click', () => mutateMaintenance(d => fn(d, v)));
+    }
+  };
+  bindToggle('maint-os-auto-install', (d, v) => { d.os_updates.unattended_upgrades_enabled = v; });
+  bindToggle('maint-os-auto-reboot', (d, v) => { d.os_updates.auto_reboot_enabled = v; });
+  bindValue('maint-os-start', (d, v) => { d.os_updates.start_time = v; });
+  bindValue('maint-os-end', (d, v) => { d.os_updates.end_time = v; });
+  bindValue('maint-os-tz', (d, v) => { d.os_updates.time_zone = v; });
+  bindValue('maint-os-cooldown', (d, v) => { d.os_updates.lock_release_delay = v; });
+  bindToggle('maint-k3s-enabled', (d, v) => { d.k3s_upgrade.enabled = v; });
+  bindValue('maint-k3s-start', (d, v) => { d.k3s_upgrade.start_time = v; });
+  bindValue('maint-k3s-end', (d, v) => { d.k3s_upgrade.end_time = v; });
+  bindSegmented('maint-k3s-channel', (d, v) => { d.k3s_upgrade.channel = v; });
+  bindSegmented('maint-k3s-approval', (d, v) => { d.k3s_upgrade.approval_mode = v; });
+  for (const [prop, id] of MAINT_GATES) {
+    bindToggle(id, (d, v) => { d.safety_gates[prop] = v; });
+  }
+  const discard = maintEl('maint-discard');
+  const preview = maintEl('maint-preview');
+  const apply = maintEl('maint-apply');
+  const reload = maintEl('maint-reload');
+  if (discard) {
+    discard.addEventListener('click', () => {
+      if (!maintLoaded || maintSubmitting || !maintSaved) return;
+      maintDraft = cloneMaintenanceSettings(maintSaved);
+      renderMaintenanceErrors([]);
+      renderMaintenanceResult(null, null);
+      renderMaintenanceForm();
+      maintStatusMessage('Unsaved maintenance changes discarded.');
+    });
+  }
+  if (preview) preview.addEventListener('click', () => submitMaintenance(true));
+  if (apply) apply.addEventListener('click', () => submitMaintenance(false));
+  if (reload) reload.addEventListener('click', () => loadMaintenance({ preserveDirty: true }));
+  renderMaintenanceForm();
 }
