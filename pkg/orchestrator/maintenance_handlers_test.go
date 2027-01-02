@@ -360,6 +360,23 @@ cluster:
 		t.Fatalf("invalid dry_run bool: got %d want 400", rec.Code)
 	}
 
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/maintenance/settings?dry_run=true&dry_run=false", bytes.NewReader(directPayload))
+	req.Header.Set("Authorization", "Bearer admin-token")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("repeated dry_run param: got %d want 400", rec.Code)
+	}
+
+	oversized := `{"commit_message":"` + strings.Repeat("x", 70000) + `"}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/maintenance/settings", strings.NewReader(oversized))
+	req.Header.Set("Authorization", "Bearer admin-token")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized settings body: got %d want 413", rec.Code)
+	}
+
 	// 8. Live POST with wrapped envelope opens PR #7 and returns 201 Created.
 	wrappedPayload, _ := json.Marshal(maintenance.UpdateSettingsRequest{
 		Settings:      desired,

@@ -235,3 +235,81 @@ func TestBuildMaintenanceServiceGitHubTokenFallbackAndFailClosedWithoutCreds(t *
 		t.Fatalf("expected maintenance and github tokens in providerSecretValues")
 	}
 }
+
+func TestBuildMaintenanceServiceUsesReposJSONBranchWithLoadConfigArgs(t *testing.T) {
+	clearMaintenanceEnvVars(t)
+	t.Setenv("SRE_AGENT_SOLVER_GITOPS_REPO", "")
+	t.Setenv("SRE_AGENT_SOLVER_GITOPS_BASE_BRANCH", "")
+	t.Setenv("SRE_AGENT_SOLVER_GITOPS_BRANCH_PREFIX", "")
+	t.Setenv("SRE_AGENT_SOLVER_REPOS_JSON", `[{"key":"myk3s","url":"https://github.com/acme/myk3s.git","base_branch":"production","branch_prefix":"maint/","default":true}]`)
+	t.Setenv("GITHUB_TOKEN", "gh-token-from-env")
+
+	// Use real config.LoadConfigArgs (which populates default "main" / "sre-fix/")
+	// to verify SRE_AGENT_SOLVER_REPOS_JSON branch settings are preserved.
+	cfg := config.LoadConfigArgs(nil)
+	svc := buildMaintenanceServiceWithHTTPClient(cfg, nil, nil)
+	if svc == nil || svc.GitOps == nil {
+		t.Fatalf("expected GitOps wired from SRE_AGENT_SOLVER_REPOS_JSON; got svc=%v", svc)
+	}
+	meta := svc.GitOps.RepoMeta()
+	if meta.BaseBranch != "production" || meta.Branch != "maint/auto-maintenance-settings" {
+		t.Fatalf("expected base_branch=production and branch=maint/auto-maintenance-settings, got %+v", meta)
+	}
+
+	// Explicit SRE_AGENT_SOLVER_GITOPS_BASE_BRANCH takes precedence over repo JSON default.
+	t.Setenv("SRE_AGENT_SOLVER_GITOPS_BASE_BRANCH", "staging")
+	cfgOverride := config.LoadConfigArgs(nil)
+	svcOverride := buildMaintenanceServiceWithHTTPClient(cfgOverride, nil, nil)
+	if svcOverride == nil || svcOverride.GitOps == nil {
+		t.Fatalf("expected GitOps wired with explicit base branch override")
+	}
+	if got := svcOverride.GitOps.RepoMeta().BaseBranch; got != "staging" {
+		t.Fatalf("expected base_branch=staging with explicit env override, got %q", got)
+	}
+}
+
+func TestBuildMaintenanceServiceIsolatesInvalidOptionalExternalConfig(t *testing.T) {
+	clearMaintenanceEnvVars(t)
+
+	alertSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer alertSrv.Close()
+
+	kubeSrv, kubeClient := newReadOnlyKubeTestCluster(t)
+	defer kubeSrv.Close()
+
+	// Invalid non-HTTPS K3s release URL and denied GitOps config path must fail closed
+	// on those integrations without disabling live Kubernetes + Alertmanager telemetry.
+	t.Setenv("SRE_MAINTENANCE_K3S_RELEASE_URL", "http://insecure.example.com/channels.json")
+	t.Setenv("SRE_MAINTENANCE_CONFIG_PATH", "data/.vault/cluster.yml")
+	t.Setenv("GITHUB_TOKEN", "gh-token")
+
+	cfg := &config.Config{
+		AlertmanagerURL:       alertSrv.URL,
+		AgentSolverGitOpsRepo: "https://github.com/acme/myk3s.git",
+	}
+
+	svc := buildMaintenanceServiceWithHTTPClient(cfg, kubeClient, nil)
+	if svc == nil {
+		t.Fatal("expected maintenance service to remain available in read-only mode")
+	}
+	if svc.Cluster == nil || svc.Alerts == nil {
+		t.Fatalf("expected K8s collector and Alertmanager to stay active; got cluster=%v alerts=%v", svc.Cluster != nil, svc.Alerts != nil)
+	}
+	if svc.GitOps != nil || svc.Releases != nil {
+		t.Fatalf("expected invalid GitOps and K3s release feeds to fail closed; got gitops=%v releases=%v", svc.GitOps != nil, svc.Releases != nil)
+	}
+
+	status, err := svc.GetStatus(context.Background())
+	if err != nil {
+		t.Fatalf("GetStatus() error = %v", err)
+	}
+	if status.Sources.Kubernetes != maintenance.SourceOK || status.Sources.Alertmanager != maintenance.SourceOK {
+		t.Fatalf("expected live K8s and Alertmanager status OK, got %+v", status.Sources)
+	}
+	if status.Sources.GitOps != maintenance.SourceUnconfigured || status.Sources.K3sReleases != maintenance.SourceUnconfigured {
+		t.Fatalf("expected failed-closed integrations to report unconfigured, got %+v", status.Sources)
+	}
+}

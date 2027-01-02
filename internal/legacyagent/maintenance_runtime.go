@@ -40,7 +40,11 @@ func buildMaintenanceServiceWithHTTPClient(cfg *config.Config, k8sClient kuberne
 		(mCfg.GitHubAppID != "" && mCfg.GitHubAppInstallationID != "" && mCfg.GitHubAppPrivateKey != "")
 	if mCfg.RepoURL != "" && !hasGitOpsCreds {
 		log.Printf("Warning: Auto-Maintenance GitOps repository configured without credentials; running in read-only status mode")
-		mCfg.RepoURL = ""
+		clearGitOpsConfig(&mCfg)
+	}
+
+	if err := mCfg.Validate(); err != nil {
+		sanitizeInvalidMaintenanceConfig(cfg, &mCfg)
 	}
 
 	if clusterProvider == nil && mCfg.RepoURL == "" && mCfg.AlertmanagerURL == "" && mCfg.K3sReleaseURL == "" && mCfg.ClusterStatusURL == "" {
@@ -62,11 +66,7 @@ func buildMaintenanceServiceWithHTTPClient(cfg *config.Config, k8sClient kuberne
 	svc, err := maintenance.NewServiceFromConfig(mCfg, clusterProvider, httpClient)
 	if err != nil {
 		log.Printf("Warning: Auto-Maintenance GitOps initialization failed (%s); falling back to read-only status mode", sanitizeLog(cfg, err.Error()))
-		mCfg.RepoURL = ""
-		mCfg.Token = ""
-		mCfg.GitHubAppID = ""
-		mCfg.GitHubAppInstallationID = ""
-		mCfg.GitHubAppPrivateKey = ""
+		clearGitOpsConfig(&mCfg)
 		if clusterProvider == nil && mCfg.AlertmanagerURL == "" && mCfg.K3sReleaseURL == "" && mCfg.ClusterStatusURL == "" {
 			return nil
 		}
@@ -80,6 +80,61 @@ func buildMaintenanceServiceWithHTTPClient(cfg *config.Config, k8sClient kuberne
 	log.Printf("Startup: Auto-Maintenance service enabled (k8s_collector=%t, alertmanager=%t, gitops=%t, k3s_releases=%t)",
 		svc.Cluster != nil, svc.Alerts != nil, svc.GitOps != nil, svc.Releases != nil)
 	return svc
+}
+
+func clearGitOpsConfig(mCfg *maintenance.Config) {
+	if mCfg == nil {
+		return
+	}
+	mCfg.RepoURL = ""
+	mCfg.APIBaseURL = ""
+	mCfg.BaseBranch = ""
+	mCfg.BranchPrefix = ""
+	mCfg.ConfigPath = ""
+	mCfg.Token = ""
+	mCfg.GitHubAppID = ""
+	mCfg.GitHubAppInstallationID = ""
+	mCfg.GitHubAppPrivateKey = ""
+}
+
+func sanitizeInvalidMaintenanceConfig(cfg *config.Config, mCfg *maintenance.Config) {
+	if mCfg == nil {
+		return
+	}
+	gitOpsProbe := maintenance.Config{
+		RepoURL:      mCfg.RepoURL,
+		APIBaseURL:   mCfg.APIBaseURL,
+		BaseBranch:   mCfg.BaseBranch,
+		BranchPrefix: mCfg.BranchPrefix,
+		ConfigPath:   mCfg.ConfigPath,
+	}
+	if err := gitOpsProbe.Validate(); err != nil {
+		log.Printf("Warning: Auto-Maintenance GitOps configuration invalid (%s); failing closed on GitOps writes", sanitizeLog(cfg, err.Error()))
+		clearGitOpsConfig(mCfg)
+	}
+	if mCfg.AlertmanagerURL != "" {
+		if err := (maintenance.Config{AlertmanagerURL: mCfg.AlertmanagerURL}).Validate(); err != nil {
+			log.Printf("Warning: Auto-Maintenance Alertmanager URL invalid (%s); disabling Alertmanager feed", sanitizeLog(cfg, err.Error()))
+			mCfg.AlertmanagerURL = ""
+		}
+	}
+	if mCfg.K3sReleaseURL != "" || mCfg.K3sReleaseBaseURL != "" {
+		if err := (maintenance.Config{
+			K3sReleaseURL:     mCfg.K3sReleaseURL,
+			K3sReleaseBaseURL: mCfg.K3sReleaseBaseURL,
+		}).Validate(); err != nil {
+			log.Printf("Warning: Auto-Maintenance K3s release feed URL invalid (%s); disabling K3s release lookup", sanitizeLog(cfg, err.Error()))
+			mCfg.K3sReleaseURL = ""
+			mCfg.K3sReleaseBaseURL = ""
+		}
+	}
+	if mCfg.ClusterStatusURL != "" {
+		if err := (maintenance.Config{ClusterStatusURL: mCfg.ClusterStatusURL}).Validate(); err != nil {
+			log.Printf("Warning: Auto-Maintenance cluster status URL invalid (%s); disabling remote status feed", sanitizeLog(cfg, err.Error()))
+			mCfg.ClusterStatusURL = ""
+			mCfg.ClusterStatusToken = ""
+		}
+	}
 }
 
 func resolveMaintenanceConfig(cfg *config.Config) maintenance.Config {
@@ -115,11 +170,11 @@ func resolveMaintenanceConfig(cfg *config.Config) maintenance.Config {
 					}
 				}
 				solverRepoURL = strings.TrimSpace(chosen.URL)
-				if solverBaseBranch == "" {
-					solverBaseBranch = strings.TrimSpace(chosen.BaseBranch)
+				if b := strings.TrimSpace(chosen.BaseBranch); b != "" && strings.TrimSpace(os.Getenv("SRE_AGENT_SOLVER_GITOPS_BASE_BRANCH")) == "" {
+					solverBaseBranch = b
 				}
-				if solverBranchPrefix == "" {
-					solverBranchPrefix = strings.TrimSpace(chosen.BranchPrefix)
+				if p := strings.TrimSpace(chosen.BranchPrefix); p != "" && strings.TrimSpace(os.Getenv("SRE_AGENT_SOLVER_GITOPS_BRANCH_PREFIX")) == "" {
+					solverBranchPrefix = p
 				}
 			}
 		}

@@ -92,17 +92,27 @@ func (s *Server) updateMaintenanceSettings(w http.ResponseWriter, r *http.Reques
 	}
 
 	dryRun := false
-	if rawDryRun := strings.TrimSpace(r.URL.Query().Get("dry_run")); rawDryRun != "" {
-		parsed, err := strconv.ParseBool(rawDryRun)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "dry_run query parameter must be a boolean")
+	if rawValues, ok := r.URL.Query()["dry_run"]; ok {
+		if len(rawValues) > 1 {
+			writeError(w, http.StatusBadRequest, "dry_run query parameter must not be repeated")
 			return
 		}
-		dryRun = parsed
+		if rawDryRun := strings.TrimSpace(rawValues[0]); rawDryRun != "" {
+			parsed, err := strconv.ParseBool(rawDryRun)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "dry_run query parameter must be a boolean")
+				return
+			}
+			dryRun = parsed
+		}
 	}
 
 	req, err := decodeMaintenanceUpdateRequest(r)
 	if err != nil {
+		if errors.Is(err, maintenance.ErrRequestTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+			return
+		}
 		respondError(w, postgres.ErrInvalid)
 		return
 	}
@@ -126,6 +136,9 @@ func (s *Server) updateMaintenanceSettings(w http.ResponseWriter, r *http.Reques
 func decodeMaintenanceUpdateRequest(r *http.Request) (maintenance.UpdateSettingsRequest, error) {
 	req, err := maintenance.DecodeUpdateSettingsRequest(r.Body)
 	if err != nil {
+		if errors.Is(err, maintenance.ErrRequestTooLarge) {
+			return maintenance.UpdateSettingsRequest{}, maintenance.ErrRequestTooLarge
+		}
 		return maintenance.UpdateSettingsRequest{}, postgres.ErrInvalid
 	}
 	return req, nil
